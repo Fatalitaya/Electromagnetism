@@ -224,6 +224,13 @@ final class NativeWireCodec {
             case "resistor" -> new Model(1, "resistanceOhms");
             case "field_ac_shaft" -> new Model(28,"newtonMetresPerAmpereSquared","radiansPerSecond","polePairs","phaseRadians");
             case "field_shaft" -> new Model(27,"newtonMetresPerAmpereSquared","radiansPerSecond");
+            case "broadcast_antenna" -> new Model(31,"resistanceOhms","xBlocks","yBlocks","zBlocks");
+            case "broadcast_receiver" -> new Model(32,"frequencyHz","xBlocks","yBlocks","zBlocks");
+            case "broadcast_transmitter" -> {
+                var fields = new ArrayList<>(List.of("frequencyHz","xBlocks","yBlocks","zBlocks"));
+                fields.addAll(Arrays.asList(audioModel().parameters()));
+                yield new Model(33,fields.toArray(String[]::new));
+            }
             case "radio_transmitter" -> radioModel();
             case "carrier_mixer" -> new Model(25,"frequencyHz","phaseRadians","ratio");
             case "audio_source" -> audioModel();

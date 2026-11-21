@@ -221,7 +221,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 let positive = r.port()?;
                 let negative = r.port()?;
                 let model = r.u32()?;
-                if !(1..=30).contains(&model) {
+                if !(1..=33).contains(&model) {
                     return Err("Unsupported model tag".into());
                 }
                 let parameter = r.f64()?;
@@ -270,6 +270,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     24 => 803,
                     25 => 2,
                     26 => 805,
+                    31 | 32 => 3,
+                    33 => 807,
                     27 => 1,
                     28 => 3,
                     11 | 12 => 4,
@@ -472,6 +474,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     24 => 804,
                     25 => 3,
                     26 => 806,
+                    31 | 32 => 4,
+                    33 => 808,
                     27 => 2,
                     28 => 4,
                     11 | 12 => 5,
@@ -518,6 +522,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     24 => 803,
                     25 => 2,
                     26 => 805,
+                    31 | 32 => 3,
+                    33 => 807,
                     27 => 1,
                     28 => 3,
                     11 | 12 => 4,

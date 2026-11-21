@@ -256,6 +256,8 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             24 => 803,
             25 => 2,
             26 => 805,
+            31 | 32 => 3,
+            33 => 807,
             27 => 1,
             28 => 3,
             11 | 12 => 4,
@@ -447,7 +449,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             }
         }
     }
-    crate::topology::Layout::compile(&branches).map_err(|d| d.reason)?;
+    let layout = std::sync::Arc::new(crate::topology::Layout::compile(&branches).map_err(|d| d.reason)?);
     let operating_point = DcOperatingPoint {
         voltages,
         references,
@@ -477,6 +479,8 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             .map_err(|d| d.reason)?;
             let dimension = branch.element.unknown_count();
             for row in (2..2 * branch.element.port_count() - 1).step_by(2) {
+                // Receiver voltage is the held output from the last baseband sample.
+                if matches!(branch.element,Element::Broadcast(ref s) if matches!(s.role,crate::model::broadcast::Role::Receiver {..})) {continue;}
                 let scale = candidate.residual_jacobian[row * dimension..(row + 1) * dimension]
                     .iter()
                     .zip(&point.local_values)
@@ -566,13 +570,12 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         sampler,
         source_phases,
     };
-    let layout =
-        std::sync::Arc::new(crate::topology::Layout::compile(&branches).map_err(|d| d.reason)?);
     let kernel = TransientCircuit {
         game_interval: interval.as_ref().is_some_and(|input| input.inputs.iter().any(|change| {
             matches!(change.value, em_protocol::contract::IntervalValue::ShaftSpeed(_))
                 && layout.branch_indices.get(&change.branch).is_some_and(|&i| matches!(branches[i].element, Element::AcShaft { .. }))
         })),
+        broadcast: Default::default(),
         harmonic: Default::default(),
         linear_plan: Default::default(),
         newton_plan: Default::default(),

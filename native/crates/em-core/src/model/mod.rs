@@ -63,6 +63,7 @@ pub mod windings;
 
 pub mod arc;
 pub mod audio;
+pub mod broadcast;
 pub mod regulator;
 pub mod rectifier;
 pub mod tapped;

@@ -5,6 +5,7 @@ use em_protocol::contract::{Diagnostic, Status};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Element {
+    Broadcast(super::broadcast::Station),
     FieldAcShaft {
         k: f64,
         omega: f64,
@@ -139,7 +140,7 @@ impl Element {
     /// Declare the allowed AC bias conditions for each device model here.
     pub fn supports_stationary_ac_bias(&self) -> bool {
         match self {
-            Self::Audio(_) | Self::Impulse { .. } | Self::SineVoltageSource { .. }
+            Self::Broadcast(_) | Self::Audio(_) | Self::Impulse { .. } | Self::SineVoltageSource { .. }
             | Self::AcShaft { .. } | Self::FieldAcShaft { .. }
             | Self::RadioTransmitter { .. } | Self::Mixer { .. } => false,
             Self::FieldShaft { .. } | Self::Regulator(_) | Self::Arc(_)
@@ -220,6 +221,7 @@ impl Element {
             Self::FieldAcShaft {
                 omega, pole_pairs, ..
             } => Some((omega * pole_pairs / std::f64::consts::TAU, 0.0)),
+            Self::Broadcast(ref station) => station.frequency().map(|hz| (hz,0.0)),
             Self::RadioTransmitter { hertz, phase, .. } => Some((hertz, phase)),
             Self::Mixer { hertz, phase, .. } => Some((hertz, phase)),
             Self::SineVoltageSource { hertz, phase, .. } => Some((hertz, phase)),
@@ -369,6 +371,7 @@ impl Element {
                 phase,
             }
             .validate(),
+            Self::Broadcast(ref station) => station.validate(),
             Self::RadioTransmitter {
                 hertz,
                 phase,
@@ -932,6 +935,10 @@ impl DeviceModel for Element {
             | Self::FieldAcShaft { .. }
             | Self::Meter { .. } => {
                 unreachable!("multiport evaluation handled above")
+            }
+            Self::Broadcast(ref station) => {
+                let ohms = station.resistance();
+                (voltage - ohms * current, [1.0,-1.0,-ohms], 0.0, ohms * current * current)
             }
             Self::Resistor { ohms } => (
                 voltage - ohms * current,

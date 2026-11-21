@@ -255,6 +255,7 @@ impl TransientCircuit {
             layout: island.layout.clone(),
             branches: island.branches.clone(),
             game_interval: false,
+            broadcast: Default::default(),
             harmonic: Default::default(),
             linear_plan: island.linear_plan.clone(),
             newton_plan: island.newton_plan.clone(),

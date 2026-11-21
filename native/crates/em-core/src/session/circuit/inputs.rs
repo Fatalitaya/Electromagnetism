@@ -28,7 +28,7 @@ impl CircuitSession {
             if branch.positive.device != b.owner { return Err(rejected("Interval target instance mismatch")); }
             let mut element = branch.element.clone();
             match (&mut element, &b.value) {
-                (Element::Audio(audio) | Element::RadioTransmitter { audio, .. }, IntervalValue::Audio { start, samples }) => {
+                (Element::Broadcast(crate::model::broadcast::Station { role: crate::model::broadcast::Role::Transmitter { audio, .. }, .. }) | Element::Audio(audio) | Element::RadioTransmitter { audio, .. }, IntervalValue::Audio { start, samples }) => {
                     if !start.is_finite() || *start > input.start || *start < 0.0 || input.end > *start + 0.05 + 1e-12 {
                         return Err(rejected("Acoustic block does not cover interval"));
                     }

@@ -50,6 +50,10 @@ impl Arc {
         }
         Ok(())
     }
+    pub(crate) fn ignition_criterion(self, volts: f64, rise_kelvin: f64) -> f64 {
+        rise_kelvin / self.ignition_rise + (volts / self.breakdown_volts).powi(2)
+    }
+
     pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
         self.validate()?;
         if x.len() != 4 || x.iter().any(|v| !v.is_finite()) {
@@ -60,10 +64,9 @@ impl Arc {
         let (contact, span) = super::catalog::coefficients!(
             [self.contact_ohms, self.hot_siemens, self.leakage_siemens],
             (1.0 / self.contact_ohms, self.hot_siemens - self.leakage_siemens), 3, (f64, f64));
-        let field = (u / self.breakdown_volts).powi(2);
         // Blend smoothly from 90% to 110% of the ignition criterion, reaching half the conductance
         // change at the midpoint. A cold gap retains its specified leakage.
-        let activation = ((theta / self.ignition_rise + field - 0.9) / 0.2).clamp(0.0, 1.0);
+        let activation = ((self.ignition_criterion(u, theta) - 0.9) / 0.2).clamp(0.0, 1.0);
         let fraction = activation * activation * (3.0 - 2.0 * activation);
         let (g, du, dt) = if self.closed {
             (contact, 0.0, 0.0)

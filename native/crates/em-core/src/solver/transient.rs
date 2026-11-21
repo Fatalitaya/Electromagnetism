@@ -11,6 +11,7 @@ use crate::{
 use em_protocol::contract::Diagnostic;
 
 mod islands;
+mod broadcast;
 mod harmonic;
 mod radau;
 mod bridge;
@@ -24,6 +25,7 @@ pub struct TransientCircuit {
     pub(crate) branches: std::sync::Arc<Vec<DcBranch>>,
     pub(crate) layout: std::sync::Arc<crate::topology::Layout>,
     pub(crate) accepted: AcceptedState,
+    pub(crate) broadcast: std::sync::Arc<std::sync::OnceLock<broadcast::Routes>>,
     pub(crate) game_interval: bool,
     pub(crate) linear_plan: std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<linear_storage::Plan>>>>,
     pub(crate) newton_plan: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::newton::StepPlan>>>,
@@ -242,6 +244,7 @@ impl TransientCircuit {
         Ok(Self {
             branches: std::sync::Arc::new(branches),
             game_interval: false,
+            broadcast: Default::default(),
             harmonic: Default::default(),
             linear_plan: Default::default(),
             newton_plan: Default::default(),
@@ -282,6 +285,7 @@ impl TransientCircuit {
         Self {
             branches: self.branches.clone(),
             game_interval: self.game_interval,
+            broadcast: self.broadcast.clone(),
             harmonic: self.harmonic.clone(),
             linear_plan: self.linear_plan.clone(),
             newton_plan: self.newton_plan.clone(),
@@ -514,6 +518,9 @@ impl TransientCircuit {
             Some((open_inductors, cuts.voltage_rows)),
             Some(layout),
         )?;
+        if let Some(routes) = self.broadcast.get().and_then(|r| r.rebind(&self.branches,&candidate.branches)) {
+            let _ = candidate.broadcast.set(routes);
+        }
         let previous = self.accepted.energy.stored_joules;
         let next = candidate.accepted.energy.stored_joules;
         if !expected_storage.is_finite()
@@ -591,6 +598,8 @@ impl TransientCircuit {
     }
 
     /// Limit step size so full and half steps cannot both sample a fast AC source as a constant.
+    pub(crate) fn has_radio(&self) -> bool { self.branches.iter().any(|b| matches!(b.element, Element::Broadcast(ref s) if s.frequency().is_some())) }
+
     pub(crate) fn source_step_limit(&self) -> f64 {
         let impulse = self
             .branches
@@ -646,6 +655,7 @@ impl TransientCircuit {
         self.branches
             .iter()
             .filter_map(|b| {
+                if matches!(b.element,Element::Broadcast(_)) {return None;}
                 b.element.source_clock().and_then(|(frequency, _)| {
                     if frequency != 0.0 {
                         Some(1.0 / (frequency.abs() * 32.0))
@@ -683,6 +693,12 @@ impl TransientCircuit {
     ) -> Result<Trial, super::SolveError> {
         accuracy.validate()?;
         super::progress::refinement(0);
+        if self.sampled_broadcast() {
+            return self.broadcast_window(end,accuracy).await;
+        }
+        if self.has_radio() {
+            return self.refine_local(end,accuracy,false).await;
+        }
         if self.constant_electrical() {
             return self.constant_trial(end).await;
         }
@@ -787,7 +803,7 @@ impl TransientCircuit {
         let linear_storage = self.linear_storage_plan().await?.is_some();
         if (linear_storage || heavy && radau::enabled(open_bridge)) && self.layout.size <= super::sparse::BITSET_MAX_ROWS / 2
             && !self.constant_electrical()
-            && self.branches.iter().all(|b| !matches!(b.element, Element::Impulse { .. } | Element::Audio(_) | Element::RadioTransmitter { .. } | Element::Arc(_))) {
+            && self.branches.iter().all(|b| !matches!(b.element, Element::Broadcast(_) | Element::Impulse { .. } | Element::Audio(_) | Element::RadioTransmitter { .. } | Element::Arc(_))) {
             match self.radau_pair(end, middle, accuracy).await {
                 Ok(trial) => return Ok(trial),
                 Err(e @ super::SolveError::Subdivide(_)) => return Err(e),
@@ -1320,7 +1336,7 @@ impl TransientCircuit {
 
     async fn backward_euler_point(&self, accepted: &AcceptedState, end: f64, h: f64, source_phases: &Phases)
         -> Result<dc::DcOperatingPoint, super::SolveError> {
-        if let Some(point) = self.component_point(accepted, end, h, source_phases).await? {
+        if !self.has_radio() && let Some(point) = self.component_point(accepted, end, h, source_phases).await? {
             return Ok(point);
         }
         self.local_backward_euler_point(accepted, end, h, source_phases).await
@@ -1328,6 +1344,7 @@ impl TransientCircuit {
 
     async fn local_backward_euler_point(&self, accepted: &AcceptedState, end: f64, h: f64, source_phases: &Phases)
         -> Result<dc::DcOperatingPoint, super::SolveError> {
+        let radio = self.has_radio().then(|| self.held_radio_drives());
         let old = &accepted.operating_point;
         let constant_electrical = self.constant_electrical();
         let history_charge = if constant_electrical { Vec::new() } else { self.storage_history(accepted).await? };
@@ -1335,6 +1352,7 @@ impl TransientCircuit {
         let evaluate = |branch: &DcBranch, values: &[f64]| {
             let history = &history_charge[self.layout.branch_indices[&branch.id]];
             let mut e = evaluate_at_phase(branch, values, end, source_phases)?;
+            if let Some(drives) = &radio {e.residual[2] -= drives[self.layout.branch_indices[&branch.id]];}
             for ((residual, charge), previous) in e.residual.iter_mut().zip(&e.charge).zip(history)
             {
                 *residual += step_divisor.divide(charge - previous);
@@ -1387,6 +1405,7 @@ impl TransientCircuit {
                 }
                 let value = match branch.element {
                     Element::Resistor { .. } | Element::Meter { .. } => return Ok(true),
+                    Element::Broadcast(_) => radio.as_ref().map_or(0.0, |v| v[i]),
                     Element::DcVoltageSource { volts } => volts,
                     Element::SineVoltageSource { .. } | Element::AcShaft { .. } => {
                         branch.element.source_voltage(source_phases[&branch.clock_id()]).expect("voltage source clock")
@@ -1467,7 +1486,7 @@ impl TransientCircuit {
                     energy.source_supplied_joules += quadrature_seconds * (-after.absorbed_watts).max(0.0);
                     energy.source_absorbed_joules += quadrature_seconds * after.absorbed_watts.max(0.0);
                 }
-                Element::Impulse { .. } | Element::Audio(_) => {
+                Element::Impulse { .. } | Element::Audio(_) | Element::Broadcast(_) => {
                     let external = after.absorbed_watts - after.dissipated_watts;
                     energy.source_supplied_joules += quadrature_seconds * (-external).max(0.0);
                     energy.source_absorbed_joules += quadrature_seconds * external.max(0.0);
@@ -1548,6 +1567,7 @@ pub(crate) fn evaluate_at_phase(
     time: f64,
     phases: &std::collections::HashMap<em_protocol::contract::Id, f64>,
 ) -> Result<crate::model::Evaluation, Diagnostic> {
+    if matches!(branch.element,Element::Broadcast(_)) {return branch.element.evaluate(values,time);}
     if branch.element.source_clock().is_some() {
         let phase = *phases
             .get(&branch.clock_id())

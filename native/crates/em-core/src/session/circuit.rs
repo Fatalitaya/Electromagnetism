@@ -920,8 +920,10 @@ impl CircuitSession {
                 break;
             }
             let exact_interval = allow_exact_interval && self.accuracy.is_some()
-                && (advancing.constant_electrical() || advancing.exact_relaxation_plan());
-            let h = if exact_interval {
+                && (advancing.constant_electrical() || advancing.exact_relaxation_plan() || advancing.sampled_broadcast());
+            let h = if advancing.has_radio() && !exact_interval {
+                self.suggested_step.min(self.max_step_seconds).min(1.0/16000.0).min(advancing.source_step_limit())
+            } else if exact_interval {
                 f64::INFINITY
             } else if allow_exact_interval && self.accuracy.is_some_and(Accuracy::gameplay)
                 && advancing.accepted().sampler.channels.is_empty() && advancing.harmonic_ready()
@@ -938,6 +940,7 @@ impl CircuitSession {
             };
             advancing.accepted.sampler.align_boundary(request.requested_end);
             let boundary = if exact_interval { request.requested_end }
+                else if advancing.has_radio() { request.requested_end.min(advancing.accepted().sampler.next_time()).min(advancing.next_audio_boundary()) }
                 else { request.requested_end.min(advancing.accepted().sampler.next_time()) };
             let anchor = advancing.accepted().time_seconds;
             let mut end = (anchor + h).min(boundary);

@@ -4,6 +4,7 @@ use em_protocol::contract::Diagnostic;
 impl Element {
     pub fn parameters(&self) -> (u32, Vec<f64>) {
         match *self {
+            Self::Broadcast(ref station) => station.parameters(),
             Self::FieldAcShaft {
                 k,
                 omega,
@@ -124,6 +125,7 @@ impl Element {
 
     pub fn from_parameters(tag: u32, p: &[f64]) -> Result<Self, Diagnostic> {
         let element = match (tag, p) {
+            (31..=33, _) => Self::Broadcast(super::broadcast::Station::decode(tag,p)?),
             (30, &[knee_volts, slope_ohms, watts, damage]) if damage == 0.0 || damage == 1.0 =>
                 Self::Rectifier(super::rectifier::Rectifier { knee_volts, slope_ohms, watts, damage: damage == 1.0 }),
             (29, &[magnetizing, leakage, gain]) => Self::Windings(
