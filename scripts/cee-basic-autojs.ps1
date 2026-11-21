@@ -22,7 +22,8 @@ if ($TranscriptPath) {
     @{time=[DateTime]::UtcNow.ToString('o');script=$Script;action=$Action;fixture=$Fixture;code=$code;response=$response} | ConvertTo-Json -Depth 20 -Compress | Add-Content -Encoding UTF8 -LiteralPath $TranscriptPath
 }
 $response | ConvertTo-Json -Depth 20
-if ($response.error -or $response.result.isError) { throw 'AutoJS execution failed.' }
+if ($response.error) { throw "AutoJS RPC failed: $($response.error.message)" }
+if ($response.result.isError) { throw "AutoJS $Action failed: $($response.result.content[0].text)" }
 if ($Action -eq 'benchmark') {
     $evaluation = $response.result.content[0].text | ConvertFrom-Json
     if (-not $evaluation.ok -or -not ($evaluation.value | ConvertFrom-Json).passed) {
