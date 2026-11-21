@@ -149,7 +149,7 @@ final class NativeWorldCapture {
         if(profile){long now=System.nanoTime();event.devices=now-phase;phase=now;}
         alternators.finishFields(registeredDevices,branches);
         if(profile){long now=System.nanoTime();event.alternators=now-phase;phase=now;}
-        radioLinks.capture(infrastructure,descriptors,branches,waveforms,identities,captureTime);
+        radioLinks.capture(infrastructure,branches,waveforms,captureTime);
         if(profile){long now=System.nanoTime();event.radio=now-phase;phase=now;}
         environment.prepareContacts(infrastructure);
         var stableTaps=environment.stableContactIds();

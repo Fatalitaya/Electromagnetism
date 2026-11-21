@@ -41,7 +41,8 @@ public final class CeeNativeWorld implements AutoCloseable {
         return result;
     }
     public static UUID branchId(SimulatedDevice device,String role) {
-        if(role.equals("main") && device instanceof com.electromagnetism.content.instruments.RadioDevice radio)role+=radio.transmitter?"/transmitter":"/receiver";
+        if(role.equals("main") && device instanceof com.electromagnetism.content.instruments.RadioDevice radio)role+=radio.transmitter?"/broadcast/transmitter":"/broadcast/receiver";
+        if(role.equals("main") && device instanceof com.electromagnetism.content.instruments.AntennaDevice)role+="/broadcast/antenna";
         var id=((CeeDeviceIdentity)device).electromagnetism$nativeIdentity();
         return UUID.nameUUIDFromBytes((id.instance()+"/"+id.generation()+"/"+role).getBytes(StandardCharsets.UTF_8));
     }

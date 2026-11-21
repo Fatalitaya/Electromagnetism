@@ -29,6 +29,19 @@ final class FaultDomainGraph {
             union(parents,b.positive().device(),b.negative().device());
             b.additionalPorts().forEach(p->union(parents,b.positive().device(),p.device()));
         }
+        // Domains must advance interacting radios on the same accepted clock.
+        var antennas = frame.branches().stream().filter(b -> b.model().equals("broadcast_antenna")).toList();
+        for (var station : frame.branches()) {
+            if (!station.model().startsWith("broadcast_")) continue;
+            double reach = station.model().equals("broadcast_antenna") ? 256 : 4;
+            for (var antenna : antennas) {
+                double dx = station.parameters().get("xBlocks") - antenna.parameters().get("xBlocks");
+                double dy = station.parameters().get("yBlocks") - antenna.parameters().get("yBlocks");
+                double dz = station.parameters().get("zBlocks") - antenna.parameters().get("zBlocks");
+                if (dx*dx + dy*dy + dz*dz <= reach*reach)
+                    union(parents,station.positive().device(),antenna.positive().device());
+            }
+        }
         var networks=new HashMap<Long,DeviceId>();
         frame.recipients().mechanicalNetworks().forEach((id,network)->{
             var previous=networks.putIfAbsent(network,id);if(previous!=null)union(parents,id,previous);

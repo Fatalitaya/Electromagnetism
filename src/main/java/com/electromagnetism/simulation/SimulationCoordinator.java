@@ -388,7 +388,7 @@ public final class SimulationCoordinator implements AutoCloseable {
         // while audio, probes and mechanical recipients keep tick-sized windows.
         double target=head.end();
         if(head.frame().waveforms().isEmpty() && head.frame().branches().stream().noneMatch(b->
-                Set.of("audio_source","radio_transmitter","carrier_mixer","shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(b.model()))) {
+                Set.of("audio_source","broadcast_transmitter","radio_transmitter","carrier_mixer","shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(b.model()))) {
             int count=0;
             for(var entry:history.entries) {
                 if(++count>4 || !entry.frame().equals(head.frame()))break;
@@ -505,8 +505,8 @@ public final class SimulationCoordinator implements AutoCloseable {
         var edits=new ArrayList<TickEdit>();
         boolean bindingsMatch=sameBindings(frozen,previous);
         if (!bindingsMatch || !sameParameters(frozen,previous) || !frozen.waveforms().equals(previous.waveforms()) || refresh) {
-            boolean audio=frozen.branches().stream().anyMatch(b->b.model().equals("radio_transmitter")||b.model().equals("carrier_mixer")||b.model().equals("audio_source"));
-            boolean previousAudio=previous!=null && previous.branches().stream().anyMatch(b->b.model().equals("radio_transmitter")||b.model().equals("carrier_mixer")||b.model().equals("audio_source"));
+            boolean audio=hasAudio(frozen);
+            boolean previousAudio=previous!=null && hasAudio(previous);
             boolean rebind=previous==null || refresh || audio!=previousAudio || !previous.waveforms().equals(frozen.waveforms());
             // Unsubscribe before removing probe terminals. New bindings get new identities.
             // Restoring the same binding preserves sampler history.
@@ -714,9 +714,16 @@ public final class SimulationCoordinator implements AutoCloseable {
         return MechanicalOutputPolicy.isCurrent(live,historical,id);
     }
 
+    private static boolean hasAudio(Frame frame) {
+        return frame.branches().stream().anyMatch(b -> switch (b.model()) {
+            case "broadcast_receiver", "broadcast_transmitter", "audio_source", "radio_transmitter", "carrier_mixer" -> true;
+            default -> false;
+        });
+    }
+
     private static Map<String,Double> staticParameters(String model,Map<String,Double> values) {
         var parameters=new HashMap<>(values);
-        if(Set.of("audio_source","radio_transmitter").contains(model)) {
+        if(Set.of("audio_source","broadcast_transmitter","radio_transmitter").contains(model)) {
             parameters.remove("startSeconds");for(int i=0;i<800;i++)parameters.remove("sample"+i);
         }
         if(Set.of("shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(model))parameters.remove("radiansPerSecond");
@@ -733,7 +740,7 @@ public final class SimulationCoordinator implements AutoCloseable {
         var branches=new ArrayList<>(frame.branches());
         for(var device:frame.devices())if(!device.model().equals("ports"))branches.add(NativeWireCodec.deviceBranch(device));
         for(var b:branches) {
-            if(Set.of("audio_source","radio_transmitter").contains(b.model())) {
+            if(Set.of("audio_source","broadcast_transmitter","radio_transmitter").contains(b.model())) {
                 double[] samples=new double[800];for(int i=0;i<800;i++)samples[i]=b.parameters().get("sample"+i);
                 // Samples cover one input tick. Rebase their clock if an earlier unprocessed
                 // suffix was excluded.
