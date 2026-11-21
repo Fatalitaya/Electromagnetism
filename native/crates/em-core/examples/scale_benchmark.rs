@@ -1,4 +1,5 @@
-//! Run in release mode for JSON Lines timings and physical reference values.
+//! Run in release mode for timings and physical reference values.
+//! `--broadcast [carrier-hz]` runs 200 three-station radio windows at 16 kHz with a 400 Hz pilot.
 //! `--replay <snapshot> [ticks] [rad/s]` advances consecutive 50 ms windows, using captured shaft speeds unless overridden.
 //! The three-phase-bridge fixtures model a 256 RPM alternator feeding six rated rectifiers.
 //! `open` and `loaded` (1 kΩ) start at 0.05 s. `pretrip` starts at 0.55 s after the
@@ -8,6 +9,8 @@
 //! `--full-interval [topology] [requests]` measures complete 50 ms windows.
 #[path = "comparison/bridge.rs"]
 mod bridge_comparison;
+#[path = "comparison/broadcast.rs"]
+mod broadcast;
 
 use em_core::{
     model::{element::Element, windings::Windings},
@@ -577,6 +580,10 @@ fn main() {
 fn benchmark() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--broadcast")) {
+        broadcast::run(args.next().map_or(8000.0, |v| v.to_str().unwrap().parse().unwrap()));
+        return;
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--bridge-stages")) {
         let seed = std::fs::read(args.next().expect("checkpoint path")).unwrap();
         let h = args.next().expect("step seconds").to_str().unwrap().parse().unwrap();
