@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::{DeviceModel, element::rejected};
 
+#[derive(Clone)]
 pub(super) struct Response {
     pub(super) equilibrium: dc::DcOperatingPoint,
     coefficients: Arc<Coefficients>,

@@ -56,7 +56,7 @@ impl CircuitSession {
         if !updates.is_empty() {
             // Shaft speed and audio samples only change sources or rows already marked
             // variable in the Newton plan. Materialized islands hold their own branch data.
-            self.kernel.invalidate_island_inputs();
+            self.kernel.update_island_inputs(&updates);
             self.kernel.harmonic = Default::default();
             let branches = std::sync::Arc::make_mut(&mut self.kernel.branches);
             for (i, element) in updates { branches[i].element = element; }

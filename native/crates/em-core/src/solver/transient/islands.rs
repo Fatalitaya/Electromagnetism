@@ -9,16 +9,18 @@ use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
 mod rc;
 
+#[derive(Clone)]
 pub(crate) struct Plans {
-    islands: Vec<Island>,
+    islands: Vec<Arc<Island>>,
     joint_trajectory: bool,
     pub(super) open_bridge: bool,
-    pub(super) bridge: Option<super::bridge::Binding>,
+    pub(super) bridge: Option<Arc<super::bridge::Binding>>,
     components: usize,
     protected: usize,
     largest: usize,
 }
 
+#[derive(Clone)]
 struct Island {
     indices: Vec<usize>,
     branches: Arc<Vec<DcBranch>>,
@@ -172,7 +174,7 @@ impl Plans {
                     }
                 }
             }
-            let same_equations_as_previous = islands.last().is_some_and(|previous: &Island| {
+            let same_equations_as_previous = independent_trajectory && islands.last().is_some_and(|previous: &Arc<Island>| {
                 previous_port_pattern == port_pattern && previous.layout.mappings == layout.mappings
                     && previous.branches.iter().zip(branches.iter()).all(|(a, b)| a.element == b.element)
                     && match (&rc, &previous.rc) {
@@ -182,7 +184,7 @@ impl Plans {
                     }
             });
             previous_port_pattern = port_pattern;
-            islands.push(Island {
+            islands.push(Arc::new(Island {
                 indices,
                 branches,
                 layout,
@@ -192,12 +194,12 @@ impl Plans {
                 same_equations_as_previous,
                 ports,
                 clocks,
-            });
+            }));
         }
         let largest = if single { circuit.layout.size } else { islands.iter().map(|i| i.layout.size).max().unwrap_or(0) };
         let open_bridge = single && circuit.layout.size <= crate::solver::sparse::BITSET_MAX_ROWS / 2
             && super::radau::is_open_bridge(&circuit.branches);
-        let bridge = open_bridge.then(|| super::bridge::Binding::compile(circuit)).flatten();
+        let bridge = open_bridge.then(|| super::bridge::Binding::compile(circuit)).flatten().map(Arc::new);
         let plans = Self { islands, joint_trajectory, open_bridge, bridge, components, protected, largest };
         plans.report(circuit.layout.size);
         Ok(plans)
@@ -205,9 +207,29 @@ impl Plans {
 }
 
 impl TransientCircuit {
-    pub(crate) fn invalidate_island_inputs(&mut self) {
-        if self.plans.get().is_none_or(|plans| !plans.islands.is_empty()) {
+    pub(crate) fn update_island_inputs(&mut self, updates: &HashMap<usize, Element>) {
+        let Some(plans) = self.plans.get() else {
+            // A trial using the previous inputs may still initialize its own plan slot.
             self.plans = Default::default();
+            return;
+        };
+        if plans.islands.is_empty() {
+            return;
+        }
+        let plans = Arc::make_mut(&mut self.plans).get_mut().expect("initialized island plans");
+        for island in &mut plans.islands {
+            if !island.indices.iter().any(|index| updates.contains_key(index)) {
+                continue;
+            }
+            // Shaft and audio inputs use joint stages. They cannot change island membership,
+            // produce an RC response, or participate in representative trajectory reuse.
+            let island = Arc::make_mut(island);
+            let branches = Arc::make_mut(&mut island.branches);
+            for (&index, branch) in island.indices.iter().zip(branches) {
+                if let Some(element) = updates.get(&index) {
+                    branch.element.clone_from(element);
+                }
+            }
         }
     }
 
