@@ -8,13 +8,12 @@ import java.util.concurrent.*;
 /** Solve an RC circuit in Rust through the JVM and DLL. */
 public final class NativeBridgeChecks {
     private static final int MAGIC = 0x424e4d45;
-    private static final byte[] MOD_VERSION=System.getProperty("electromagnetism.modVersion").getBytes(java.nio.charset.StandardCharsets.UTF_8);
     private static ByteBuffer header(int operation, long handle) {
         return header(operation, handle, 4096);
     }
     private static ByteBuffer header(int operation, long handle, int capacity) {
         return ByteBuffer.allocate(capacity).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(MAGIC).putInt(MOD_VERSION.length).put(MOD_VERSION).putInt(operation).putLong(handle);
+                .putInt(MAGIC).putInt(operation).putLong(handle);
     }
     private static byte[] bytes(ByteBuffer b) { return Arrays.copyOf(b.array(), b.position()); }
     private static void revision(ByteBuffer b, long sequence) {
@@ -69,12 +68,10 @@ public final class NativeBridgeChecks {
     public static void main(String[] args) throws Exception {
         NativeLinearBridge.load(Path.of(System.getProperty("electromagnetism.nativeLibrary")));
         var info=response(bytes(header(0,0)),true);
-        byte[] metadata=new byte[info.getInt()];info.get(metadata);
-        require(Arrays.equals(metadata,MOD_VERSION) && info.getLong()==1,"mod metadata handshake");
+        require(info.getLong()==1 && !info.hasRemaining(),"native capability handshake");
         byte[] create=createRequest();
         for(int size=0;size<create.length;size++) response(Arrays.copyOf(create,size),false);
         byte[] bad=create.clone(); bad[4]=2; response(bad,false);
-        bad=create.clone();bad[8]^=1;response(bad,false); // Change the mod metadata contents while retaining their encoded length.
         bad=Arrays.copyOf(create,create.length+1); response(bad,false);
         bad=create.clone(); ByteBuffer.wrap(bad).order(ByteOrder.LITTLE_ENDIAN).putDouble(header(1,0).position()+40,Double.NaN); response(bad,false);
         response(new byte[1024*1024+1],false);
@@ -120,7 +117,7 @@ public final class NativeBridgeChecks {
         response(bytes(header(4,handle)),false); response(bytes(header(3,handle)),false);
         long resumed=response(create,true).getLong();
         byte[] clean=state(resumed);
-        byte[] corrupt=checkpoint.clone();corrupt[16]^=1; // Change the mod metadata in the inner record.
+        byte[] corrupt=checkpoint.clone();corrupt[8]^=1; // Damage the inner format identifier.
         response(restore(resumed,corrupt),false);require(Arrays.equals(clean,state(resumed)),"failed restore changed state");
         response(restore(resumed,checkpoint),true);require(Arrays.equals(before,state(resumed)),"restored state differs");
         response(advance(resumed,1,0,1,2000),false); // A restored sequence watermark must reject replay.
@@ -212,8 +209,7 @@ public final class NativeBridgeChecks {
         near(topologyState.getDouble(),priorState.getDouble(),1e-12);
         response(bytes(header(4,edited)),true);
         verifyLargeIslands();
-        NativeBackendChecks.run(Path.of(System.getProperty("electromagnetism.nativeLibrary")),
-                System.getProperty("electromagnetism.modVersion"));
+        NativeBackendChecks.run(Path.of(System.getProperty("electromagnetism.nativeLibrary")));
         System.out.println("Native JNI checks passed: real RC physics, energy, malformed batches, dedup, cancel, stale handles, concurrent destroy, atomic checkpoint restore and continuation");
     }
     private static void verifyLargeIslands() {

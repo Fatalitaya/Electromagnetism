@@ -53,7 +53,15 @@ impl CircuitSession {
                 }
             }
         }
-        if !updates.is_empty() {
+        let shaft_jump=updates.values().any(|e| matches!(e,Element::ShaftBoundary{..}|Element::AcShaft{..}|
+            Element::FieldShaft{..}|Element::FieldAcShaft{..}));
+        if shaft_jump {
+            // Reconcile algebraic voltages on the right of a speed discontinuity.
+            // The boundary solve preserves charge, flux, thermal state and filter poles.
+            let mut branches=self.kernel.branches.as_ref().clone();
+            for (i,element) in updates {branches[i].element=element;}
+            self.kernel=self.kernel.rebuild_boundary(branches,true,false)?;
+        } else if !updates.is_empty() {
             // Shaft speed and audio samples only change sources or rows already marked
             // variable in the Newton plan. Materialized islands hold their own branch data.
             self.kernel.update_island_inputs(&updates);

@@ -80,7 +80,7 @@ public boolean isNailongBell() {
 
     @Override
     public MutableComponent getNodeLabel(Level level, BlockPos pos, BlockState state, int id) {
-        return Component.translatable("electromagnetism.nodes.bell_terminal");
+        return Component.translatable("electromagnetism.radio.audio_out", id == 0 ? "+" : "−");
     }
 
     @Override

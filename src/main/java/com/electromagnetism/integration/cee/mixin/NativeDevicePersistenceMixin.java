@@ -18,6 +18,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(value = DevicesSavedData.class, remap = false)
 public abstract class NativeDevicePersistenceMixin {
     @org.spongepowered.asm.mixin.Shadow @org.spongepowered.asm.mixin.Final public ServerLevel level;
+    @Inject(method={"addDevice","removeDevice"},at=@At("RETURN"))
+    private void electromagnetism$devicesChanged(CallbackInfoReturnable<com.george_vi.electroenergetics.devices.device.SimulatedDevice> cir) {
+        var device=cir.getReturnValue();
+        if(device!=null)com.electromagnetism.integration.cee.nativebridge.CircuitChanges.deviceChanged(level,device.pos);
+    }
     @Inject(method="save",at=@At("HEAD"))
     private void electromagnetism$freezePhysics(CompoundTag tag,HolderLookup.Provider provider,CallbackInfoReturnable<CompoundTag> cir) {
         ((com.electromagnetism.integration.cee.nativebridge.NativeSableTransfers)this).electromagnetism$completeTransfers();

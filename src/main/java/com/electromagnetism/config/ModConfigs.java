@@ -55,6 +55,9 @@ public class ModConfigs {
         public final ConfigFloat nativeCellFullVolts=f(12,0.1f,1000,"nativeCellFullVolts","Cell full-charge open-circuit voltage in V; new cells start discharged.");
         public final ConfigFloat nativeCellCapacityCoulombs=f(36000,1,1e8f,"nativeCellCapacityCoulombs","Usable charge in C for the linear OCV cell model; independent of legacy CellCharge fields.");
         public final ConfigFloat nativeCellResistanceOhms=f(0.05f,0.0001f,100,"nativeCellResistanceOhms","Cell copper resistance in ohms.");
+        public final ConfigFloat instrumentRatedRiseKelvin=f(100,0.001f,10000,"instrumentRatedRiseKelvin","Steady temperature rise at rated instrument loss in K.");
+        public final ConfigFloat instrumentThermalSeconds=f(1,0.001f,10000,"instrumentThermalSeconds","Instrument thermal time constant in seconds.");
+        public final ConfigFloat instrumentTripKelvin=f(393.15f,293.16f,10000,"instrumentTripKelvin","Instrument trip temperature in K.");
         public final ConfigFloat nativeSwitchRatedAmperes=f(100,0.001f,100000,"nativeSwitchRatedAmperes","Contact thermal rating in A at 1 mOhm, 100 K trip rise and one-second thermal time constant; no arc plasma model.");
         public final ConfigFloat nativeTransformerMagnetizingHenries=f(1,0.001f,1000,"nativeTransformerMagnetizingHenries","Primary-referred linear magnetizing inductance in H; no core saturation.");
         public final ConfigFloat nativeTransformerLeakageHenries=f(0.001f,0.000001f,1,"nativeTransformerLeakageHenries","Leakage inductance per winding in H.");

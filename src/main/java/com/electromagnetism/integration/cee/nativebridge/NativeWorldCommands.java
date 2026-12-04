@@ -13,10 +13,13 @@ import net.minecraft.server.level.ServerLevel;
 public final class NativeWorldCommands {
     private long lastTick=Long.MIN_VALUE;
     public void tick(ServerLevel level,DevicesSavedData devices) {
+        tick(level,devices,java.util.List.copyOf(devices.getDevices()));
+    }
+    public void tick(ServerLevel level,DevicesSavedData devices,java.util.List<com.george_vi.electroenergetics.devices.device.SimulatedDevice> active) {
         long now=level.getGameTime();
         if(now==lastTick)return;
         lastTick=now;
-        for(var device:java.util.List.copyOf(devices.getDevices())) {
+        for(var device:active) {
             if(device instanceof com.george_vi.electroenergetics.content.transmission_distribution.hv_switch.HVSwitchDevice hv && level.isLoaded(device.pos)) {
                 hv.progress=Math.clamp(hv.progress+(hv.isConnecting?0.01f:-0.01f),0,1);
             }

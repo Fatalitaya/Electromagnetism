@@ -13,6 +13,23 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(value=InfrastructureSavedData.class,remap=false)
 public abstract class NativeInfrastructurePersistenceMixin {
     @org.spongepowered.asm.mixin.Unique private CompoundTag electromagnetism$frozen;
+    @Inject(method="registerOrUpdateNodes", at=@At("RETURN"))
+    private void electromagnetism$nodeBindings(net.minecraft.core.BlockPos pos,java.util.List<Integer> nodes,
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        CircuitChanges.deviceChanged(((InfrastructureSavedData)(Object)this).level,pos);
+    }
+
+    @Inject(method="removeNodes", at=@At("RETURN"))
+    private void electromagnetism$nodesRemoved(net.minecraft.core.BlockPos pos,
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+        CircuitChanges.deviceChanged(((InfrastructureSavedData)(Object)this).level,pos);
+    }
+
+    @Inject(method={"createNode","removeNode"},at=@At("RETURN"))
+    private void electromagnetism$nodesChanged(CallbackInfoReturnable<com.george_vi.electroenergetics.simulation.infrastructure.InWorldNodeData> cir) {
+        var data=cir.getReturnValue();
+        if(data!=null)CircuitChanges.deviceChanged(((InfrastructureSavedData)(Object)this).level,data.node.sourcePos());
+    }
     @Inject(method="save",at=@At("HEAD"))
     private void electromagnetism$freeze(CompoundTag tag,HolderLookup.Provider provider,CallbackInfoReturnable<CompoundTag> cir) {
         electromagnetism$frozen=((CeeSimulationAccess)((InfrastructureSavedData)(Object)this).ticker).electromagnetism$saveNative();
@@ -37,6 +54,7 @@ public abstract class NativeInfrastructurePersistenceMixin {
             replacement.electromagnetism$restoreWireIdentity(old.electromagnetism$wireIdentity());
             if(!old.electromagnetism$wireIdentityProblem().isEmpty())replacement.electromagnetism$rejectWireIdentity(old.electromagnetism$wireIdentityProblem());
         }
+        CircuitChanges.wireChanged(sd.level,connection);
         sd.setDirty();
     }
     @Inject(method="setConnectionData(JLcom/george_vi/electroenergetics/simulation/infrastructure/WireData;)V",at=@At("HEAD"),cancellable=true)

@@ -24,11 +24,12 @@ public abstract class NativeSimulationTickerMixin implements CeeSimulationAccess
     @Shadow @Final public InfrastructureSavedData sd;
     @Override public boolean electromagnetism$exchangeEnergy(java.util.UUID branch,double joules,double maximumJoules,boolean commit){return electromagnetism$world().exchangeEnergy(branch,joules,maximumJoules,commit);}
     @Unique private com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld electromagnetism$world;
-    @Unique private Diagnostic electromagnetism$reported;
+    @Unique private String electromagnetism$reported;
     @Unique private com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld electromagnetism$world() {
         if(electromagnetism$world==null) electromagnetism$world=new com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld(sd);
         return electromagnetism$world;
     }
+    @Override public com.electromagnetism.simulation.SimulationProtocol.PortId electromagnetism$terminal(com.george_vi.electroenergetics.foundation.nodes.InWorldNode node) {return electromagnetism$world().terminal(node);}
     @Override public Diagnostic electromagnetism$nativeStatus() { return electromagnetism$world().status(); }
     @Override public java.util.Optional<com.electromagnetism.simulation.FaultDomainManager.TickReport> electromagnetism$nativeProgress() {return electromagnetism$world().progress();}
     @Override public com.electromagnetism.simulation.SimulationCoordinator.Frame electromagnetism$captureInputs() {
@@ -42,6 +43,7 @@ public abstract class NativeSimulationTickerMixin implements CeeSimulationAccess
     @Override public void electromagnetism$closeNative(){electromagnetism$world().close();}
     @Override public java.util.OptionalDouble electromagnetism$displayCurrent(java.util.UUID branch){return electromagnetism$world().displayCurrent(branch);}
     @Override public java.util.Optional<com.electromagnetism.simulation.SimulationProtocol.Reading> electromagnetism$reading(java.util.UUID branch){return electromagnetism$world().reading(branch);}
+    @Override public java.util.Optional<com.electromagnetism.simulation.SimulationProtocol.Reading> electromagnetism$meterReading(net.minecraft.world.item.ItemStack stack){return electromagnetism$world().meterReading(stack);}
     @Inject(method = "tick()V", at = @At("HEAD"), cancellable = true)
     private void electromagnetism$captureAndSubmit(CallbackInfo ci) {
         ci.cancel();electromagnetism$world().tick();
@@ -49,13 +51,14 @@ public abstract class NativeSimulationTickerMixin implements CeeSimulationAccess
     }
     @Unique private void electromagnetism$reportStatus() {
         Diagnostic status=electromagnetism$world().status();
-        if (!status.equals(electromagnetism$reported)) {
+        String identity=com.electromagnetism.simulation.SimulationFaultLog.identity(status);
+        if (!identity.equals(electromagnetism$reported)) {
             var logger=LoggerFactory.getLogger("Electromagnetism/Native");
             switch(status.status()) {
                 case REJECTED,UNSUPPORTED,UNAVAILABLE -> logger.error("{}: {}",status.status(),status.reason());
                 default -> logger.info("{}: {}",status.status(),status.reason());
             }
-            electromagnetism$reported=status;
+            electromagnetism$reported=identity;
         }
     }
     @Inject(method = "endTick()V", at = @At("HEAD"), cancellable = true)

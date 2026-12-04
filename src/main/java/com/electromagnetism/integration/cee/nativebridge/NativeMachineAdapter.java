@@ -113,6 +113,8 @@ final class NativeMachineAdapter implements NativeDeviceAdapter {
                 if(!(state.getBlock() instanceof com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerCoreBlock))throw new IllegalArgumentException("Transformer core world owner missing at "+device.pos);
                 var facing=state.getValue(com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerCoreBlock.FACING);
                 var partner=infrastructure.deviceSD.getDevice(device.pos.relative(facing));
+                if(!infrastructure.level.isLoaded(device.pos.relative(facing)))
+                    throw new RetainedDeviceCircuits.UnloadedGeometry("Unavailable transformer partner at "+device.pos.relative(facing));
                 var other=infrastructure.level.getBlockState(device.pos.relative(facing));
                 if(!(partner instanceof com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerCoreDevice)
                         || other.getBlock()!=state.getBlock() || other.getValue(com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerCoreBlock.FACING)!=facing.getOpposite()) {

@@ -14,7 +14,7 @@ public final class NativeRegulators {
     }
     public static void capture(InfrastructureSavedData sd,VoltageRegulatorDevice device,DeviceId id,List<DeviceInput> devices,List<Branch> branches,Map<InWorldNode,PortId> ports) {
         var declared=new ArrayList<PortId>();
-        for(var node:sd.getNodes())if(node.sourcePos().equals(device.pos)){var p=new PortId(id,node.id());ports.put(node,p);declared.add(p);}
+        for(var data:sd.getNodesAt(device.pos)){var node=data.node;var p=new PortId(id,node.id());ports.put(node,p);declared.add(p);}
         if(!device.bottom){devices.add(new DeviceInput(id,"ports",declared,Map.of()));return;}
         if(!Double.isFinite(device.targetVoltage)||device.targetVoltage<=0)throw new IllegalArgumentException("Regulator target voltage must be positive");
         int length=0;VoltageRegulatorDevice top=device;

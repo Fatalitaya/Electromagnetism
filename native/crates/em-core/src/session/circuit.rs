@@ -45,13 +45,15 @@ struct ProtectionBracket {
 
 impl ProtectionBracket {
     fn estimate(&self, circuit: &TransientCircuit, low: &AcceptedState, high: &AcceptedState) -> Option<f64> {
+        let thermal=circuit.first_thermal_crossing(low,high.time_seconds);
         high.operating_point.branches.iter().enumerate().filter_map(|(i, point)| {
+            if thermal.is_some() && circuit.branches[i].element.thermal_node().is_some() { return None; }
             let right = circuit.protection_margin(i, point)?;
             let left = circuit.protection_margin(i, &low.operating_point.branches[i])?;
             if left >= 0.0 || right < 0.0 { return None; }
             let fraction = -left / (right - left);
             Some(low.time_seconds + (high.time_seconds - low.time_seconds) * fraction)
-        }).filter(|time| time.is_finite()).min_by(f64::total_cmp)
+        }).chain(thermal).filter(|time| time.is_finite()).min_by(f64::total_cmp)
     }
 
     fn first(
@@ -200,6 +202,7 @@ pub struct CircuitSession {
     pending_events: Vec<em_protocol::contract::ProtectionEvent>,
     next_event: u64,
     event_cached: Option<(
+        bool,
         Revision,
         f64,
         Vec<em_protocol::contract::Id>,
@@ -379,6 +382,13 @@ impl CircuitSession {
         Ok(session)
     }
 
+    /// Measure the first receiver load on the same candidate stages as energy and RMS.
+    pub fn observe_pilot(&mut self, branch: em_protocol::contract::Id) -> Result<(), Diagnostic> {
+        let index=*self.kernel.layout.branch_indices.get(&branch).ok_or_else(|| rejected("Missing pilot receiver"))?;
+        self.kernel.accepted.measurements.branches[index].pilot_quadrature=Some([self.kernel.accepted.time_seconds,0.0,0.0]);
+        Ok(())
+    }
+
     pub fn accepted(&self) -> &AcceptedState {
         self.kernel.accepted()
     }
@@ -541,6 +551,22 @@ impl CircuitSession {
                 }
             }
         }
+        if accepted.end>accepted.start {
+            for channel in state.sampler.channels.iter().filter(|c|c.channel.voltmeter()) {
+                let volts=crate::observation::waveform::probe(&channel.channel,&state.operating_point)?;
+                let rms=(channel.square_volt_seconds/(accepted.end-accepted.start)).sqrt();
+                if !rms.is_finite(){return Err(rejected("Non-finite differential RMS"));}
+                readings.push(em_protocol::contract::Reading {
+                    source: em_protocol::contract::ReadingSource::TerminalDifference,
+                    branch:channel.channel.channel, window_start:accepted.start, window_end:accepted.end,
+                    end_voltage:volts, rms_voltage:rms, peak_voltage:volts.abs().max(rms), mean_voltage:0.0,
+                    end_current:0.0, mean_current:0.0,rms_current:0.0,peak_current:0.0,active_power:0.0,
+                    absorbed_energy:0.0,returned_energy:0.0,dissipated_energy:0.0,
+                    total_absorbed_energy:0.0,total_returned_energy:0.0,total_dissipated_energy:0.0,
+                    frequency:None,phase:None,temperature_kelvin:None,torque_newton_metres:None,
+                });
+            }
+        }
         Ok(em_protocol::contract::Observations {
             accepted: accepted.clone(),
             readings,
@@ -571,9 +597,11 @@ impl CircuitSession {
         {
             return Err(rejected("Waveform subscription revision conflict"));
         }
-        self.kernel.validate_probes(&subscription.channels)?;
+        let mut valid=subscription.clone();
+        valid.channels.retain(|c|!c.voltmeter() || self.kernel.validate_probes(std::slice::from_ref(c)).is_ok());
+        self.kernel.validate_probes(&valid.channels)?;
         let candidate = crate::observation::waveform::Sampler::new(
-            &subscription,
+            &valid,
             self.accepted().time_seconds,
             &self.accepted().operating_point,
         )?;
@@ -825,6 +853,7 @@ impl CircuitSession {
             kernel.accepted.sampler.next_index=1;
             kernel.accepted.sampler.reset_output();
         }
+        for channel in &mut kernel.accepted.sampler.channels {channel.square_volt_seconds=0.0;}
         kernel.accepted.time_seconds=start;
         kernel.accepted.measurements.reset_window(start);
         let mut candidate=Self::new(self.revision,kernel,self.max_step_seconds)?;
@@ -920,13 +949,16 @@ impl CircuitSession {
                 break;
             }
             let exact_interval = allow_exact_interval && self.accuracy.is_some()
-                && (advancing.constant_electrical() || advancing.exact_relaxation_plan() || advancing.sampled_broadcast());
+                && (advancing.constant_electrical() || advancing.exact_relaxation_plan() || advancing.sampled_broadcast()
+                    || world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && advancing.multirate_ready()
+                    || world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && advancing.envelope_frequency()
+                        .is_some_and(|hz| (request.requested_end-advancing.accepted().time_seconds)*hz>=4.0));
             let h = if advancing.has_radio() && !exact_interval {
                 self.suggested_step.min(self.max_step_seconds).min(1.0/16000.0).min(advancing.source_step_limit())
             } else if exact_interval {
                 f64::INFINITY
             } else if allow_exact_interval && self.accuracy.is_some_and(Accuracy::gameplay)
-                && advancing.accepted().sampler.channels.is_empty() && advancing.harmonic_ready()
+                && advancing.harmonic_ready() && (world_tick || advancing.accepted().sampler.channels.is_empty())
             {
                 self.max_step_seconds.min(0.05)
             } else {
@@ -939,7 +971,9 @@ impl CircuitSession {
                          else { advancing.accepted().sampler.step_limit() })
             };
             advancing.accepted.sampler.align_boundary(request.requested_end);
-            let boundary = if exact_interval { request.requested_end }
+            let dense_samples = world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && advancing.supports_game_stage()
+                && h > self.accuracy.unwrap().minimum_step && !advancing.has_radio();
+            let boundary = if exact_interval || dense_samples { request.requested_end }
                 else if advancing.has_radio() { request.requested_end.min(advancing.accepted().sampler.next_time()).min(advancing.next_audio_boundary()) }
                 else { request.requested_end.min(advancing.accepted().sampler.next_time()) };
             let anchor = advancing.accepted().time_seconds;
@@ -1158,7 +1192,10 @@ impl CircuitSession {
                                 reason: "Cannot verify protection crossing at minimum step".into() };
                             break 'advance;
                         }
-                        Ok(Err(_)) => crossing.low = middle,
+                        Ok(Err(prefix)) => {
+                            crossing.low=prefix.time_seconds;
+                            crossing.seed=Some(prefix);
+                        }
                         Err(error) => {
                             diagnostic = error;
                             work.rejected_steps = work.rejected_steps.saturating_add(1);

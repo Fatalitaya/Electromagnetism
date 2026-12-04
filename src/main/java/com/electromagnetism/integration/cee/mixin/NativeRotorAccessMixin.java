@@ -40,7 +40,12 @@ public abstract class NativeRotorAccessMixin extends KineticBlockEntity implemen
         float previousLoad=((KineticBlockEntityAccessor)(Object)this).electromagnetism$getLastStressApplied();
         electromagnetism$torque=torque;electromagnetism$available=available;
         float load=calculateStressApplied();
-        if(hasNetwork())getOrCreateNetwork().updateStressFor(this,load);
+        var metrics=com.electromagnetism.integration.cee.nativebridge.CircuitMetrics.of(level);
+        if(available)metrics.torque(torque);
+        if(hasNetwork()) {
+            getOrCreateNetwork().updateStressFor(this,load);
+            metrics.stressUpdated();
+        }
         if(load!=previousLoad)sendData();
     }
     @Unique private CompoundTag electromagnetism$legacy = new CompoundTag();

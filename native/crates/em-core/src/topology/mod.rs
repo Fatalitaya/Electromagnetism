@@ -12,6 +12,7 @@ pub(crate) mod series;
 
 pub(crate) struct Layout {
     pub series: Option<series::SeriesPorts>,
+    pub(crate) fixed_stage: std::sync::Mutex<Option<(u64,Vec<u64>,std::sync::Arc<crate::solver::sparse::Matrix>)>>,
     stage_pattern: std::sync::OnceLock<crate::solver::sparse::Symbolic>,
 
     pub branch_indices: HashMap<em_protocol::contract::Id, usize>,
@@ -187,6 +188,7 @@ impl Layout {
         }
         Ok(Self {
             series: if reduce { series::SeriesPorts::compile(branches, &mappings, node_count, &unknown_units)? } else { None },
+            fixed_stage: Default::default(),
             stage_pattern: Default::default(),
             passive_secondary_components,
             branch_indices: branches.iter().enumerate().map(|(i, b)| (b.id, i)).collect(),

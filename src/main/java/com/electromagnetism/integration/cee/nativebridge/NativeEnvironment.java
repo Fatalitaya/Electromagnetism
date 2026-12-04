@@ -23,7 +23,7 @@ public final class NativeEnvironment {
     }
     private final List<Strike> strikes=new ArrayList<>();
     private final Map<UUID,UUID> exposed=new HashMap<>();
-    private record Contact(com.george_vi.electroenergetics.foundation.nodes.InWorldNodeConnection wire,com.george_vi.electroenergetics.simulation.infrastructure.WireSimulationState.WireCutHandle handle,com.george_vi.electroenergetics.foundation.nodes.AttachedNode node){}
+    private record Contact(com.george_vi.electroenergetics.foundation.nodes.InWorldNodeConnection wire,com.george_vi.electroenergetics.simulation.infrastructure.WireSimulationState.WireCutHandle handle,com.george_vi.electroenergetics.foundation.nodes.AttachedNode node,float fraction){}
     private final Map<UUID,Contact> contacts=new HashMap<>();
     private long contactTick=Long.MIN_VALUE;
     private long tick=Long.MIN_VALUE;
@@ -34,11 +34,21 @@ public final class NativeEnvironment {
     public void prepareContacts(InfrastructureSavedData sd){
         if(contactTick==sd.level.getGameTime())return;contactTick=sd.level.getGameTime();
         var active=new HashSet<UUID>();
-        if(com.george_vi.electroenergetics.config.CEEConfigs.server().enableElectrocution.get()) {
-            for(var entry:sd.wireSimulationState.getAllConnections()) {
-                var geometry=entry.getValue();if(geometry.wireData.wireType().isDecorative()||geometry.wireData.wireType()==com.george_vi.electroenergetics.CEEWireTypes.DUPLEX.get())continue;
-                var candidates=sd.level.getEntitiesOfClass(LivingEntity.class,geometry.bb.inflate(0.25),e->e.isAlive()&&!e.isSpectator());
-                for(var entity:candidates) {
+        if(com.george_vi.electroenergetics.config.CEEConfigs.server().enableElectrocution.get()
+                && !sd.wireSimulationState.getAllConnections().isEmpty()) {
+            for(var candidate:sd.level.getAllEntities()) {
+                if (!(candidate instanceof LivingEntity entity) || !entity.isAlive() || entity.isSpectator()) continue;
+                var bounds=entity.getBoundingBox().inflate(0.25);
+                var wires=new HashMap<com.george_vi.electroenergetics.foundation.nodes.InWorldNodeConnection,
+                        com.george_vi.electroenergetics.simulation.infrastructure.ConnectionEntry>();
+                for(int x=section(bounds.minX);x<=section(bounds.maxX);x++)
+                    for(int y=section(bounds.minY);y<=section(bounds.maxY);y++)
+                        for(int z=section(bounds.minZ);z<=section(bounds.maxZ);z++)
+                            wires.putAll(sd.wireSimulationState.getConnectionsInSection(net.minecraft.core.SectionPos.asLong(x,y,z)));
+                for(var entry:wires.entrySet()) {
+                    var geometry=entry.getValue();
+                    if(!geometry.bb.inflate(0.25).intersects(entity.getBoundingBox()) || geometry.wireData.wireType().isDecorative()
+                            || geometry.wireData.wireType()==com.george_vi.electroenergetics.CEEWireTypes.DUPLEX.get())continue;
                     double best=Double.POSITIVE_INFINITY;int point=-1;var box=entity.getBoundingBox().inflate(0.1);
                     for(int i=0;i<geometry.points.size();i++){var p=geometry.points.get(i);double dx=Math.max(0,Math.max(box.minX-p.x,p.x-box.maxX)),dy=Math.max(0,Math.max(box.minY-p.y,p.y-box.maxY)),dz=Math.max(0,Math.max(box.minZ-p.z,p.z-box.maxZ));double distance=dx*dx+dy*dy+dz*dz;if(distance<best){best=distance;point=i;}}
                     if(point<0||best>0.01)continue;
@@ -48,8 +58,11 @@ public final class NativeEnvironment {
                     if(old==null||!sd.wireSimulationState.cutExists(old.handle(),old.node())) {
                         if(old!=null&&old.handle().valid())sd.wireSimulationState.invalidateHandle(old.handle());
                         var handle=sd.wireSimulationState.createHandle("NativeBody/"+entity.getUUID());var node=sd.wireSimulationState.createCut(handle,entry.getKey(),fraction);
-                        contacts.put(id,new Contact(entry.getKey(),handle,node));
-                    } else sd.wireSimulationState.relocateCut(old.handle(),old.node(),fraction);
+                        contacts.put(id,new Contact(entry.getKey(),handle,node,fraction));
+                    } else if (old.fraction()!=fraction) {
+                        sd.wireSimulationState.relocateCut(old.handle(),old.node(),fraction);
+                        contacts.put(id,new Contact(entry.getKey(),old.handle(),old.node(),fraction));
+                    }
                 }
             }
         }
@@ -99,41 +112,56 @@ public final class NativeEnvironment {
     public void capture(InfrastructureSavedData sd,Map<InWorldNode,PortId> ports,Set<DeviceId> ids,List<DeviceInput> devices,List<Branch> branches,double nextTime){
         exposed.clear();var earth=earth(sd);
         if(ids.add(earth.device()))devices.add(new DeviceInput(earth.device(),"ports",List.of(earth),Map.of()));
-        Set<PortId> available=new HashSet<>(ports.values());
-        strikes.removeIf(strike->!available.contains(strike.port()));
+        if (!strikes.isEmpty()) {
+            Set<PortId> available=new HashSet<>(ports.values());
+            strikes.removeIf(strike->!available.contains(strike.port()));
+        }
         for(var strike:strikes) {
             branches.add(new Branch(branch(strike.id(),"impulse"),strike.port(),earth,"lightning_impulse",Map.of("startSeconds",strike.start(),"peakAmperes",strike.peak(),"riseSeconds",strike.rise(),"fallSeconds",strike.fall(),"channelOhms",0.1,"continuingAmperes",strike.continuing(),"durationSeconds",strike.duration())));
             branches.add(new Branch(branch(strike.id(),"arc"),strike.port(),earth,"air_gap",NativeAirGap.parameters(false,strike.breakdown(),strike.gap())));
         }
         if(ports.size()>4096)throw new IllegalArgumentException("Environment endpoint capacity exceeded");
         if(!com.george_vi.electroenergetics.config.CEEConfigs.server().enableElectrocution.get())return;
-        for(var entry:ports.entrySet()) {
-            // Only registered CEE terminals have accessible world geometry. Internal device ports
-            // serve circuit assembly.
-            if(sd.getNodeData(entry.getKey())==null)continue;
-            var position=sd.getNodePosition(entry.getKey());if(position==null)continue;
-            var nearby=sd.level.getEntitiesOfClass(LivingEntity.class,new AABB(position,position).inflate(0.25),entity->entity.isAlive()&&!entity.isSpectator());
-            for(var entity:nearby) {
-                if(exposed.size()>=256)throw new IllegalArgumentException("Body contact capacity exceeded");
-                UUID id=UUID.nameUUIDFromBytes(("body/"+entity.getUUID()+"/"+entry.getValue()).getBytes(StandardCharsets.UTF_8));
-                branches.add(new Branch(id,entry.getValue(),earth,"resistor",Map.of("resistanceOhms",(double)ModConfigs.server().nativeBodyOhms.getF())));exposed.put(id,entity.getUUID());
+        if (ports.isEmpty()) return;
+        for(var candidate:sd.level.getAllEntities()) {
+            if (!(candidate instanceof LivingEntity entity) || !entity.isAlive() || entity.isSpectator()) continue;
+            var bounds=entity.getBoundingBox().inflate(0.25);
+            for(int x=section(bounds.minX);x<=section(bounds.maxX);x++) {
+                for(int z=section(bounds.minZ);z<=section(bounds.maxZ);z++) {
+                    sd.getNodesInChunk(net.minecraft.world.level.ChunkPos.asLong(x,z), node -> {
+                        var port=ports.get(node);
+                        if(port==null || !sd.level.isLoaded(node.sourcePos()))return;
+                        var position=sd.getNodePosition(node);
+                        if(position==null || !new AABB(position,position).inflate(0.25).intersects(entity.getBoundingBox()))return;
+                        UUID id=UUID.nameUUIDFromBytes(("body/"+entity.getUUID()+"/"+port).getBytes(StandardCharsets.UTF_8));
+                        if(exposed.containsKey(id))return;
+                        if(exposed.size()>=256)throw new IllegalArgumentException("Body contact capacity exceeded");
+                        branches.add(new Branch(id,port,earth,"resistor",Map.of("resistanceOhms",(double)ModConfigs.server().nativeBodyOhms.getF())));
+                        exposed.put(id,entity.getUUID());
+                    });
+                }
             }
         }
+    }
+    private static int section(double coordinate) {
+        return net.minecraft.util.Mth.floor(coordinate) >> 4;
     }
     public Map<UUID,UUID> recipients(){return Map.copyOf(exposed);}
     public void apply(InfrastructureSavedData sd,Observations observations,Map<UUID,UUID> recipients){
         double end=observations.accepted().end();
         var doses=new HashMap<UUID,Double>();
-        for(var reading:observations.readings()){var entity=recipients.get(reading.branch());if(entity!=null)doses.merge(entity,reading.dissipatedEnergy(),Double::sum);}
+        for(var reading:observations.readings()){if(reading.source()!=ReadingSource.BRANCH)continue;var entity=recipients.get(reading.branch());if(entity!=null)doses.merge(entity,reading.dissipatedEnergy(),Double::sum);}
         for(var dose:doses.entrySet()) {
             if(effectCursors.getOrDefault(dose.getKey(),-1.0)>=end)continue;
             if(effectCursors.size()>=512&&!effectCursors.containsKey(dose.getKey()))throw new IllegalStateException("Body effect cursor capacity exceeded");
-            // Mark each effect as issued before calling into reentrant world handlers.
-            effectCursors.put(dose.getKey(),end);sd.setDirty();
             var entity=sd.level.getEntity(dose.getKey());
-            if(entity instanceof LivingEntity living&&living.isAlive()&&dose.getValue()>0)living.hurt(sd.level.damageSources().lightningBolt(),(float)Math.min(Float.MAX_VALUE,dose.getValue()/ModConfigs.server().nativeShockJoulesPerDamage.getF()));
+            if(entity instanceof LivingEntity living&&living.isAlive()&&dose.getValue()>0
+                    && living.hurt(sd.level.damageSources().lightningBolt(),(float)Math.min(Float.MAX_VALUE,dose.getValue()/ModConfigs.server().nativeShockJoulesPerDamage.getF()))) {
+                effectCursors.put(dose.getKey(),end);
+                sd.setDirty();
+            }
         }
-        strikes.removeIf(strike->{var reading=observations.readings().stream().filter(r->r.branch().equals(branch(strike.id(),"arc"))).findFirst().orElse(null);
+        strikes.removeIf(strike->{var reading=observations.readings().stream().filter(r->r.source()==ReadingSource.BRANCH && r.branch().equals(branch(strike.id(),"arc"))).findFirst().orElse(null);
             if(reading==null)return false;
             if(reading.temperatureKelvin().orElse(0)>1293.15){var position=sd.deviceSD.getDevices().stream().filter(d->((CeeDeviceIdentity)d).electromagnetism$nativeIdentity().equals(strike.port().device())).findFirst().map(d->d.pos.getCenter()).orElse(null);if(position!=null)sd.level.sendParticles(net.minecraft.core.particles.ParticleTypes.ELECTRIC_SPARK,position.x,position.y,position.z,2,0.1,0.1,0.1,0);}
             return end>=strike.start()+strike.duration()&&reading.temperatureKelvin().isPresent()&&reading.temperatureKelvin().getAsDouble()<293.150001;

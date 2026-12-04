@@ -32,6 +32,21 @@ public class FactoryLightDevice extends NativeElectricalDevice implements com.el
 
     private float temperature = AMBIENT_TEMPERATURE;
 
+    private Direction.Axis railAxis;
+
+    public Direction.Axis railAxis() {
+        if (level.isLoaded(pos)) {
+            var state=level.getBlockState(pos);
+            if (!(state.getBlock() instanceof FactoryLightBlock)) return null;
+            var axis=state.getValue(FactoryLightBlock.HORIZONTAL_AXIS);
+            if (axis!=railAxis) {
+                railAxis=axis;
+                deviceSD.setDirty();
+            }
+        }
+        return railAxis;
+    }
+
     private boolean burned;
     private java.util.UUID bulbIdentity=java.util.UUID.randomUUID();
     private boolean nativeAvailable;
@@ -160,6 +175,13 @@ public class FactoryLightDevice extends NativeElectricalDevice implements com.el
     @Override
     public void read(CompoundTag tag) {
         super.read(tag);
+        if (tag.contains("RailAxis")) {
+            railAxis=switch(tag.getString("RailAxis")) {
+                case "x" -> Direction.Axis.X;
+                case "z" -> Direction.Axis.Z;
+                default -> null;
+            };
+        }
         if(tag.hasUUID("BulbInstance"))bulbIdentity=tag.getUUID("BulbInstance");nativeAvailable=false;
         if (tag.contains("Bulb"))
             bulbItem = BuiltInRegistries.ITEM.get(ResourceLocation.parse(tag.getString("Bulb")));
@@ -173,6 +195,7 @@ public class FactoryLightDevice extends NativeElectricalDevice implements com.el
     @Override
     public void write(CompoundTag tag) {
         super.write(tag);
+        if (railAxis!=null) tag.putString("RailAxis",railAxis.getName());
         tag.putUUID("BulbInstance",bulbIdentity);
         if (hasBulb())
             tag.putString("Bulb", BuiltInRegistries.ITEM.getKey(bulbItem).toString());

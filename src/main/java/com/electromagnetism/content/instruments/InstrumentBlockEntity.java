@@ -11,9 +11,23 @@ import java.util.*;
 
 /** Keep instrument history in memory and send it to nearby subscribed players. */
 public class InstrumentBlockEntity extends SmartBlockEntity implements com.electromagnetism.integration.cee.nativebridge.CeeWaveformConsumer {
+    @Override public void onLoad() {
+        super.onLoad();
+        if (level instanceof ServerLevel server && getBlockState().getBlock() instanceof RadioBlock radio) {
+            // Reuse CEE's placement tick to register missing terminals on existing radios.
+            server.scheduleTick(worldPosition, radio, 1);
+        }
+    }
+
     private WaveformBuffer waveform=new WaveformBuffer(1024);
     private UUID epoch=UUID.randomUUID();
-    private final Map<UUID,Double> sentThrough=new HashMap<>();
+    private record Cursor(UUID lease,double through) {}
+    private final Map<UUID,Cursor> sentThrough=new HashMap<>();
+    private final ScopeNetworking.Rotation observers = new ScopeNetworking.Rotation();
+    private double evictedThrough = -1;
+    private final ScopeNetworking.Rotation audioRotation = new ScopeNetworking.Rotation();
+    private final Set<UUID> playbackRecipients = new HashSet<>();
+    private UUID playbackInstance;
     private static final class AudioDelivery {
         double through=-1;
         final Map<UUID,Double> listeners=new HashMap<>();
@@ -54,7 +68,12 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
     private long receivedAtGameTick=Long.MIN_VALUE;
     public InstrumentBlockEntity(BlockEntityType<?> type,BlockPos pos,BlockState state) { super(type,pos,state); }
     @Override public void addBehaviours(List<BlockEntityBehaviour> behaviours) {}
-    public void resetObservations() { waveform=new WaveformBuffer(1024);epoch=UUID.randomUUID();sentThrough.clear(); }
+    public UUID observationEpoch() { return epoch; }
+    @Override public void invalidate() {
+        if (level instanceof ServerLevel) nativeUnavailable();
+        super.invalidate();
+    }
+    private void resetObservations() { waveform=new WaveformBuffer(1024);evictedThrough=-1;epoch=UUID.randomUUID();sentThrough.clear(); }
     @Override public void electromagnetism$publishWaveform(com.electromagnetism.simulation.SimulationProtocol.Waveform frame) {
         if (!(level instanceof ServerLevel server) || !server.getServer().isSameThread())
             throw new IllegalStateException("Waveform publication requires the server thread");
@@ -65,7 +84,10 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
             double end=frame.samples().getLast().time();
             if(end>audio.through){
                 setChanged();
-                AudioNetworking.output(server,worldPosition,frame,audio.through,audio.listeners);
+                var instance=frame.positive().device().instance();
+                if (playbackInstance!=null && !playbackInstance.equals(instance)) stopPlayback(server);
+                playbackInstance=instance;
+                AudioNetworking.output(server,worldPosition,frame,audio.through,audio.listeners,audioRotation,playbackRecipients);
                 audio.through=end;
                 audio.listeners.clear();
             }
@@ -84,35 +106,45 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
         if(!nativeAvailable)return;
         nativeAvailable=false;resetObservations();
         if(level instanceof ServerLevel server) {
-            if(getBlockState().getBlock() instanceof RadioBlock radio && !radio.transmitter()){
-                var device=com.george_vi.electroenergetics.devices.device.DevicesSavedData.load(server).getDevice(worldPosition);
-                if(device instanceof com.electromagnetism.integration.cee.nativebridge.CeeDeviceIdentity identity)AudioNetworking.stopOutput(server,worldPosition,identity.electromagnetism$nativeIdentity().instance());
-            }
-            int count=0;
+            stopPlayback(server);
             for(var player:server.players()) {
-                if(ScopeNetworking.subscribed(player,worldPosition,server.getGameTime()) && count++<16)
+                if(ScopeNetworking.subscribed(player,worldPosition,server.getGameTime()))
                     ScopeNetworking.send(player,new ScopeNetworking.Frame(worldPosition,epoch,List.of()));
             }
         }
     }
+    private void stopPlayback(ServerLevel server) {
+        if (playbackInstance==null) return;
+        AudioNetworking.stopOutput(server,worldPosition,playbackInstance,playbackRecipients);
+        playbackRecipients.clear();
+        playbackInstance=null;
+    }
+
     private void sendObservations(long tick) {
-        if(tick%2==0 && level instanceof ServerLevel server) {
+        if (level instanceof ServerLevel server) {
             var snapshot=waveform.snapshot();
-            var active=new HashSet<UUID>();int observers=0;
-            for(var player:server.players()) {
-                if(!ScopeNetworking.subscribed(player,worldPosition,tick)||observers++>=16) continue;
-                active.add(player.getUUID());double after=sentThrough.getOrDefault(player.getUUID(),-1.0);
-                var pending=new ArrayList<>(snapshot.stream().filter(s->s.timeSeconds()>after).toList());
-                if(pending.size()>256) {
-                    pending=new ArrayList<>(pending.subList(pending.size()-256,pending.size()));
-                    var first=pending.getFirst();pending.set(0,new WaveformBuffer.Sample(first.timeSeconds(),OptionalDouble.empty(),WaveformBuffer.Quality.MISSING));
-                }
-                if(!pending.isEmpty()) {
-                    ScopeNetworking.send(player,new ScopeNetworking.Frame(worldPosition,epoch,pending));
-                    sentThrough.put(player.getUUID(),pending.getLast().timeSeconds());
+            var eligible = server.players().stream().filter(p -> ScopeNetworking.subscribed(p,worldPosition,tick)).toList();
+            sentThrough.keySet().retainAll(eligible.stream().map(p -> p.getUUID()).toList());
+            for (var player : eligible) {
+                var lease=ScopeNetworking.lease(player);
+                var prior=sentThrough.get(player.getUUID());
+                if (prior==null || !prior.lease().equals(lease))
+                    sentThrough.put(player.getUUID(),new Cursor(lease,evictedThrough));
+            }
+            for (var player : observers.select(eligible)) {
+                var cursor=sentThrough.get(player.getUUID());
+                double after=cursor.through();
+                var pending = new ArrayList<>(snapshot.stream().filter(sample -> sample.timeSeconds() > after).toList());
+                if (after < evictedThrough && !pending.isEmpty())
+                    pending.set(0,new WaveformBuffer.Sample(pending.getFirst().timeSeconds(),OptionalDouble.empty(),WaveformBuffer.Quality.MISSING));
+                int limit = ScopeNetworking.Frame.MAX_SAMPLES;
+                for (int start = 0; start < pending.size(); start += limit) {
+                    var batch = pending.subList(start, Math.min(start + limit, pending.size()));
+                    ScopeNetworking.send(player, new ScopeNetworking.Frame(worldPosition, epoch, batch));
+                    sentThrough.put(player.getUUID(), new Cursor(cursor.lease(),batch.getLast().timeSeconds()));
                 }
             }
-            sentThrough.keySet().retainAll(active);
+
         }
     }
     public List<WaveformBuffer.Sample> samples() { return waveform.snapshot(); }
@@ -120,11 +152,14 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
         return receivedAtGameTick==Long.MIN_VALUE || level==null || level.getGameTime()-receivedAtGameTick>5 || waveform.snapshot().isEmpty();
     }
     public void receive(UUID nextEpoch,List<WaveformBuffer.Sample> samples) {
-        if(!epoch.equals(nextEpoch)) { waveform=new WaveformBuffer(1024);epoch=nextEpoch; }
+        if(!epoch.equals(nextEpoch)) { waveform=new WaveformBuffer(1024);evictedThrough=-1;epoch=nextEpoch; }
         var existing=waveform.snapshot();double last=existing.isEmpty()?-1:existing.getLast().timeSeconds();
+        int appended = 0;
         for(var s:samples) if(s.timeSeconds()>last) {
-            waveform.append(s);last=s.timeSeconds();
+            waveform.append(s);appended++;last=s.timeSeconds();
             if(level!=null)receivedAtGameTick=level.getGameTime();
         }
+        int evicted = existing.size() + appended - 1024;
+        if (evicted > 0) evictedThrough = existing.get(evicted - 1).timeSeconds();
     }
 }

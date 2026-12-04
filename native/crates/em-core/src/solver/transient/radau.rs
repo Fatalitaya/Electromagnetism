@@ -7,7 +7,7 @@ pub(super) const INVERSE: [[f64; 2]; 2] = [[1.5, 0.5], [-4.5, 2.5]];
 // Standalone replays hold the integration and error-control policy fixed across tolerances.
 pub(super) fn reference_replay() -> bool {
     static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *REFERENCE.get_or_init(|| std::env::var("EM_BRIDGE_REFERENCE").as_deref() == Ok("1"))
+    *REFERENCE.get_or_init(|| ["EM_GAME_REFERENCE","EM_BRIDGE_REFERENCE"].iter().any(|key|std::env::var(key).as_deref()==Ok("1")))
 }
 
 pub(super) fn enabled(open_bridge: bool) -> bool {
@@ -181,7 +181,7 @@ impl TransientCircuit {
         };
         let sample = seed.sampler.sample_at_end(seed.time_seconds, end)?;
         let [pa, pb] = phases;
-        self.settle_radau(seed, end, h, a, b, pa, pb, sample).await
+        self.settle_radau(seed, end, h, a, b, pa, pb, sample,false).await
     }
 
     pub(crate) async fn bridge_stage_pair(&self, seconds: f64)
@@ -202,17 +202,22 @@ impl TransientCircuit {
         Ok([full, reduced])
     }
 
-    async fn full_radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2], phases: &[Phases; 2])
+    pub(super) async fn full_radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2], phases: &[Phases; 2])
         -> Result<[dc::DcOperatingPoint; 2], SolveError> {
+        progress::game_stage();
+        if self.branches.iter().any(|b| matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
+            progress::carrier_step(false);
+        }
         let end = t[1];
         if let Some(plan) = self.linear_storage_plan().await? {
             let n = self.layout.size;
             match plan.stages(self, seed, h).await {
-                Ok(x) => {
+                Ok(x) if self.verify_stage_residual(seed,[&x[..n],&x[n..]],t,phases,h,1.0).await? => {
                     let a = dc::point(&self.branches, t[0], &self.layout, &x[..n]).await?;
                     let b = dc::point(&self.branches, end, &self.layout, &x[n..]).await?;
                     return Ok([a, b]);
                 }
+                Ok(_) => {}
                 Err(e) if self.layout.series.is_some() && e.retryable() => {}
                 Err(e) => return Err(e),
             }
@@ -241,6 +246,7 @@ impl TransientCircuit {
         let stamp = |i: usize, x: &[f64], mut jacobian: Option<&mut Matrix>, residual: &mut [f64],
                      tolerance: &mut [f64]| -> Result<(), SolveError> {
             let branch = &self.branches[i];
+            let thermal = (!reference_replay()).then(||branch.element.fixed_resistance_thermal_row()).flatten();
             let map = &self.layout.mappings[i];
             let eval = |stage: usize| {
                 evaluate_at_phase(
@@ -255,6 +261,14 @@ impl TransientCircuit {
                 for (r, row) in map.iter().enumerate() {
                     let Some(row) = row else { continue };
                     let row = s * n + row;
+                    // Fixed resistance makes this heat balance downstream of all electrical rows.
+                    // Carry seed temperature in the stage vector until the currents converge.
+                    if thermal == Some(r) {
+                        residual[row] += x[row] - seed.operating_point.branches[i].local_values[r];
+                        tolerance[row] = 1e-8;
+                        if let Some(matrix)=jacobian.as_deref_mut() {matrix.add_solver(row,row,1.0)?;}
+                        continue;
+                    }
                     tolerance[row] =
                         crate::solver::newton::residual_tolerance(&stage.residual_units[r]);
                     residual[row] += stage.residual[r];
@@ -285,15 +299,37 @@ impl TransientCircuit {
         };
 
         let anchor = x.clone();
-        let mut fixed = Matrix::new(2 * n)?;
+        // Only these branches have phase-independent fixed Jacobians. All other linear
+        // stamps may depend on time or phase and require a fresh assembly.
+        let mut coefficients=Vec::new();
+        let reusable=!reference_replay() && self.branches.iter().all(|branch| {
+            let parameter=match &branch.element {
+                Element::DcVoltageSource {..} | Element::SineVoltageSource {..} | Element::ShaftBoundary {..}
+                    | Element::AcShaft {..} => 0.0,
+                Element::Resistor {ohms} | Element::Meter {ohms} => *ohms,
+                Element::Capacitor {farads} => *farads,
+                Element::Inductor {henries} => *henries,
+                e if e.fixed_resistance_thermal_row().is_some() => return false,
+                e if e.is_nonlinear() => 0.0,
+                _ => return false,
+            };
+            coefficients.push(parameter.to_bits());
+            true
+        });
+        let cached=if reusable { self.layout.fixed_stage.lock().unwrap().as_ref()
+            .filter(|(step,key,_)| *step==h.to_bits() && key==&coefficients)
+            .map(|(_,_,m)|m.clone()) } else { None };
+        let mut assembly_matrix=if cached.is_none(){Some(Matrix::new(2*n)?)}else{None};
         let mut base_residual = vec![0.0; 2 * n];
         let mut base_tolerance = vec![1e-12; 2 * n];
         let mut nonlinear = Vec::new();
         let mut junctions = Vec::new();
         let mut changing = vec![false; n];
+        let variable=|b:&DcBranch|b.element.is_nonlinear()
+            && (reference_replay() || b.element.fixed_resistance_thermal_row().is_none());
         for (i, branch) in self.branches.iter().enumerate() {
             checkpoint().await;
-            if branch.element.is_nonlinear() {
+            if variable(branch) {
                 nonlinear.push(i);
                 let map = &self.layout.mappings[i];
                 crate::solver::newton::Junction::collect(branch, map, &mut junctions);
@@ -301,12 +337,25 @@ impl TransientCircuit {
                     changing[row] = true;
                 }
             } else {
-                stamp(i, &anchor, Some(&mut fixed), &mut base_residual, &mut base_tolerance)?;
+                stamp(i, &anchor, assembly_matrix.as_mut(), &mut base_residual, &mut base_tolerance)?;
             }
         }
+        progress::fixed_block(assembly,cached.is_some());
+        let fixed=cached.unwrap_or_else(|| {
+            let matrix=std::sync::Arc::new(assembly_matrix.unwrap());
+            if reusable {
+                *self.layout.fixed_stage.lock().unwrap()=Some((h.to_bits(),coefficients,matrix.clone()));
+            }
+            matrix
+        });
+        let fixed=fixed.as_ref();
         let changing: Vec<_> = (0..2 * n).filter(|&r| changing[r % n]).collect();
+        let reduction = if reference_replay() { None } else { symbolic.stage_reduction(&fixed, &changing, h).await? };
+        let affine=if nonlinear.is_empty() && !reference_replay() {
+            Some(symbolic.affine_stage(&fixed,h).await?)
+        } else {None};
         let mut direct = nonlinear.len() == self.branches.len();
-        let mut jacobian = fixed.clone();
+        let mut jacobian = (*fixed).clone();
         let mut residual = base_residual.clone();
         let mut tolerance = base_tolerance.clone();
         let mut delta = vec![0.0; 2 * n];
@@ -324,7 +373,7 @@ impl TransientCircuit {
                 for (i, branch) in self.branches.iter().enumerate() {
                     checkpoint().await;
                     // Re-evaluate every original residual. Affine derivatives are already in fixed.
-                    let matrix = branch.element.is_nonlinear().then_some(&mut jacobian);
+                    let matrix = variable(branch).then_some(&mut jacobian);
                     stamp(i, &x, matrix, &mut residual, &mut tolerance)?;
                 }
             } else {
@@ -351,13 +400,22 @@ impl TransientCircuit {
                 continue;
             }
             let rhs: Vec<_> = residual.iter().map(|v| -v).collect();
-            let dx = jacobian.solve_newton_async(&rhs, symbolic).await?;
+            let reduced = match &reduction {
+                Some(plan) => plan.solve_stage(&fixed, &jacobian, &changing, &rhs).await?,
+                None => None,
+            };
+            let dx = match reduced {
+                Some(dx) => dx,
+                None if affine.is_some() => affine.as_ref().unwrap().solve(&rhs,symbolic).await?,
+                None => jacobian.solve_newton_async(&rhs, symbolic).await?,
+            };
             if balanced
                 && dx.iter().enumerate().all(|(r, d)| {
                     d.abs()
                         <= self.layout.unknown_units[r % n].absolute_tolerance() + 1e-9 * x[r].abs()
                 })
             {
+                if !reference_replay() {self.recover_stage_heat(seed,h,&mut x)?;}
                 let a = dc::point(&self.branches, t[0], &self.layout, &x[..n]).await?;
                 let b = dc::point(&self.branches, end, &self.layout, &x[n..]).await?;
                 return Ok([a, b]);
@@ -373,11 +431,58 @@ impl TransientCircuit {
                 *value += alpha * delta;
             }
         }
-        Err(rejected("Radau coupled Newton iteration failed").into())
+        residual.fill(0.0);
+        for i in 0..self.branches.len() {
+            stamp(i,&x,None,&mut residual,&mut tolerance)?;
+        }
+        Err(crate::solver::newton::residual_details("Radau coupled Newton iteration failed",
+            &self.branches,&self.layout,&residual,&tolerance).into())
     }
 
-    async fn settle_radau(&self, seed: &AcceptedState, end: f64, h: f64,
-        a: dc::DcOperatingPoint, b: dc::DcOperatingPoint, pa: Phases, pb: Phases, sample: Option<f64>)
+    fn recover_stage_heat(
+        &self,
+        seed: &AcceptedState,
+        h: f64,
+        x: &mut [f64],
+    ) -> Result<(), SolveError> {
+        let n = self.layout.size;
+        for (i, branch) in self.branches.iter().enumerate() {
+            let Some(local_row) = branch.element.fixed_resistance_thermal_row() else {
+                continue;
+            };
+            let (model, _) = branch.element.thermal_node().unwrap();
+            let old = seed.operating_point.branches[i].local_values[local_row];
+            let loss = |stage: usize| {
+                let values = self.layout.local(i, &x[stage * n..]);
+                match branch.element {
+                    Element::TappedWire(wire) => wire.fixed_heating_watts(&values),
+                    _ => model.ambient_ohms * values[2] * values[2],
+                }
+            };
+            let rate = h / model.heat_capacity_joules_per_kelvin;
+            let cooling = model.conductance_watts_per_kelvin;
+            let k = rate * cooling;
+            let forcing = [
+                rate * (loss(0) - cooling * old),
+                rate * (loss(1) - cooling * old),
+            ];
+            let det = (1.5 + k) * (2.5 + k) + 2.25;
+            let a = old + ((2.5 + k) * forcing[0] - 0.5 * forcing[1]) / det;
+            let b = old + (4.5 * forcing[0] + (1.5 + k) * forcing[1]) / det;
+            if !det.is_finite() || !a.is_finite() || !b.is_finite() {
+                return Err(SolveError::Subdivide(rejected(
+                    "Thermal stage exceeds coefficient range",
+                )));
+            }
+            let row = self.layout.mappings[i][local_row].unwrap();
+            x[row] = a;
+            x[n + row] = b;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn settle_radau(&self, seed: &AcceptedState, end: f64, h: f64,
+        a: dc::DcOperatingPoint, b: dc::DcOperatingPoint, pa: Phases, pb: Phases, sample: Option<f64>, dense:bool)
         -> Result<(bool, AcceptedState), SolveError> {
         let stage_time = seed.time_seconds + h / 3.0;
         let damping = self.radau_damping(&seed.operating_point, &a, &b);
@@ -387,10 +492,10 @@ impl TransientCircuit {
             .enumerate()
             .any(|(i, p)| self.protection_triggered(i, p));
         let weighted = self
-            .observe_stage(seed, stage_time, 0.75 * h, h / 3.0, None, a, pa, false)
+            .observe_stage(seed, stage_time, 0.75 * h, h / 3.0, None, a, pa, false,dense,dense)
             .await?;
         let mut endpoint = self
-            .observe_stage(&weighted, end, 0.25 * h, h - h / 3.0, sample, b, pb, false)
+            .observe_stage(&weighted, end, 0.25 * h, h - h / 3.0, sample, b, pb, false,dense,false)
             .await?;
         endpoint.energy.numerical_damping_joules += damping;
         if !endpoint.energy.is_finite() {

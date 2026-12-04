@@ -31,12 +31,19 @@ public final class NativeProtection {
                 "ambientKelvin", 293.15, "tripKelvin", tripKelvin);
     }
 
+    static Map<String, Double> instrument(double ohms, double ratedLossWatts) {
+        var config=com.electromagnetism.config.ModConfigs.server();
+        double cooling=ratedLossWatts/config.instrumentRatedRiseKelvin.getF();
+        double capacity=cooling*config.instrumentThermalSeconds.getF();
+        return thermal(ohms, capacity, cooling, config.instrumentTripKelvin.getF());
+    }
+
     public static Map<String, Double> gauge(boolean voltmeter) {
         double ohms = voltmeter ? 1e6 : 0.01;
         double rating = voltmeter ? CEEConfigs.server().voltageValues.maxVoltmeterVoltage.get()
                 : CEEConfigs.server().voltageValues.maxAmmeterCurrent.get();
         double lossWatts = voltmeter ? rating * rating / ohms : rating * rating * ohms;
-        return thermal(ohms, lossWatts / 100, lossWatts / 100, 393.15);
+        return instrument(ohms, lossWatts);
     }
 
     public static Map<String, Double> indicator() {

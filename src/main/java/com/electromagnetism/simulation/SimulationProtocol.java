@@ -1,5 +1,7 @@
 package com.electromagnetism.simulation;
 
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -35,9 +37,28 @@ public final class SimulationProtocol {
         }
     }
     /** Parallel branches retain separate identities for state migration and measurement. */
-    public record Branch(UUID id, PortId positive, PortId negative, String model, Map<String, Double> parameters, List<PortId> additionalPorts) {
+    public record Branch(UUID id, PortId positive, PortId negative, String model, Map<String, Double> parameters, List<PortId> additionalPorts, IntervalValue audio) {
+        public Branch(UUID id, PortId positive, PortId negative, String model, Map<String,Double> parameters, List<PortId> additionalPorts) {
+            this(id,positive,negative,model,parameters,additionalPorts,null);
+        }
         public Branch {
             Objects.requireNonNull(id); Objects.requireNonNull(positive); Objects.requireNonNull(negative);
+            if (audioModel(model) && parameters.containsKey("startSeconds")) {
+                if (audio!=null) throw new IllegalArgumentException("Duplicate audio window");
+                var legacy = new HashMap<>(parameters);
+                double start = legacy.remove("startSeconds");
+                var samples = new double[800];
+                for (int j=0;j<samples.length;j++) {
+                    var sample=legacy.remove("sample"+j);
+                    if (sample==null) throw new IllegalArgumentException("Incomplete legacy audio window");
+                    samples[j]=sample;
+                }
+                audio = new IntervalValue(id,positive.device(),samples,start,null);
+                parameters = legacy;
+            }
+            if (audioModel(model) != (audio != null) || audio != null && (!audio.branch().equals(id)
+                    || !audio.owner().equals(positive.device()) || audio.radiansPerSecond()!=null))
+                throw new IllegalArgumentException("Audio window does not match branch");
             Objects.requireNonNull(model); parameters = Map.copyOf(parameters);
             additionalPorts = List.copyOf(additionalPorts);
             parameters.values().forEach(SimulationProtocol::finite);
@@ -45,6 +66,9 @@ public final class SimulationProtocol {
         public Branch(UUID id, PortId positive, PortId negative, String model, Map<String, Double> parameters) {
             this(id, positive, negative, model, parameters, List.of());
         }
+    }
+    static boolean audioModel(String model) {
+        return model.equals("audio_source") || model.equals("radio_transmitter") || model.equals("broadcast_transmitter");
     }
     public sealed interface TickEdit permits Topology, Parameters, WaveformSubscription, IntervalInputs {
         Revision revision();
@@ -70,8 +94,11 @@ public final class SimulationProtocol {
             this(revision, devices, branches, RemovalDisposition.REJECT_ENERGIZED);
         }
     }
-    public record BranchParameters(UUID id, String model, Map<String, Double> parameters) {
+    public record BranchParameters(UUID id, String model, Map<String, Double> parameters, IntervalValue audio) {
+        public BranchParameters(UUID id,String model,Map<String,Double> parameters) { this(id,model,parameters,null); }
         public BranchParameters {
+            if (audio!=null && (!audioModel(model) || !id.equals(audio.branch()) || audio.radiansPerSecond()!=null))
+                throw new IllegalArgumentException("Audio parameter target mismatch");
             Objects.requireNonNull(id); Objects.requireNonNull(model); parameters = Map.copyOf(parameters);
             parameters.values().forEach(SimulationProtocol::finite);
         }
@@ -118,7 +145,16 @@ public final class SimulationProtocol {
      * Missing frequency or phase is empty. Phase is in radians at the window start. Peaks are
      * maxima of accepted integration samples.
      */
-    public record Reading(UUID branch, double windowStart, double windowEnd,
+    public enum EffectOutcome { DELIVERED, DEFERRED, RETIRED, LEGACY_SETTLED }
+    public record EffectReceipt(UUID event, EffectOutcome outcome) {
+        public EffectReceipt { Objects.requireNonNull(event); Objects.requireNonNull(outcome); }
+    }
+    public record DeliveryReceipt(Revision revision, double acceptedTime, List<EffectReceipt> effects) {
+        public DeliveryReceipt { Objects.requireNonNull(revision); finite(acceptedTime); effects=List.copyOf(effects); }
+    }
+
+    public enum ReadingSource { BRANCH, TERMINAL_DIFFERENCE }
+    public record Reading(UUID branch, ReadingSource source, double windowStart, double windowEnd,
                           double endVoltage, double endCurrent,
                           double meanVoltage, double rmsVoltage, double peakVoltage,
                           double meanCurrent, double rmsCurrent, double peakCurrent,
@@ -126,7 +162,7 @@ public final class SimulationProtocol {
                           OptionalDouble frequency, OptionalDouble phase, OptionalDouble temperatureKelvin, OptionalDouble torqueNewtonMetres,
                           double totalAbsorbedEnergy,double totalReturnedEnergy,double totalDissipatedEnergy) {
         public Reading {
-            Objects.requireNonNull(branch); interval(windowStart, windowEnd);
+            Objects.requireNonNull(branch); Objects.requireNonNull(source); interval(windowStart, windowEnd);
             finite(endVoltage); finite(endCurrent);
             finite(meanVoltage); positive(rmsVoltage); positive(peakVoltage);
             finite(meanCurrent); positive(rmsCurrent); positive(peakCurrent);
@@ -178,8 +214,13 @@ public final class SimulationProtocol {
                 throw new IllegalArgumentException("Unavailable/rejected result cannot publish readings");
         }
     }
-    public record WaveformChannel(UUID channel, PortId positive, PortId negative) {
-        public WaveformChannel { Objects.requireNonNull(channel); Objects.requireNonNull(positive); Objects.requireNonNull(negative); }
+    public enum ChannelPurpose { WAVEFORM, TERMINAL_DIFFERENCE }
+    public record WaveformChannel(UUID channel, PortId positive, PortId negative, ChannelPurpose purpose) {
+        public WaveformChannel(UUID channel, PortId positive, PortId negative) {
+            this(channel,positive,negative,ChannelPurpose.WAVEFORM);
+        }
+        public boolean voltmeter() { return purpose == ChannelPurpose.TERMINAL_DIFFERENCE; }
+        public WaveformChannel { Objects.requireNonNull(purpose); Objects.requireNonNull(channel); Objects.requireNonNull(positive); Objects.requireNonNull(negative); }
     }
     /**
      * Bandwidth is the combined −3 dB corner of four cascaded low-pass stages. Output samples
@@ -196,10 +237,9 @@ public final class SimulationProtocol {
                 throw new IllegalArgumentException("Invalid waveform bandwidth, identity or resource limits");
         }
     }
-    public record Snapshot(Revision revision, String modVersion, double acceptedTime, byte[] payload) {
+    public record Snapshot(Revision revision, double acceptedTime, byte[] payload) {
         public Snapshot {
-            Objects.requireNonNull(revision); Objects.requireNonNull(modVersion); positive(acceptedTime);
-            if (modVersion.isBlank()) throw new IllegalArgumentException("Missing mod metadata");
+            Objects.requireNonNull(revision); positive(acceptedTime);
             payload = payload.clone();
         }
         @Override public byte[] payload() { return payload.clone(); }
@@ -220,6 +260,14 @@ public final class SimulationProtocol {
                 if(samples.length!=800 || !Double.isFinite(audioStart) || audioStart<0)throw new IllegalArgumentException("Invalid audio interval");
                 for(double v:samples)if(!Double.isFinite(v)||Math.abs(v)>1)throw new IllegalArgumentException("Invalid audio sample");
             } else if(!Double.isFinite(radiansPerSecond))throw new IllegalArgumentException("Invalid shaft speed");
+        }
+        @Override public boolean equals(Object other) {
+            return other instanceof IntervalValue v && branch.equals(v.branch) && owner.equals(v.owner)
+                    && Double.compare(audioStart,v.audioStart)==0 && Objects.equals(radiansPerSecond,v.radiansPerSecond)
+                    && Arrays.equals(samples,v.samples);
+        }
+        @Override public int hashCode() {
+            return 31*Objects.hash(branch,owner,audioStart,radiansPerSecond)+Arrays.hashCode(samples);
         }
         @Override public double[] samples(){return samples==null?null:samples.clone();}
     }

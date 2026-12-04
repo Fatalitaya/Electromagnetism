@@ -78,6 +78,7 @@ public abstract class NativeSableTransfersMixin implements NativeSableTransfers 
         for(var device:next.values())for(var feature:DevicesSavedData.getFeatureTypesOf(device))features.get(feature.id).add(device);
         DEVICES_BY_POS.clear();DEVICES_BY_POS.putAll(next);
         for(int n=0;n<DEVICES_BY_FEATURE_TYPE.length;n++)DEVICES_BY_FEATURE_TYPE[n]=features.get(n);
+        CircuitChanges.invalidate(level);
         devicesToAddSable.clear();devicesToInitialize.removeIf(retired::contains);
         for(var old:retired)((CeeDeviceIdentity)old).electromagnetism$retireTransferredDevice();
         var infrastructure=InfrastructureSavedData.load(level);

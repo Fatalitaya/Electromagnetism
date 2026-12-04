@@ -328,10 +328,12 @@ SCENE = r"""
         summary.domains=[];
         var report=data.ticker.electromagnetism$nativeProgress();
         if(report.isPresent()){
+            summary.captureMs=report.get().captureNanos()/1e6;
+            summary.captureToDeliveryMs=report.get().captureToDeliveryNanos()/1e6;
             summary.status=String(report.get().diagnostic().status());
             report.get().domains().forEach(function(d){
                 summary.domains.push({session:String(d.session()),tick:d.tick(),completed:d.lastCompletedTick(),
-                    skips:d.consecutiveSkips(),solveMs:d.lastSolveNanos()/1e6,status:String(d.diagnostic().status()),
+                    skips:d.consecutiveSkips(),solveMs:d.lastSolveNanos()/1e6,nativeMs:d.nativeNanos()/1e6,queueMs:d.queueNanos()/1e6,waitMs:d.waitNanos()/1e6,deliveryMs:d.deliveryNanos()/1e6,status:String(d.diagnostic().status()),
                     reason:String(d.diagnostic().reason())});
             });
         }
@@ -356,9 +358,10 @@ SCENE = r"""
     if(action==='benchmark'){
         var progress=data.ticker.electromagnetism$nativeProgress();
         var domains=[];
+        if(progress.isPresent()){summary.captureMs=progress.get().captureNanos()/1e6;summary.captureToDeliveryMs=progress.get().captureToDeliveryNanos()/1e6;}
         if(progress.isPresent())progress.get().domains().forEach(function(d){
             domains.push({session:String(d.session()),tick:d.tick(),completed:d.lastCompletedTick(),attempts:d.attemptedTicks(),
-                accepted:d.completedTicks(),solveMs:d.lastSolveNanos()/1e6,status:String(d.diagnostic().status()),
+                accepted:d.completedTicks(),solveMs:d.lastSolveNanos()/1e6,nativeMs:d.nativeNanos()/1e6,queueMs:d.queueNanos()/1e6,waitMs:d.waitNanos()/1e6,deliveryMs:d.deliveryNanos()/1e6,status:String(d.diagnostic().status()),
                 reason:String(d.diagnostic().reason())});
         });
         var rotor=entity(byName.rotor), source=summary.readings.exciter;

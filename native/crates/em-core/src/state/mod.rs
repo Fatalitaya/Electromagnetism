@@ -32,6 +32,7 @@ pub type InitialConditions = HashMap<Id, InitialStorage>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AcceptedState {
+    pub(crate) envelope: Option<std::sync::Arc<crate::solver::transient::EnvelopeHistory>>,
     pub time_seconds: f64,
     pub operating_point: DcOperatingPoint,
     pub energy: EnergyLedger,

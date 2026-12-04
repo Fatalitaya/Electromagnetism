@@ -13,7 +13,9 @@ import java.util.*;
 /** Timebase, pan and trigger controls affect the client's view of captured samples. */
 public final class OscilloscopeScreen extends Screen {
     private final InstrumentBlockEntity instrument;
+    private UUID epoch;
     private double volts = 0.02, seconds = 0.1, center, timeOffset;
+    private boolean autoScalePending = true;
     private final List<Button> controls = new ArrayList<>();
     private List<WaveformBuffer.Sample> frozen;
     private int subscriptionTicks;
@@ -25,6 +27,7 @@ public final class OscilloscopeScreen extends Screen {
     public OscilloscopeScreen(InstrumentBlockEntity instrument) {
         super(Component.translatable("electromagnetism.scope.title"));
         this.instrument = instrument;
+        this.epoch = instrument.observationEpoch();
     }
     @Override public boolean isPauseScreen() { return false; }
     private Component text(String key) { return Component.translatable("electromagnetism.scope." + key); }
@@ -40,7 +43,7 @@ public final class OscilloscopeScreen extends Screen {
         control(1, row, "gain_down", () -> volts = Math.min(1e6, volts * 2));
         control(2, row, "time_in", () -> seconds = Math.max(1e-6, viewport().secondsPerDivision() / 2));
         control(3, row, "time_out", () -> seconds = Math.min(60, viewport().secondsPerDivision() * 2));
-        control(4, row, "freeze", () -> { frozen = frozen == null ? List.copyOf(instrument.samples()) : null; });
+        button(4, row, "freeze", () -> { frozen = frozen == null ? List.copyOf(instrument.samples()) : null; });
         row += 23;
         control(0, row, "up", () -> center += volts);
         control(1, row, "down", () -> center -= volts);
@@ -51,24 +54,81 @@ public final class OscilloscopeScreen extends Screen {
             var samples=instrument.samples();
             trigger=new TriggeredCapture(0,samples.isEmpty()?0:samples.getLast().timeSeconds(),128,256); })
                 .bounds(left+8,row+23,140,20).build());
+        button(4, row + 23, "auto", this::autoScale);
         com.electromagnetism.content.instruments.ScopeNetworking.request(instrument.getBlockPos());
         addRenderableWidget(new ScopePanel(left, top, panelWidth, panelHeight));
     }
     private void control(int column, int y, String key, Runnable action) {
+        button(column, y, key, () -> {
+            autoScalePending = false;
+            action.run();
+        });
+    }
+    private void button(int column, int y, String key, Runnable action) {
         int slot = (panelWidth - 16) / 5;
         controls.add(Button.builder(text(key), b -> action.run()).bounds(left + 8 + column * slot, y, slot - 3, 20).build());
     }
     private String number(double value) { return String.format(Locale.ROOT, "%.3g", value == 0 ? 0 : value); }
+    @Override public void removed() {
+        if (minecraft!=null && minecraft.getConnection()!=null)
+            com.electromagnetism.content.instruments.ScopeNetworking.unsubscribe(instrument.getBlockPos());
+        super.removed();
+    }
     @Override public void tick() {
+        if (instrument.isRemoved()) { onClose(); return; }
+        if (!epoch.equals(instrument.observationEpoch())) {
+            epoch=instrument.observationEpoch();
+            frozen=null;
+            triggeredCapture=null;
+            triggered=false;
+            trigger=null;
+        }
         if (++subscriptionTicks%20==0) com.electromagnetism.content.instruments.ScopeNetworking.request(instrument.getBlockPos());
         if(triggered && triggeredCapture==null && trigger!=null) {
             trigger.accept(instrument.samples());triggeredCapture=trigger.result().orElse(null);
         }
+        if (autoScalePending) autoScale();
         if (instrument.isRemoved() || minecraft.level == null || minecraft.player == null
                 || minecraft.player.distanceToSqr(instrument.getBlockPos().getCenter()) > 64) onClose();
     }
+    private List<WaveformBuffer.Sample> displayedSamples() {
+        return frozen != null ? frozen : triggeredCapture != null ? triggeredCapture : instrument.samples();
+    }
+    private void autoScale() {
+        autoScalePending = true;
+        if (frozen == null && triggeredCapture == null && instrument.observationsStale()) return;
+        var samples = displayedSamples();
+        if (samples.size() < 2) return;
+        double low = Double.POSITIVE_INFINITY, high = Double.NEGATIVE_INFINITY;
+        int start = 0;
+        for (int i = 0; i < samples.size(); i++) {
+            var value = samples.get(i).value();
+            if (value.isEmpty()) {
+                start = i + 1;
+                continue;
+            }
+            low = Math.min(low, value.getAsDouble());
+            high = Math.max(high, value.getAsDouble());
+        }
+        if (low > high) return;
+        center = low / 2 + high / 2;
+        // Fit the observed range into six of the eight vertical divisions.
+        volts = low == high ? 0.02 : Math.clamp(high / 6 - low / 6, 1e-6, 1e6);
+        timeOffset = 0;
+        double span = samples.getLast().timeSeconds() - samples.getFirst().timeSeconds();
+        var recent = samples.subList(start, samples.size());
+        if (recent.size() >= 2 && high > low) {
+            var frequency = WaveformMeasurements.frequency(recent, center, true);
+            if (frequency.isPresent()) {
+                double continuousSpan = recent.getLast().timeSeconds() - recent.getFirst().timeSeconds();
+                span = Math.min(continuousSpan, 3 / frequency.getAsDouble());
+            }
+        }
+        seconds = Math.clamp(span / 10, 1e-6, 60);
+        autoScalePending = false;
+    }
     private ScopeViewport viewport() {
-        var samples = frozen != null ? frozen : triggeredCapture != null ? triggeredCapture : instrument.samples();
+        var samples = displayedSamples();
         var view = new ScopeViewport(volts, seconds, center, timeOffset);
         if (samples.size() < 2) return view;
         double history = samples.getLast().timeSeconds() - samples.getFirst().timeSeconds();
@@ -80,7 +140,7 @@ public final class OscilloscopeScreen extends Screen {
         g.drawString(font, title, left + 10, top + 9, 0xffffff);
         g.drawString(font, "4096 Sa/s | 256 Hz (-3 dB)", left + 110, top + 9, 0xaaaaaa);
         g.drawString(font, text(frozen != null || triggeredCapture != null ? "held" : triggered ? "armed" : "live"), left + panelWidth - 80, top + 9, 0x66ffaa);
-        var samples = frozen != null ? frozen : triggeredCapture != null ? triggeredCapture : instrument.samples();
+        var samples = displayedSamples();
         var view = viewport();
         g.fill(plotX, plotY, plotX + plotWidth, plotY + plotHeight, 0xff081014);
         for (int i = 0; i <= 10; i++) g.fill(plotX + i * plotWidth / 10, plotY, plotX + i * plotWidth / 10 + 1, plotY + plotHeight, 0xff263b43);
@@ -111,17 +171,20 @@ public final class OscilloscopeScreen extends Screen {
             }
             g.enableScissor(plotX, plotY, plotX + plotWidth, plotY + plotHeight);
             int previous = -1, previousY = 0;
+            int traceColor = stale ? 0xff667777 : 0xff55ff99;
             for (int col = 0; col < plotWidth; col++) {
                 if (invalid[col]) { g.fill(plotX + col, plotY, plotX + col + 1, plotY + plotHeight, 0x99ff5533); previous = -1; continue; }
                 if (low[col] > high[col]) continue;
                 int y1 = plotY + (int)(Math.clamp(view.verticalFraction(high[col]), -1, 2) * plotHeight);
                 int y2 = plotY + (int)(Math.clamp(view.verticalFraction(low[col]), -1, 2) * plotHeight);
-                g.fill(plotX + col, y1, plotX + col + 1, y2 + 1, stale ? 0xff667777 : 0xff55ff99);
+                g.fill(plotX + col, y1, plotX + col + 1, y2 + 1, traceColor);
                 int middle = (y1 + y2) / 2;
                 if (previous >= 0) {
+                    int lastY = previousY;
                     for (int x = previous + 1; x <= col; x++) {
                         int y = previousY + (middle - previousY) * (x - previous) / (col - previous);
-                        g.fill(plotX + x, y, plotX + x + 1, y + 1, stale ? 0xff667777 : 0xff55ff99);
+                        g.fill(plotX + x, Math.min(lastY, y), plotX + x + 1, Math.max(lastY, y) + 1, traceColor);
+                        lastY = y;
                     }
                 }
                 previous = col; previousY = middle;

@@ -1,6 +1,8 @@
 package com.electromagnetism.integration.cee.nativebridge;
 
 import com.electromagnetism.simulation.*;
+import com.electromagnetism.content.instruments.RadioDevice;
+import com.electromagnetism.content.instruments.AntennaDevice;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.*;
 import com.george_vi.electroenergetics.simulation.infrastructure.*;
@@ -23,11 +25,16 @@ final class NativeInstrumentAdapter implements NativeDeviceAdapter {
         var ports=context.ports();
         UUID main=branchId(device,"main");
         var p0=new PortId(id,0);var p1=new PortId(id,1);var internal=new PortId(id,2);
-        if(device instanceof com.electromagnetism.content.instruments.RadioDevice || device instanceof com.electromagnetism.content.instruments.AntennaDevice) {
+        if (device instanceof RadioDevice || device instanceof AntennaDevice) {
+            if (device instanceof RadioDevice radio) NativeRadioLinks.station(radio, branches, waveforms);
+            if (device instanceof AntennaDevice antenna && (!(antenna.radiationResistance > 0)
+                    || !Double.isFinite(antenna.radiationResistance) || !(antenna.couplingCapacitance > 0)
+                    || !Double.isFinite(antenna.couplingCapacitance)))
+                throw new IllegalArgumentException("Invalid antenna resistance or coupling capacitance");
             NativeRadioLinks.declare(device,descriptors,ports);devicesByBranch.put(main,device);return true;
         } else         if(device instanceof com.electromagnetism.content.instruments.MicrophoneDevice microphone) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
-            branches.add(new Branch(main,p0,p1,"audio_source",com.electromagnetism.content.instruments.AudioNetworking.input(infrastructure.level,microphone,captureTime)));devicesByBranch.put(main,device);
+            branches.add(new Branch(main,p0,p1,"audio_source",Map.of("sampleSeconds",1.0/16000,"peakVolts",1.0,"resistanceOhms",600.0),List.of(),com.electromagnetism.content.instruments.AudioNetworking.input(infrastructure.level,microphone,main,captureTime)));devicesByBranch.put(main,device);
         } else         if(device instanceof com.electromagnetism.content.instruments.OscilloscopeDevice) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
             branches.add(new Branch(main,p0,p1,"resistor",Map.of("resistanceOhms",1e6)));
@@ -86,13 +93,13 @@ final class NativeInstrumentAdapter implements NativeDeviceAdapter {
                 ports.put(new InWorldNode(pin,device.pos),terminals.get(pin));
                 UUID probe=branchId(device,"sync/"+pin);devicesByBranch.put(probe,device);
                 int next=pin/3*3+(pin+1)%3;
-                branches.add(new Branch(probe,terminals.get(pin),terminals.get(next),"thermal_fuse",thermal(1e6,loss/100,loss/100,393.15)));
+                branches.add(new Branch(probe,terminals.get(pin),terminals.get(next),"thermal_fuse",NativeProtection.instrument(1e6,loss)));
             }
         } else         if(device instanceof com.george_vi.electroenergetics.content.frequency_meter.FrequencyMeterDevice) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
             double rating=com.george_vi.electroenergetics.config.CEEConfigs.server().voltageValues.maxVoltmeterVoltage.get();
             double ratedLoss=rating*rating/1e6;
-            branches.add(new Branch(main,p0,p1,"thermal_fuse",thermal(1e6,ratedLoss/100,ratedLoss/100,393.15)));
+            branches.add(new Branch(main,p0,p1,"thermal_fuse",NativeProtection.instrument(1e6,ratedLoss)));
         } else         if(device instanceof com.george_vi.electroenergetics.content.gauge.GaugeDevice gauge) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
             branches.add(new Branch(main,p0,p1,"thermal_fuse",NativeProtection.gauge(gauge.voltmeter)));

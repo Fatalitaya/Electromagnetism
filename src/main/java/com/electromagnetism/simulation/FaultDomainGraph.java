@@ -24,24 +24,12 @@ final class FaultDomainGraph {
         frame.devices().forEach(d->root(parents,d.id()));
         frame.recipients().blockers().keySet().forEach(id->root(parents,id));
         for(var b:frame.branches())if(frame.recipients().effects().containsKey(b.id()))union(parents,b.positive().device(),new DeviceId(frame.recipients().effects().get(b.id()),0));
-        for(var waveform:frame.waveforms())union(parents,waveform.positive().device(),waveform.negative().device());
+        for(var waveform:frame.waveforms())if(!waveform.voltmeter())union(parents,waveform.positive().device(),waveform.negative().device());
         for(var b:frame.branches()) {
             union(parents,b.positive().device(),b.negative().device());
             b.additionalPorts().forEach(p->union(parents,b.positive().device(),p.device()));
         }
-        // Domains must advance interacting radios on the same accepted clock.
-        var antennas = frame.branches().stream().filter(b -> b.model().equals("broadcast_antenna")).toList();
-        for (var station : frame.branches()) {
-            if (!station.model().startsWith("broadcast_")) continue;
-            double reach = station.model().equals("broadcast_antenna") ? 256 : 4;
-            for (var antenna : antennas) {
-                double dx = station.parameters().get("xBlocks") - antenna.parameters().get("xBlocks");
-                double dy = station.parameters().get("yBlocks") - antenna.parameters().get("yBlocks");
-                double dz = station.parameters().get("zBlocks") - antenna.parameters().get("zBlocks");
-                if (dx*dx + dy*dy + dz*dz <= reach*reach)
-                    union(parents,station.positive().device(),antenna.positive().device());
-            }
-        }
+        // Antenna pair branches already join all coupled devices through additionalPorts.
         var networks=new HashMap<Long,DeviceId>();
         frame.recipients().mechanicalNetworks().forEach((id,network)->{
             var previous=networks.putIfAbsent(network,id);if(previous!=null)union(parents,id,previous);
@@ -98,7 +86,7 @@ final class FaultDomainGraph {
         }
         for (var channel : frame.waveforms()) {
             var slice = owner.apply(channel.positive().device());
-            if (slice != null) slice.waveforms.add(channel);
+            if (slice != null && (!channel.voltmeter() || owner.apply(channel.negative().device())==slice)) slice.waveforms.add(channel);
         }
         for (var assembly : recipients.assemblies()) {
             var slice = owner.apply(new DeviceId(assembly.identity(), 0));

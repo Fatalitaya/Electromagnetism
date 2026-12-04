@@ -15,6 +15,8 @@ pub struct ChannelState {
     pub poles: [f64; 4],
     pub samples: VecDeque<(f64, f64)>,
     pub dropped: u64,
+    /// Integrated raw differential voltage squared for the current accepted meter window.
+    pub square_volt_seconds: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -71,7 +73,7 @@ impl Sampler {
                 channel: channel.clone(),
                 poles: [voltage; 4],
                 samples: VecDeque::new(),
-                dropped: 0,
+                dropped: 0, square_volt_seconds: 0.0,
             });
         }
         Ok(Self {
@@ -120,7 +122,7 @@ impl Sampler {
         Self {
             channels: self.channels.iter().map(|c| ChannelState {
                 channel: c.channel.clone(), poles: c.poles,
-                samples: VecDeque::new(), dropped: 0,
+                samples: VecDeque::new(), dropped: 0, square_volt_seconds:c.square_volt_seconds,
             }).collect(),
             origin: self.origin, next_index: self.next_index,
             aligned_time: self.aligned_time,
@@ -179,6 +181,7 @@ impl Sampler {
         if self.channels.is_empty() { return Ok(()); }
         // All four trapezoidal stages share the substep endpoints and input ramp. The output grid
         // limits step size to one sample and bandwidth to one eighth of the sample rate.
+        let timing=crate::solver::progress::timer();
         let duration_in_pole_units = h * self.pole_rate();
         let substeps = (32.0 * duration_in_pole_units).ceil().max(1.0) as usize;
         let half_step = 0.5 * duration_in_pole_units / substeps as f64;
@@ -186,6 +189,10 @@ impl Sampler {
         for channel in &mut self.channels {
             let first = probe(&channel.channel, start)?;
             let last = probe(&channel.channel, end)?;
+            if channel.channel.voltmeter() {
+                channel.square_volt_seconds+=h*(first*first+first*last+last*last)/3.0;
+                continue;
+            }
             let mut input = first;
             for step in 1..=substeps {
                 let mut left = input;
@@ -204,12 +211,152 @@ impl Sampler {
                 return Err(rejected("Non-finite waveform filter candidate").into());
             }
         }
+        crate::solver::progress::sampled(timing);
         self.finish_sample(sample)
+    }
+
+    /// Sample the quadratic through the accepted start and both Radau collocation points.
+    /// Only the probe voltages and filter states advance on the instrument clock.
+    pub(crate) async fn collocation_interval(
+        &mut self,
+        start: f64,
+        end: f64,
+        points: [&DcOperatingPoint; 3],
+    ) -> Result<f64, crate::solver::SolveError> {
+        if self.channels.is_empty() {
+            return Ok(0.0);
+        }
+        let timing=crate::solver::progress::timer();
+        let mut curves = Vec::with_capacity(self.channels.len());
+        let mut error = 0.0_f64;
+        for channel in &self.channels {
+            let [old, stage, last] = points.map(|p| probe(&channel.channel, p));
+            let (old, stage, last) = (old?, stage?, last?);
+            let curvature = 4.5 * ((last - old) / 3.0 - (stage - old));
+            error = error.max(0.25 * curvature.abs() / (0.01 + 0.01 * last.abs().max(old.abs())));
+            curves.push((old, last - old, curvature));
+        }
+        let rate = self.pole_rate();
+        let mut t = start;
+        while t < end {
+            crate::solver::cooperative::checkpoint().await;
+            self.align_boundary(end);
+            let next = self.next_time().min(end);
+            let sample = self.sample_at_end(t, next)?;
+            let duration = (next - t) * rate;
+            let count = (32.0 * duration).ceil().max(1.0) as usize;
+            let gain = duration / (2.0 * count as f64 + duration);
+            for (channel, &(old, change, curvature)) in self.channels.iter_mut().zip(&curves) {
+                let value =
+                    |fraction: f64| old + fraction * (change + (fraction - 1.0) * curvature);
+                let left_fraction = (t - start) / (end - start);
+                let span = (next - t) / (end - start);
+                if channel.channel.voltmeter() {
+                    // Three Gauss points integrate the squared collocation polynomial exactly.
+                    let mid=left_fraction+0.5*span;
+                    let delta=0.5*span*(3.0_f64/5.0).sqrt();
+                    channel.square_volt_seconds+=(next-t)*(5.0*value(mid-delta).powi(2)
+                        +8.0*value(mid).powi(2)+5.0*value(mid+delta).powi(2))/18.0;
+                    continue;
+                }
+                let mut input = value(left_fraction);
+                for j in 1..=count {
+                    let mut left = input;
+                    input = value(left_fraction + span * (j as f64 / count as f64));
+                    let mut right = input;
+                    for pole in &mut channel.poles {
+                        let previous = *pole;
+                        *pole += gain * ((left - previous) + (right - previous));
+                        left = previous;
+                        right = *pole;
+                    }
+                }
+                if !channel.poles.iter().all(|v| v.is_finite()) {
+                    return Err(rejected("Non-finite waveform").into());
+                }
+            }
+            self.finish_sample(sample)?;
+            t = next;
+        }
+        crate::solver::progress::sampled(timing);
+        Ok(error)
+    }
+
+    pub(crate) async fn harmonic_interval(
+        &mut self,
+        start: f64,
+        end: f64,
+        angle: f64,
+        omega: f64,
+        signals: &[(f64, f64)],
+    ) -> Result<(), crate::solver::SolveError> {
+        if self.channels.is_empty() {
+            return Ok(());
+        }
+        let rate = self.pole_rate();
+        let ratio = omega / rate;
+        let transfer = (1.0 / (1.0 + ratio * ratio), -ratio / (1.0 + ratio * ratio));
+        let initial_phase = angle.sin_cos();
+        let coefficients: Vec<_> = self
+            .channels
+            .iter()
+            .zip(signals)
+            .map(|(channel, &(mut re, mut im))| {
+                std::array::from_fn::<_, 4, _>(|j| {
+                    (re, im) = (
+                        re * transfer.0 - im * transfer.1,
+                        re * transfer.1 + im * transfer.0,
+                    );
+                    (
+                        re,
+                        im,
+                        channel.poles[j] - (re * initial_phase.1 - im * initial_phase.0),
+                    )
+                })
+            })
+            .collect();
+        let mut t = start;
+        while t < end {
+            crate::solver::cooperative::checkpoint().await;
+            self.align_boundary(end);
+            let next = self.next_time().min(end);
+            let sample = self.sample_at_end(t, next)?;
+            let elapsed = next - start;
+            let (sin, cos) = (angle + omega * elapsed).sin_cos();
+            let x = rate * elapsed;
+            for ((channel, modes), &(re,im)) in self.channels.iter_mut().zip(&coefficients).zip(signals) {
+                if channel.channel.voltmeter() {
+                    let dt=next-t;
+                    let theta=angle+omega*(0.5*(t+next)-start);
+                    let sinc=if omega*dt==0.0 {1.0} else {(omega*dt).sin()/(omega*dt)};
+                    channel.square_volt_seconds+=dt*(0.5*(re*re+im*im)
+                        +sinc*(0.5*(re*re-im*im)*(2.0*theta).cos()-re*im*(2.0*theta).sin())).max(0.0);
+                    continue;
+                }
+                for (j, &(re, im, _)) in modes.iter().enumerate() {
+                    let mut v = re * cos - im * sin;
+                    let mut weight = (-x).exp();
+                    for (k, mode) in modes[..=j].iter().rev().enumerate() {
+                        v += weight * mode.2;
+                        weight *= x / (k + 1) as f64;
+                    }
+                    if !v.is_finite() {
+                        return Err(rejected("Non-finite harmonic waveform").into());
+                    }
+                    channel.poles[j] = v;
+                }
+            }
+            self.finish_sample(sample)?;
+            t = next;
+        }
+        Ok(())
     }
 
     fn finish_sample(&mut self, sample: Option<f64>) -> Result<(), crate::solver::SolveError> {
         if let Some(time) = sample {
+            crate::solver::progress::samples(self.channels.len());
             for channel in &mut self.channels {
+                if channel.channel.voltmeter() {continue;}
                 if channel.samples.len() == self.capacity {
                     channel.samples.pop_front();
                     channel.dropped = channel.dropped.checked_add(1)
@@ -260,6 +407,18 @@ impl Sampler {
                 (poisson, step_gains)
             }, 1, ([f64; 5], [f64; 5]));
             for (channel, &(initial, steady, tau)) in self.channels.iter_mut().zip(curves) {
+                if channel.channel.voltmeter() {
+                    let dt=next-t;
+                    if initial==steady || tau.is_infinite() {
+                        channel.square_volt_seconds+=dt*initial*initial;
+                        continue;
+                    }
+                    let a=(initial-steady)*(-(t-start)/tau).exp();
+                    let mean_exp=-tau*(-dt/tau).exp_m1();
+                    let mean_exp2=-0.5*tau*(-2.0*dt/tau).exp_m1();
+                    channel.square_volt_seconds+=(dt*steady*steady+2.0*a*steady*mean_exp+a*a*mean_exp2).max(0.0);
+                    continue;
+                }
                 let b = (next-t) / tau;
                 let d = a-b;
                 let previous = channel.poles;
@@ -313,6 +472,7 @@ impl Sampler {
     pub fn waveforms(&self) -> Vec<Waveform> {
         self.channels
             .iter()
+            .filter(|channel| !channel.channel.voltmeter())
             .map(|channel| Waveform {
                 channel: channel.channel.channel,
                 positive: channel.channel.positive,
@@ -341,11 +501,12 @@ impl Sampler {
         w.f64(self.samples_per_second);
         w.f64(self.bandwidth_hertz);
         w.u32(self.capacity as u32);
-        w.u32(self.channels.len() as u32);
+        w.u32(!(self.channels.len() as u32));
         for state in &self.channels {
             w.id(state.channel.channel);
             w.port(state.channel.positive);
             w.port(state.channel.negative);
+            w.u32(state.channel.purpose as u32);
             for value in state.poles {
                 w.f64(value);
             }
@@ -369,17 +530,23 @@ impl Sampler {
         let samples_per_second = r.f64()?;
         let bandwidth_hertz = r.f64()?;
         let max_samples = r.u32()?;
-        let count = r.u32()? as usize;
+        let header = r.u32()?;
+        let typed = header > i32::MAX as u32;
+        let count = (if typed { !header } else { header }) as usize;
         if count == 0 || count > MAX_CHANNELS || origin < 0.0 || origin > time || next_index == 0 {
             return Err("Invalid waveform snapshot clock or count".into());
         }
         let mut channels = Vec::new();
         let mut poles = Vec::new();
         for _ in 0..count {
+            let channel = r.id()?;
             channels.push(WaveformChannel {
-                channel: r.id()?,
+                channel,
                 positive: r.port()?,
                 negative: r.port()?,
+                purpose: if typed { em_protocol::contract::ChannelPurpose::decode(r.u32()?)? }
+                    else if channel.0[0] == 0x454d564d00008000 { em_protocol::contract::ChannelPurpose::TerminalDifference }
+                    else { em_protocol::contract::ChannelPurpose::Waveform },
             });
             poles.push([r.f64()?, r.f64()?, r.f64()?, r.f64()?]);
         }

@@ -12,6 +12,9 @@ use em_protocol::contract::Diagnostic;
 
 mod islands;
 mod broadcast;
+mod envelope;
+pub(crate) use envelope::EnvelopeHistory;
+mod game;
 mod harmonic;
 mod radau;
 mod bridge;
@@ -251,6 +254,7 @@ impl TransientCircuit {
             plans: Default::default(),
             layout,
             accepted: AcceptedState {
+                envelope: None,
                 time_seconds: time,
                 operating_point: point,
                 energy,
@@ -292,6 +296,7 @@ impl TransientCircuit {
             plans: self.plans.clone(),
             layout: self.layout.clone(),
             accepted: AcceptedState {
+                envelope: seed.envelope.clone(),
                 time_seconds: seed.time_seconds,
                 operating_point: seed.operating_point.clone(),
                 energy: seed.energy,
@@ -566,10 +571,13 @@ impl TransientCircuit {
                 .sampler
                 .channels
                 .iter()
+                .filter(|s| !s.channel.voltmeter())
                 .map(|s| s.channel.clone())
                 .collect::<Vec<_>>(),
         )?;
-        candidate.accepted.sampler = self.accepted.sampler.clone();
+        let mut sampler=self.accepted.sampler.clone();
+        sampler.channels.retain(|s| !s.channel.voltmeter() || candidate.validate_probes(std::slice::from_ref(&s.channel)).is_ok());
+        candidate.accepted.sampler=sampler;
         candidate.accepted.sampler.reset_output();
         Ok(candidate)
     }
@@ -666,12 +674,41 @@ impl TransientCircuit {
             })
             .fold(impulse, f64::min)
             .min(self.plans.get().and_then(|p| p.bridge.as_ref())
-                .filter(|_| self.game_interval && self.accepted.sampler.channels.is_empty())
+                .filter(|_| radau::reference_replay() && self.game_interval && self.accepted.sampler.channels.is_empty())
                 .map_or(f64::INFINITY, |bridge| bridge.initial_step_limit(self)))
     }
 
     /// Reuse algebraic equilibrium only for the listed static models. Recompute after topology or
     /// parameter changes.
+    pub(crate) fn first_thermal_crossing(&self, seed: &AcceptedState, end: f64) -> Option<f64> {
+        if !self.constant_electrical() {
+            return None;
+        }
+        self.branches
+            .iter()
+            .zip(&seed.operating_point.branches)
+            .filter_map(|(b, p)| {
+                let (m, row) = b.element.thermal_node()?;
+                let rise = m.trip_kelvin? - m.ambient_kelvin - p.local_values[row];
+                let cooling = m.conductance_watts_per_kelvin;
+                let net = fixed_heating_watts(&b.element, p) - cooling * p.local_values[row];
+                if rise <= 0.0 || net <= cooling * rise {
+                    return None;
+                }
+                let fraction = cooling * rise / net;
+                let seconds = if fraction == 0.0 {
+                    rise / net * m.heat_capacity_joules_per_kelvin
+                } else {
+                    -(-fraction).ln_1p() / fraction
+                        * (rise / net)
+                        * m.heat_capacity_joules_per_kelvin
+                };
+                let t = seed.time_seconds + seconds;
+                (t.is_finite() && t > seed.time_seconds && t <= end).then_some(t)
+            })
+            .min_by(f64::total_cmp)
+    }
+
     pub(crate) fn constant_electrical(&self) -> bool {
         self.branches.iter().all(|b| match b.element {
             Element::Resistor { .. }
@@ -693,18 +730,26 @@ impl TransientCircuit {
     ) -> Result<Trial, super::SolveError> {
         accuracy.validate()?;
         super::progress::refinement(0);
+        if world_tick && accuracy.gameplay() && !self.constant_electrical() {
+            self.prepare_game_units().await?;
+            if self.multirate_ready() {return self.multirate_window(end,accuracy).await;}
+        }
+        if world_tick && accuracy.gameplay() && let Some(frequency)=self.envelope_frequency()
+            && (end-self.accepted.time_seconds)*frequency >= 4.0 {
+            return self.envelope_window(end,frequency,accuracy).await;
+        }
         if self.sampled_broadcast() {
             return self.broadcast_window(end,accuracy).await;
         }
         if self.has_radio() {
-            return self.refine_local(end,accuracy,false).await;
+            return self.refine_local(end,accuracy,false,world_tick).await;
         }
         if self.constant_electrical() {
             return self.constant_trial(end).await;
         }
         if !self.accepted.sampler.channels.is_empty() {
             self.prepare_sampled_relaxation().await?;
-            if self.exact_relaxation_plan() { return self.island_or_coupled_trial(end, accuracy).await; }
+            if self.exact_relaxation_plan() { return self.island_or_coupled_trial(end, accuracy,world_tick).await; }
         }
         if let Some(trial) = self.harmonic_trial(end, accuracy).await? { return Ok(trial); }
         let start = self.accepted.time_seconds;
@@ -718,9 +763,9 @@ impl TransientCircuit {
             return self.refine_step_floor(end, accuracy).await;
         }
         if self.accepted.sampler.channels.is_empty() {
-            return self.island_or_coupled_trial(end, accuracy).await;
+            return self.island_or_coupled_trial(end, accuracy,world_tick).await;
         }
-        self.refine_local(end, accuracy, true).await
+        self.refine_local(end, accuracy, true,world_tick).await
     }
 
     async fn constant_trial(self, end: f64) -> Result<Trial, super::SolveError> {
@@ -784,7 +829,7 @@ impl TransientCircuit {
         Ok(Trial::single(candidate, 0.0))
     }
 
-    async fn refine_local(self, end: f64, accuracy: Accuracy, heavy: bool) -> Result<Trial, super::SolveError> {
+    async fn refine_local(self, end: f64, accuracy: Accuracy, heavy: bool,world_tick:bool) -> Result<Trial, super::SolveError> {
         if self.constant_electrical() { return self.constant_trial(end).await; }
         let start = self.accepted.time_seconds;
         let middle = start + (end - start) * 0.5;
@@ -793,6 +838,9 @@ impl TransientCircuit {
         }
         // Small slow domains can use the coupled sparse solve. Large, sample-limited systems use
         // the general path.
+        if world_tick && accuracy.gameplay() && self.supports_game_stage() {
+            return self.game_stage(end,accuracy).await;
+        }
         let open_bridge = self.accepted.sampler.channels.is_empty()
             && self.plans.get().is_some_and(|plans| plans.open_bridge);
         if open_bridge && heavy && let Some(binding) = self.plans.get().and_then(|p| p.bridge.as_ref())
@@ -1277,7 +1325,7 @@ impl TransientCircuit {
         }
         let source_phases = self.phases_after(accepted, h).await?;
         let point = self.backward_euler_point(accepted, end, h, &source_phases).await?;
-        self.observe_stage(accepted, end, h, h, sample, point, source_phases, true).await
+        self.observe_stage(accepted, end, h, h, sample, point, source_phases, true,false,false).await
     }
 
     async fn phases_after(&self, accepted: &AcceptedState, h: f64) -> Result<Phases, super::SolveError> {
@@ -1344,6 +1392,9 @@ impl TransientCircuit {
 
     async fn local_backward_euler_point(&self, accepted: &AcceptedState, end: f64, h: f64, source_phases: &Phases)
         -> Result<dc::DcOperatingPoint, super::SolveError> {
+        if self.branches.iter().any(|b|matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
+            super::progress::carrier_step(false);
+        }
         let radio = self.has_radio().then(|| self.held_radio_drives());
         let old = &accepted.operating_point;
         let constant_electrical = self.constant_electrical();
@@ -1445,10 +1496,12 @@ impl TransientCircuit {
     }
 
     async fn observe_stage(&self, accepted: &AcceptedState, end: f64, quadrature_seconds: f64, physical_seconds: f64,
-        sample: Option<f64>, point: dc::DcOperatingPoint, source_phases: Phases, backward_euler: bool)
+        sample: Option<f64>, point: dc::DcOperatingPoint, source_phases: Phases, backward_euler: bool, dense:bool, window_energy:bool)
         -> Result<AcceptedState, super::SolveError> {
         let old = &accepted.operating_point;
-        let mut energy = accepted.energy;
+        let mut energy = if window_energy {
+            EnergyLedger {initial_stored_joules:accepted.energy.stored_joules,..Default::default()}
+        } else {accepted.energy};
         energy.stored_joules = 0.0;
         for (branch, (before, after)) in self
             .branches
@@ -1519,6 +1572,7 @@ impl TransientCircuit {
         {
             super::cooperative::checkpoint().await;
             let torque = match branch.element {
+                Element::ShaftBoundary { newton_metres_per_ampere:k,.. } => k * point.current,
                 Element::AcShaft { k, phase, .. } => {
                     k * crate::model::catalog::sin_cos(source_phases[&branch.clock_id()] + phase).0 * point.current
                 }
@@ -1536,8 +1590,9 @@ impl TransientCircuit {
             }
         }
         let mut sampler = accepted.sampler.candidate();
-        sampler.integrate_step(physical_seconds, sample, old, &point)?;
+        if !dense { sampler.integrate_step(physical_seconds, sample, old, &point)?; }
         Ok(AcceptedState {
+            envelope: None,
             time_seconds: end,
             operating_point: point,
             energy,

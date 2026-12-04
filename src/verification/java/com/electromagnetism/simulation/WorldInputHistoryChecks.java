@@ -74,7 +74,7 @@ public final class WorldInputHistoryChecks {
         }
         public void acknowledgeEvents(Revision revision,List<UUID> events){throw new AssertionError();}
         public void subscribeWaveforms(WaveformSubscription subscription){this.subscription=subscription;}
-        public Snapshot snapshot(Revision revision){return new Snapshot(revision,"test",time,new byte[0]);}
+        public Snapshot snapshot(Revision revision){return new Snapshot(revision,time,new byte[0]);}
         public void restore(UUID session,Snapshot snapshot){time=snapshot.acceptedTime();}
         public void destroy(UUID session){}
     }

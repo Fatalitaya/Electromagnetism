@@ -19,6 +19,13 @@ public interface SimulationBackend {
     default java.util.Optional<Observations> pollTick(TickRequest tick) {
         return java.util.Optional.of(advanceTick(tick));
     }
+    default boolean stagesTicks() { return false; }
+    default java.util.Optional<Observations> prepareTick(TickRequest tick) { return pollTick(tick); }
+    default boolean retainsTicks() { return false; }
+    default void retainTick(Revision base,Revision candidate,boolean restore) { throw new UnsupportedOperationException(); }
+    default void resolveTick(Revision base, Accepted candidate, boolean accept) {
+        if (!accept) throw new SimulationFailure(Status.REJECTED,"Backend cannot discard a tick");
+    }
     default Observations advanceTick(TickRequest tick) { throw new SimulationFailure(Status.UNSUPPORTED,"Tick transactions unsupported"); }
     Accepted advanceTo(Advance request);
     Observations readObservations(Revision revision);
@@ -26,6 +33,10 @@ public interface SimulationBackend {
     default void acknowledgeDestruction(Revision revision, java.util.List<UUID> eventIds, java.util.List<UUID> destroyedBranches) {
         if(!destroyedBranches.isEmpty())throw new SimulationFailure(SimulationProtocol.Status.UNSUPPORTED,"Assembly destruction requires a native energy boundary");
         acknowledgeEvents(revision,eventIds);
+    }
+    /** Commit the electrical transition. Java tracks delivery to each physical recipient separately. */
+    default void commitProtection(Revision revision, java.util.List<UUID> events, java.util.List<UUID> removed) {
+        acknowledgeDestruction(revision, events, removed);
     }
     void subscribeWaveforms(WaveformSubscription subscription);
     Snapshot snapshot(Revision revision);

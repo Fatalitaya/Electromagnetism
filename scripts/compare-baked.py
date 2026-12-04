@@ -144,9 +144,6 @@ def prepare_replays(temp):
         '    assert_eq!(args.next().unwrap(), "--bridge-comparison");\n'
         '    em_core::solver::with_helper(false, || bridge::run(args, |bytes, _| em_core::session::circuit::CircuitSession::from_snapshot(bytes).unwrap(), || 0));\n}\n', encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith("EM_")}
-    # Both dev executables must accept the archived fixture's original mod metadata.
-    metadata = (classic_root / "gradle.properties").read_text(encoding="utf-8").splitlines()
-    env["ELECTROMAGNETISM_MOD_VERSION"] = next(s.split("=", 1)[1] for s in metadata if s.startswith("mod_version="))
     binaries = {name: build(root, temp / f"target-{name}", env)
                 for name, root in (("classic", classic_root), ("baked", ROOT))}
     seed = temp / "one-rpm.bin"

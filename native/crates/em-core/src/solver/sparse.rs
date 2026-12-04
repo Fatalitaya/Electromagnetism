@@ -132,12 +132,14 @@ struct CachedMatrix {
 }
 
 mod indexed;
-mod reduction;
+pub(super) mod reduction;
 mod small;
 
 pub(crate) struct Symbolic {
     pivots: Vec<(usize, usize)>,
     contacts: Vec<usize>,
+    affine_stages: std::sync::Mutex<Vec<(u64, Matrix, std::sync::Arc<PreparedMatrix>)>>,
+    stage_reductions: std::sync::Mutex<Vec<(Matrix, Vec<usize>, u64, Option<std::sync::Arc<reduction::Reduced>>)>>,
     matrices: std::sync::Mutex<Vec<CachedMatrix>>,
     order: Vec<usize>, inverse: Vec<usize>, blocks: Vec<Vec<usize>>, work: usize,
 }
@@ -306,6 +308,7 @@ impl Matrix {
     }
 
     pub(crate) fn analyze(&self) -> Result<Symbolic, Diagnostic> {
+        super::progress::symbolic_rebuild();
         let mut work = MAX_WORK;
         let order = self.minimum_degree(&mut work)?;
         let mut inverse = vec![0; order.len()];
@@ -314,7 +317,7 @@ impl Matrix {
             let mut block: Vec<_> = block.into_iter().map(|old| inverse[old]).collect();
             block.sort_unstable(); block
         }).collect();
-        Ok(Symbolic { pivots: Vec::new(), contacts: Vec::new(), matrices: Default::default(), order, inverse, blocks, work })
+        Ok(Symbolic { pivots: Vec::new(), contacts: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
     }
 
     pub(crate) fn solve_symbolic(&self, rhs: &[f64], symbolic: &Symbolic) -> Result<Vec<f64>, Diagnostic> {
@@ -656,6 +659,63 @@ impl Matrix {
 }
 
 impl Symbolic {
+    pub(super) async fn affine_stage(
+        &self,
+        matrix: &Matrix,
+        h: f64,
+    ) -> Result<std::sync::Arc<PreparedMatrix>, super::SolveError> {
+        let step = h.to_bits();
+        if let Some((_, _, factor)) = self
+            .affine_stages
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(s, m, _)| *s == step && m == matrix)
+        {
+            return Ok(factor.clone());
+        }
+        let factor = std::sync::Arc::new(PreparedMatrix::new(matrix.clone(), self).await?);
+        let mut entries = self.affine_stages.lock().unwrap();
+        if entries.len() == 4 {
+            entries.remove(0);
+        }
+        entries.push((step, matrix.clone(), factor.clone()));
+        Ok(factor)
+    }
+
+    pub(super) async fn stage_reduction(
+        &self,
+        fixed: &Matrix,
+        changing: &[usize],
+        step: f64,
+    ) -> Result<Option<std::sync::Arc<reduction::Reduced>>, super::SolveError> {
+        if changing.is_empty() || fixed.rows.len().saturating_sub(changing.len()) < 8 {
+            return Ok(None);
+        }
+        let key = step.to_bits();
+        if let Some((_, _, _, plan)) = self
+            .stage_reductions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, rows, h, _)| *h == key && rows == changing && m == fixed)
+        {
+            if plan.is_some() {
+                super::progress::stage_cache_hit();
+            }
+            return Ok(plan.clone());
+        }
+        let plan = reduction::Reduced::compile_stage(fixed, self, changing)
+            .await?
+            .map(std::sync::Arc::new);
+        let mut cache = self.stage_reductions.lock().unwrap();
+        if cache.len() == 4 {
+            cache.remove(0);
+        }
+        cache.push((fixed.clone(), changing.to_vec(), key, plan.clone()));
+        Ok(plan)
+    }
+
     pub(crate) fn coupled_stages(&self) -> Self {
         // Number the two stages of each unknown adjacently, keeping cross-stage charge derivatives
         // in the corresponding block.
@@ -664,7 +724,9 @@ impl Symbolic {
         let mut inverse = vec![0; 2*n];
         for (new, &old) in order.iter().enumerate() { inverse[old] = new; }
         let blocks = self.blocks.iter().map(|block| block.iter().flat_map(|&i| [2*i, 2*i+1]).collect()).collect();
-        Self { order, inverse, blocks, work: MAX_WORK, pivots: Vec::new(), contacts: Vec::new(), matrices: Default::default() }
+        let pivots=self.pivots.iter().flat_map(|&(a,b)| [(a,b),(a+n,b+n)]).collect();
+        let contacts=self.contacts.iter().flat_map(|&i| [i,i+n]).collect();
+        Self { order, inverse, blocks, work: MAX_WORK, pivots, contacts, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
     }
 
     /// Each pair eliminates a degree-two node voltage and a redundant series current.

@@ -20,8 +20,15 @@ public final class NativeConductors {
     private NativeConductors(){}
     public record Capture(Map<Node,PortId> taps,Set<UUID> catenary){}
     public static Capture capture(InfrastructureSavedData sd,Map<InWorldNode,PortId> ports,Set<DeviceId> identities,List<DeviceInput> devices,List<Branch> branches,Map<UUID,InWorldNodeConnection> owners,Map<Node,UUID> stableTaps,Map<DeviceId,List<String>> blockers){
+        return capture(sd,ports,identities,devices,branches,owners,stableTaps,blockers,sd.wireSimulationState.getAllConnections(),true);
+    }
+
+    static Capture capture(InfrastructureSavedData sd, Map<InWorldNode,PortId> ports, Set<DeviceId> identities,
+            List<DeviceInput> devices,List<Branch> branches, Map<UUID,InWorldNodeConnection> owners,
+            Map<Node,UUID> stableTaps, Map<DeviceId,List<String>> blockers,
+            Iterable<Map.Entry<InWorldNodeConnection,ConnectionEntry>> connections, boolean crossings) {
         var taps=new HashMap<Node,PortId>();var catenary=new HashSet<UUID>();
-        for(var entry:sd.wireSimulationState.getAllConnections()) {
+        for(var entry:connections) {
             var connection=entry.getKey();var geometry=entry.getValue();var wire=geometry.wireData;
             int firstBranch=branches.size(),firstDevice=devices.size();
             try {
@@ -101,7 +108,7 @@ public final class NativeConductors {
             }
         }
         var cross=new ArrayList<it.unimi.dsi.fastutil.objects.ObjectDoublePair<DirectionalNodeConnection>>();
-        sd.wireCrossContactModule.loadLazyConnections(cross);
+        if (crossings) sd.wireCrossContactModule.loadLazyConnections(cross);
         for(var entry:cross) {
             var connection=entry.left();
             var first=connection.node1();var second=connection.node2();
@@ -133,6 +140,10 @@ public final class NativeConductors {
         if (be instanceof com.electromagnetism.integration.cee.mixin.NativeContactAccess contact)
             return !Objects.equals(contact.electromagnetism$attachedNode(), cut.node());
         return true;
+    }
+    static boolean ownsIdentity(CeeWireIdentity wire,UUID branch) {
+        var id=wire.electromagnetism$wireIdentity();
+        return id.equals(branch) || strandId(id,1).equals(branch) || strandId(id,2).equals(branch);
     }
     static boolean stillOwns(InfrastructureSavedData sd,InWorldNodeConnection connection,UUID branch,boolean catenary) {
         for(var entry:sd.wireSimulationState.getAllConnections()) {

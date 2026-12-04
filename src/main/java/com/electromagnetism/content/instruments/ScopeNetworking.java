@@ -17,27 +17,49 @@ import java.util.*;
  */
 public final class ScopeNetworking {
     private ScopeNetworking() {}
-    private record Subscription(BlockPos pos,net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension,long expires) {}
+    private record Subscription(BlockPos pos,net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension,long expires,UUID lease) {}
     private static final Map<UUID,Subscription> SUBSCRIPTIONS=new HashMap<>();
     public static boolean subscribed(ServerPlayer player,BlockPos pos,long tick) {
         var sub=SUBSCRIPTIONS.get(player.getUUID());
-        if(sub!=null && sub.expires()<tick) { SUBSCRIPTIONS.remove(player.getUUID()); return false; }
+        if(sub!=null && (sub.expires()<tick || !sub.dimension().equals(player.level().dimension())
+                || player.distanceToSqr(sub.pos().getCenter())>64)) { SUBSCRIPTIONS.remove(player.getUUID()); return false; }
         return sub!=null && sub.pos().equals(pos) && sub.dimension().equals(player.level().dimension()) && player.distanceToSqr(pos.getCenter())<=64;
     }
-    public record Request(BlockPos pos) implements CustomPacketPayload {
+    static UUID lease(ServerPlayer player) { return SUBSCRIPTIONS.get(player.getUUID()).lease(); }
+    /** The queue retains its head when subscribers join or leave between deliveries. */
+    static final class Rotation {
+        private final LinkedHashSet<UUID> waiting = new LinkedHashSet<>();
+        List<ServerPlayer> select(List<ServerPlayer> eligible) {
+            var players = new LinkedHashMap<UUID,ServerPlayer>();
+            for (var player : eligible) players.put(player.getUUID(), player);
+            waiting.retainAll(players.keySet());
+            waiting.addAll(players.keySet());
+            var result = new ArrayList<ServerPlayer>();
+            int count = Math.min(16, waiting.size());
+            for (int j = 0; j < count; j++) {
+                var id = waiting.removeFirst();
+                result.add(players.get(id));
+                waiting.addLast(id);
+            }
+            return result;
+        }
+    }
+    public record Request(BlockPos pos,boolean active) implements CustomPacketPayload {
+        public Request(BlockPos pos){this(pos,true);}
         public static final Type<Request> TYPE=new Type<>(ElectromagnetismMod.rl("scope_request"));
-        public static final StreamCodec<RegistryFriendlyByteBuf,Request> CODEC=StreamCodec.of((b,p)->b.writeBlockPos(p.pos()), b->new Request(b.readBlockPos()));
+        public static final StreamCodec<RegistryFriendlyByteBuf,Request> CODEC=StreamCodec.of((b,p)->{b.writeBlockPos(p.pos());b.writeBoolean(p.active());}, b->new Request(b.readBlockPos(),b.readBoolean()));
         @Override public Type<Request> type() { return TYPE; }
     }
     public record Frame(BlockPos pos,UUID epoch,List<WaveformBuffer.Sample> samples) implements CustomPacketPayload {
-        public Frame { samples=List.copyOf(samples); if(samples.size()>256) throw new IllegalArgumentException("Scope packet budget"); }
+        static final int MAX_SAMPLES = 256;
+        public Frame { samples=List.copyOf(samples); if(samples.size()>MAX_SAMPLES) throw new IllegalArgumentException("Scope packet budget"); }
         public static final Type<Frame> TYPE=new Type<>(ElectromagnetismMod.rl("scope_frame"));
         public static final StreamCodec<RegistryFriendlyByteBuf,Frame> CODEC=StreamCodec.of((b,p)-> {
             b.writeBlockPos(p.pos());b.writeUUID(p.epoch());b.writeVarInt(p.samples().size());
             for(var s:p.samples()) { b.writeDouble(s.timeSeconds());b.writeByte(s.quality().ordinal());if(s.value().isPresent()) b.writeDouble(s.value().getAsDouble()); }
         },b-> {
             var pos=b.readBlockPos();var epoch=b.readUUID();int count=b.readVarInt();
-            if(count<0||count>256) throw new IllegalArgumentException("Scope frame too large");
+            if(count<0||count>MAX_SAMPLES) throw new IllegalArgumentException("Scope frame too large");
             var samples=new ArrayList<WaveformBuffer.Sample>(count);
             for(int i=0;i<count;i++) {
                 double time=b.readDouble();int q=b.readUnsignedByte();
@@ -65,9 +87,16 @@ public final class ScopeNetworking {
         registrar.playToServer(Request.TYPE,Request.CODEC,(request,context)->context.enqueueWork(()-> {
             if(!(context.player() instanceof ServerPlayer player)) return;
             var level=player.serverLevel();
+            if (!request.active()) {
+                var sub=SUBSCRIPTIONS.get(player.getUUID());
+                if (sub!=null && sub.pos().equals(request.pos()) && sub.dimension().equals(level.dimension())) forget(player.getUUID());
+                return;
+            }
             if(!level.isLoaded(request.pos())||player.distanceToSqr(request.pos().getCenter())>64
                     ||!(level.getBlockEntity(request.pos()) instanceof InstrumentBlockEntity)) return;
-            SUBSCRIPTIONS.put(player.getUUID(),new Subscription(request.pos(),level.dimension(),level.getGameTime()+40));
+            long now=level.getGameTime();
+            var lease=subscribed(player,request.pos(),now) ? lease(player) : UUID.randomUUID();
+            SUBSCRIPTIONS.put(player.getUUID(),new Subscription(request.pos(),level.dimension(),now+40,lease));
         }));
         registrar.playToClient(Frame.TYPE,Frame.CODEC,(frame,context)->context.enqueueWork(()-> {
             var level=context.player().level();
@@ -75,5 +104,6 @@ public final class ScopeNetworking {
         }));
     }
     public static void request(BlockPos pos) { PacketDistributor.sendToServer(new Request(pos)); }
+    public static void unsubscribe(BlockPos pos) { PacketDistributor.sendToServer(new Request(pos,false)); }
     public static void send(ServerPlayer player,Frame frame) { PacketDistributor.sendToPlayer(player,frame); }
 }

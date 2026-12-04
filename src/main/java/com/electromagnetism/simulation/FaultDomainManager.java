@@ -24,7 +24,7 @@ public final class FaultDomainManager implements AutoCloseable {
     private static final int PARALLELISM = Math.clamp(Integer.getInteger("electromagnetism.solverWorkers",
             Runtime.getRuntime().availableProcessors() - 1), 1, 64);
     private static final ThreadPoolExecutor POOL = new ThreadPoolExecutor(PARALLELISM, PARALLELISM,
-            30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(PARALLELISM),
+            30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64),
             Thread.ofPlatform().daemon().name("electromagnetism-solver-", 0).factory(),
             new ThreadPoolExecutor.CallerRunsPolicy());
     static { POOL.allowCoreThreadTimeOut(true); }
@@ -55,7 +55,23 @@ public final class FaultDomainManager implements AutoCloseable {
     private final List<Domain> domains=new ArrayList<>();
     private boolean closed;
     private final FaultDomainMigration migration;
-    private long worldTick;
+    private long worldTick, requestedWorldTick;
+    private static final class StagedRound {
+        final SimulationCoordinator.Frame captured;
+        final List<Domain> participants;
+        final Set<DeviceId> frozen;
+        final Set<Domain> deferred=new LinkedHashSet<>(), carried=new HashSet<>();
+        double boundary;
+        boolean classified, confirmed;
+        int deliveryIndex, deferredIndex;
+        Domain restoring, discarding;
+        StagedRound(SimulationCoordinator.Frame captured,List<Domain> participants,Set<DeviceId> frozen) {
+            this.captured=captured;
+            this.participants=List.copyOf(participants);
+            this.frozen=Set.copyOf(frozen);
+        }
+    }
+    private StagedRound retryRound;
     private final Set<DeviceId> quarantined=new HashSet<>();
     private boolean unknownQuarantine;
     private Diagnostic restoreFailure;
@@ -91,15 +107,110 @@ public final class FaultDomainManager implements AutoCloseable {
         return pending;
     }
     public void beginWorldTick(long tick) {
+        requestedWorldTick=tick;
+        if(retryRound!=null)return;
         worldTick=tick;
         for(var domain:domains) {
             domain.coordinator().startWorldTick(tick);
             domain.coordinator().beginTick();
         }
     }
+    private SimulationCoordinator.Frame groupingFrame, slicingFrame;
+    private List<SimulationCoordinator.Frame> groupingAccepted = List.of(), cachedSlices = List.of();
+    private List<Set<DeviceId>> cachedGroups = List.of(), slicingGroups = List.of();
+
+    private static boolean sameDependencies(SimulationCoordinator.Frame a, SimulationCoordinator.Frame b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return sameWorldDependencies(a.recipients(),b.recipients()) && a.waveforms().equals(b.waveforms())
+                && SimulationCoordinator.sameBindings(a,b);
+    }
+
+    private static boolean sameWorldDependencies(WorldRecipients before, WorldRecipients after) {
+        return before.mechanicalNetworks().equals(after.mechanicalNetworks())
+                && before.damageGroups().equals(after.damageGroups()) && before.assemblies().equals(after.assemblies())
+                && before.effects().equals(after.effects()) && before.blockers().keySet().equals(after.blockers().keySet());
+    }
+
+    private List<Set<DeviceId>> groupsFor(SimulationCoordinator.Frame frame) {
+        var accepted = domains.stream().map(d -> d.coordinator().acceptedFrame()).toList();
+        if (groupingFrame == null || groupingAccepted.size() != accepted.size()) {
+            cachedGroups = FaultDomainGraph.groups(frame, accepted);
+        } else {
+            var affected = new HashSet<DeviceId>();
+            collectChanges(groupingFrame,frame,affected);
+            for (int i=0;i<accepted.size();i++) collectChanges(groupingAccepted.get(i),accepted.get(i),affected);
+            if (!affected.isEmpty()) cachedGroups = regroup(frame,accepted,affected);
+        }
+        groupingAccepted = accepted;
+        groupingFrame = frame;
+        return cachedGroups;
+    }
+
+    private static void collectChanges(SimulationCoordinator.Frame before, SimulationCoordinator.Frame after,
+                                       Set<DeviceId> affected) {
+        if (sameDependencies(before,after)) return;
+        if (before == null || after == null || !sameWorldDependencies(before.recipients(),after.recipients())
+                || !before.waveforms().equals(after.waveforms())) {
+            affected.addAll(identities(before));
+            affected.addAll(identities(after));
+            return;
+        }
+        var oldDevices = new HashSet<DeviceId>();
+        before.devices().forEach(d -> oldDevices.add(d.id()));
+        for (var d : after.devices()) if (!oldDevices.remove(d.id())) affected.add(d.id());
+        affected.addAll(oldDevices);
+        var oldBranches = new HashMap<UUID,Branch>();
+        before.branches().forEach(b -> oldBranches.put(b.id(),b));
+        for (var branch : after.branches()) {
+            var old = oldBranches.remove(branch.id());
+            if (old != null && old.positive().equals(branch.positive()) && old.negative().equals(branch.negative())
+                    && old.additionalPorts().equals(branch.additionalPorts())) continue;
+            if (old != null) addEndpoints(old,affected);
+            addEndpoints(branch,affected);
+        }
+        oldBranches.values().forEach(b -> addEndpoints(b,affected));
+    }
+
+    private static void addEndpoints(Branch branch, Set<DeviceId> owners) {
+        owners.add(branch.positive().device());
+        owners.add(branch.negative().device());
+        branch.additionalPorts().forEach(p -> owners.add(p.device()));
+    }
+
+    private List<Set<DeviceId>> regroup(SimulationCoordinator.Frame frame,List<SimulationCoordinator.Frame> accepted,
+                                        Set<DeviceId> affected) {
+        var remaining = new ArrayList<Set<DeviceId>>();
+        for (var group : cachedGroups) {
+            if (!Collections.disjoint(group,affected)) affected.addAll(group);
+            else if (!group.isEmpty()) remaining.add(group);
+        }
+        // Slice moves owned blockers into diagnostics. Preserve their identities when partitioning.
+        if (!frame.recipients().blockers().isEmpty() || accepted.stream().filter(Objects::nonNull)
+                .anyMatch(f -> !f.recipients().blockers().isEmpty())) return FaultDomainGraph.groups(frame,accepted);
+        var local = accepted.stream().filter(Objects::nonNull).map(f -> slice(f,affected)).toList();
+        for (var group : FaultDomainGraph.groups(slice(frame,affected),local)) if (!group.isEmpty()) remaining.add(group);
+        remaining.sort(Comparator.comparing(group -> group.stream().map(DeviceId::instance).min(UUID::compareTo).orElseThrow()));
+        return remaining.isEmpty() ? List.of(Set.of()) : List.copyOf(remaining);
+    }
+
+    private List<SimulationCoordinator.Frame> slicesFor(SimulationCoordinator.Frame frame, List<Set<DeviceId>> groups) {
+        if (frame != slicingFrame || !groups.equals(slicingGroups)) {
+            cachedSlices = slices(frame, groups);
+            slicingGroups = List.copyOf(groups);
+            slicingFrame = frame;
+        }
+        return cachedSlices;
+    }
+
     public void tick(SimulationCoordinator.Frame frame,Function<Observations,List<UUID>> sink) {
         if(backend.availability().status()!=Status.READY)return;
-        var groups=FaultDomainGraph.groups(frame,domains.stream().map(d->d.coordinator().acceptedFrame()).toList());
+        if(retryRound!=null) {
+            endTick(frame,sink);
+            return;
+        }
+        if(requestedWorldTick!=worldTick)beginWorldTick(requestedWorldTick);
+        var groups=groupsFor(frame);
         var known=new HashSet<DeviceId>();
         if(unknownQuarantine)domains.forEach(domain->known.addAll(domain.members()));
         var eligible=new LinkedHashMap<Set<DeviceId>,SimulationCoordinator.Frame>();
@@ -113,7 +224,7 @@ public final class FaultDomainManager implements AutoCloseable {
             }
             available.add(group);
         }
-        var inputs = slices(frame, available);
+        var inputs = slicesFor(frame, available);
         for (int i = 0; i < available.size(); i++) {
             var group = available.get(i);
             var input = inputs.get(i);
@@ -131,23 +242,190 @@ public final class FaultDomainManager implements AutoCloseable {
         frozenOwners.forEach(domain->desired.add(domain.members()));
         migration.configure(desired);
         barrierMembers.addAll(frozen);
-        var active=domains.stream().filter(d->eligible.containsKey(d.members()) && Collections.disjoint(d.members(),barrierMembers))
-                .sorted(Comparator.comparingLong((Domain d)->d.coordinator().lastSolveNanos()).reversed()).toList();
+        var active=eligible.keySet().stream().filter(group->Collections.disjoint(group,barrierMembers)).toList();
+        var byMembers=new HashMap<Set<DeviceId>,Domain>();
+        domains.forEach(domain->byMembers.put(domain.members(),domain));
+        var deliveryOrder=active.stream().map(byMembers::get).filter(Objects::nonNull).toList();
+        var dispatchOrder=new ArrayList<>(deliveryOrder);
+        dispatchOrder.sort(Comparator.comparingLong((Domain d)->d.coordinator().lastSolveNanos()).reversed());
+        if (backend.stagesTicks()) for(var domain:dispatchOrder) {
+            domain.coordinator().startWorldTick(worldTick);
+            domain.coordinator().tick(eligible.get(domain.members()),worldTick);
+        }
+        if(backend.stagesTicks()) {
+            finishStagedWindows(frame,deliveryOrder,frozen,sink);
+            return;
+        }
         var live=frame;
-        for(int first=0;first<active.size();first+=PARALLELISM) {
-            var batch=active.subList(first,Math.min(first+PARALLELISM,active.size()));
-            for(var domain:batch) {
-                domain.coordinator().startWorldTick(worldTick);
-                var frozenInput=eligible.get(domain.members());
-                if(live==frame || frozenInput.equals(slice(live,domain.members())))
-                    domain.coordinator().tick(frozenInput,worldTick);
+        List<Set<DeviceId>> liveGroups=groups;
+        for(var domain:deliveryOrder) {
+            var current=live==frame?eligible.get(domain.members()):slice(live,domain.members());
+            if(live!=frame && liveGroups.stream().anyMatch(g->!Collections.disjoint(g,domain.members())
+                    && !domain.members().containsAll(g))) {
+                current=new SimulationCoordinator.Frame(current.devices(),current.branches(),
+                        List.of("Protection changed fault-domain membership during this tick"),
+                        current.removalDisposition(),current.waveforms(),current.recipients());
             }
-            for(var domain:batch) {
-                var current=live==frame?eligible.get(domain.members()):slice(live,domain.members());
-                var updated=domain.coordinator().finishLiveTick(current,sink);
-                if(updated!=null)live=updated;
+            if (!backend.stagesTicks()) {
+                domain.coordinator().startWorldTick(worldTick);
+                domain.coordinator().tick(current,worldTick);
+            }
+            var updated=domain.coordinator().finishLiveTick(current,sink);
+            if(updated!=null) {
+                live=updated;
+                liveGroups=FaultDomainGraph.groups(live,List.of());
             }
         }
+        if(live!=frame)finishMergedWindows(live,frozen,sink);
+    }
+
+    private void finishStagedWindows(SimulationCoordinator.Frame live,List<Domain> participants,
+                                     Set<DeviceId> frozen,Function<Observations,List<UUID>> sink) {
+        double end=worldTick*0.05+0.05;
+        while(!participants.isEmpty()) {
+            if(retryRound==null)retryRound=new StagedRound(live,participants,frozen);
+            var round=retryRound;
+            var members=participants.stream().map(Domain::members).toList();
+            var inputs=slicesFor(round.captured,members);
+            try {
+                if(!round.classified) {
+                    boolean shortened;
+                    do {
+                        round.boundary=end;
+                        for(var domain:participants)round.boundary=Math.min(round.boundary,domain.coordinator().firstEventTime());
+                        shortened=false;
+                        for(int i=0;i<participants.size();i++)
+                            shortened|=participants.get(i).coordinator().shortenCandidate(inputs.get(i),round.boundary);
+                    } while(shortened);
+                    var validation=round.captured==live?inputs:slicesFor(live,members);
+                    for(int i=0;i<participants.size();i++) {
+                        var domain=participants.get(i);
+                        var coordinator=domain.coordinator();
+                        if(coordinator.hasReusableCandidate() && coordinator.retainedMatches(validation.get(i)))round.deferred.add(domain);
+                        else coordinator.validateCandidate(validation.get(i));
+                    }
+                    round.classified=true;
+                }
+                if(!round.confirmed) {
+                    for(var domain:participants)if(!round.deferred.contains(domain)) {
+                        domain.coordinator().releaseRetained();
+                        domain.coordinator().confirmDecision();
+                    }
+                    round.confirmed=true;
+                }
+                while(round.deliveryIndex<participants.size()) {
+                    var domain=participants.get(round.deliveryIndex);
+                    if(!round.deferred.contains(domain)) {
+                        var current=live==round.captured?inputs.get(round.deliveryIndex):slice(live,domain.members());
+                        var changed=domain.coordinator().finishLiveTick(current,sink,false);
+                        if(changed!=null)live=changed;
+                    }
+                    round.deliveryIndex++;
+                }
+                var deferred=List.copyOf(round.deferred);
+                var currentGroups=FaultDomainGraph.groups(live,List.of());
+                while(round.deferredIndex<deferred.size()) {
+                    var domain=deferred.get(round.deferredIndex);
+                    var coordinator=domain.coordinator();
+                    var current=slice(live,domain.members());
+                    if(round.restoring==domain || (round.discarding!=domain && currentGroups.contains(domain.members()) && coordinator.retainedMatches(current))) {
+                        round.restoring=domain;
+                        coordinator.restoreRetained();
+                        round.carried.add(domain);
+                        round.restoring=null;
+                    } else {
+                        // This prefix precedes the topology change. Resolve against the captured
+                        // inputs, then deliver only to the recipients that still own the effects.
+                        round.discarding=domain;
+                        coordinator.releaseRetained();
+                        coordinator.validateCandidate(inputs.get(participants.indexOf(domain)));
+                        coordinator.confirmDecision();
+                        var changed=coordinator.finishLiveTick(current,sink,false);
+                        round.discarding=null;
+                        if(changed!=null)live=changed;
+                    }
+                    round.deferredIndex++;
+                }
+            } catch(SimulationFailure failure) {
+                inputFailure=failure.diagnostic();
+                return;
+            }
+            retryRound=null;
+            if(round.boundary>=end)return;
+            var blocked=new HashSet<>(frozen);
+            for(var domain:domains)
+                if(!round.carried.contains(domain) && (!participants.contains(domain) || !domain.coordinator().canRepartition()
+                        || domain.coordinator().acceptedTime()!=round.boundary))blocked.addAll(domain.members());
+            var groups=FaultDomainGraph.groups(live,List.of());
+            boolean expanded;
+            do {
+                int size=blocked.size();
+                for(var group:groups)if(!Collections.disjoint(group,blocked))blocked.addAll(group);
+                for(var domain:domains)if(!Collections.disjoint(domain.members(),blocked))blocked.addAll(domain.members());
+                expanded=size!=blocked.size();
+            } while(expanded);
+            var targets=new ArrayList<>(groups.stream().filter(g->Collections.disjoint(g,blocked)).toList());
+            for(var domain:domains)if(!Collections.disjoint(domain.members(),blocked))targets.add(domain.members());
+            migration.configure(targets);
+            blocked.addAll(barrierMembers);
+            var next=new ArrayList<Domain>();
+            for(var target:targets) {
+                if(!Collections.disjoint(target,blocked))continue;
+                var domain=domains.stream().filter(d->d.members().equals(target)).findFirst().orElseThrow();
+                var input=slice(live,target);
+                if(!input.blockers().isEmpty())continue;
+                if(!round.carried.contains(domain))domain.coordinator().resumeWindow(input,worldTick);
+                next.add(domain);
+            }
+            participants=next;
+        }
+    }
+
+    private void finishMergedWindows(SimulationCoordinator.Frame live,Set<DeviceId> frozen,
+                                     Function<Observations,List<UUID>> sink) {
+        double start=worldTick*0.05;
+        double end=start+0.05;
+        boolean recaptured;
+        do {
+            recaptured=false;
+            var liveGroups=FaultDomainGraph.groups(live,List.of());
+            for(var group:liveGroups) {
+                if(!Collections.disjoint(group,frozen) || !Collections.disjoint(group,barrierMembers))continue;
+                if(domains.stream().anyMatch(d->d.members().containsAll(group)))continue;
+                var members=new HashSet<>(group);
+                int size;
+                do {
+                    size=members.size();
+                    for(var d:domains)if(!Collections.disjoint(d.members(),members))members.addAll(d.members());
+                    for(var g:liveGroups)if(!Collections.disjoint(g,members))members.addAll(g);
+                } while(size!=members.size());
+                if(!Collections.disjoint(members,frozen) || !Collections.disjoint(members,barrierMembers))continue;
+                var sources=domains.stream().filter(d->!Collections.disjoint(d.members(),members)).toList();
+                if(sources.isEmpty())continue;
+                var targets=liveGroups.stream().filter(g->!Collections.disjoint(g,members)).toList();
+                double boundary=Math.max(start,sources.getFirst().coordinator().acceptedTime());
+                if(sources.stream().anyMatch(d->Math.max(start,d.coordinator().acceptedTime())!=boundary)) {
+                    inputFailure=new Diagnostic(Status.REJECTED,"Merged fault domains have different accepted times within this tick");
+                    continue;
+                }
+                if(boundary>=end)continue;
+                if(!migration.migrate(sources,targets))continue;
+                for(var target:targets) {
+                    var input=slice(live,target);
+                    var merged=domains.stream().filter(d->target.equals(d.members())).findFirst().orElseThrow().coordinator();
+                    if(recaptured && FaultDomainGraph.groups(live,List.of()).stream().anyMatch(g->
+                            !Collections.disjoint(g,target) && !target.containsAll(g)))continue;
+                    merged.startWorldTick(worldTick);
+                    merged.tick(input,worldTick);
+                    var changed=merged.finishLiveTick(input,sink);
+                    if(changed!=null) {
+                        live=changed;
+                        recaptured=true;
+                    }
+                }
+                if(recaptured)break;
+            }
+        } while(recaptured);
     }
 
     public static Set<DeviceId> changedBindings(SimulationCoordinator.Frame previous,SimulationCoordinator.Frame live) {
@@ -172,11 +450,15 @@ public final class FaultDomainManager implements AutoCloseable {
         return Set.of();
     }
 
-    public boolean readyForDelivery(){return domains.stream().anyMatch(d->d.coordinator().readyForDelivery());}
+    public boolean readyForDelivery(){return retryRound!=null || domains.stream().anyMatch(d->d.coordinator().readyForDelivery());}
     public void endTick(SimulationCoordinator.Frame live,Function<Observations,List<UUID>> sink) {
+        if(retryRound!=null) {
+            finishStagedWindows(live,retryRound.participants,retryRound.frozen,sink);
+            return;
+        }
         var currentDomains = List.copyOf(domains);
         var captured = live;
-        var inputs = slices(captured, currentDomains.stream().map(Domain::members).toList());
+        var inputs = slicesFor(captured, currentDomains.stream().map(Domain::members).toList());
         for (int i = 0; i < currentDomains.size(); i++) {
             var domain = currentDomains.get(i);
             var input = live == captured ? inputs.get(i) : slice(live, domain.members());
@@ -206,14 +488,18 @@ public final class FaultDomainManager implements AutoCloseable {
         return result;
     }
     public record TickReport(long tick,List<SimulationCoordinator.TickProgress> domains,Diagnostic diagnostic,
-                             long captureToDeliveryNanos) {
+                             long captureToDeliveryNanos,long captureNanos) {
+        public TickReport(long tick,List<SimulationCoordinator.TickProgress> domains,Diagnostic diagnostic,long captureToDeliveryNanos) {
+            this(tick,domains,diagnostic,captureToDeliveryNanos,0);
+        }
         public TickReport(long tick,List<SimulationCoordinator.TickProgress> domains,Diagnostic diagnostic) {
-            this(tick,domains,diagnostic,0);
+            this(tick,domains,diagnostic,0,0);
         }
     }
-    public TickReport progress(){return progress(0);}
-    public TickReport progress(long captureToDeliveryNanos){
-        return new TickReport(worldTick,domains.stream().map(d->d.coordinator().tickProgress()).toList(),status(),captureToDeliveryNanos);
+    public TickReport progress(){return progress(0,0);}
+    public TickReport progress(long captureToDeliveryNanos){return progress(captureToDeliveryNanos,0);}
+    public TickReport progress(long captureToDeliveryNanos,long captureNanos){
+        return new TickReport(worldTick,domains.stream().map(d->d.coordinator().tickProgress()).toList(),status(),captureToDeliveryNanos,captureNanos);
     }
     public Saved checkpoint() {
         var saved=new ArrayList<SavedDomain>();

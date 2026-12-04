@@ -4,7 +4,6 @@ import com.electromagnetism.simulation.*;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.simulation.infrastructure.*;
 import net.minecraft.nbt.*;
-import net.neoforged.fml.ModList;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import static com.electromagnetism.simulation.SimulationProtocol.*;
@@ -20,6 +19,7 @@ public final class CeeNativeWorld implements AutoCloseable {
     private Diagnostic failure;
     private final SimulationFaultLog faults=new SimulationFaultLog();
     private SimulationCoordinator.Frame latest;
+    private final DeferredCircuitEffects deferredEffects = new DeferredCircuitEffects();
     private final NativeWorldCapture inputs;
     private final NativeWorldDelivery delivery;
     private boolean closed;
@@ -32,7 +32,7 @@ public final class CeeNativeWorld implements AutoCloseable {
     public CeeNativeWorld(InfrastructureSavedData infrastructure){
         this.infrastructure=infrastructure;
         inputs=new NativeWorldCapture(infrastructure,panels,alternators,radioLinks,environment,trains,()->infrastructure.level.getGameTime()*0.05,()->latest);
-        delivery=new NativeWorldDelivery(infrastructure,panels,alternators,environment,trains,inputs.wires(),this::capture);
+        delivery=new NativeWorldDelivery(infrastructure,panels,alternators,environment,trains,inputs,deferredEffects,this::capture);
     }
     public boolean exchangeEnergy(UUID branch,double joules,double maximumJoules,boolean commit){
         if(coordinator==null || closed || failure!=null)return false;
@@ -41,8 +41,8 @@ public final class CeeNativeWorld implements AutoCloseable {
         return result;
     }
     public static UUID branchId(SimulatedDevice device,String role) {
-        if(role.equals("main") && device instanceof com.electromagnetism.content.instruments.RadioDevice radio)role+=radio.transmitter?"/broadcast/transmitter":"/broadcast/receiver";
-        if(role.equals("main") && device instanceof com.electromagnetism.content.instruments.AntennaDevice)role+="/broadcast/antenna";
+        if(role.equals("main") && device instanceof com.electromagnetism.content.instruments.RadioDevice radio)role+=radio.transmitter?"/transmitter/modulator":"/receiver/buffer";
+        if(role.equals("main") && device instanceof com.electromagnetism.content.instruments.AntennaDevice)role+="/antenna/radiation";
         var id=((CeeDeviceIdentity)device).electromagnetism$nativeIdentity();
         return UUID.nameUUIDFromBytes((id.instance()+"/"+id.generation()+"/"+role).getBytes(StandardCharsets.UTF_8));
     }
@@ -51,8 +51,7 @@ public final class CeeNativeWorld implements AutoCloseable {
     }
     private void initialize() {
         if(coordinator!=null || failure!=null || closed)return;
-        String metadata=ModList.get().getModContainerById("electromagnetism").orElseThrow().getModInfo().getVersion().toString();
-        backend=JniSimulationBackend.adaptivePackaged(metadata);
+        backend=JniSimulationBackend.adaptivePackaged();
         if(backend.availability().status()!=Status.READY) {
             failure=backend.availability();
             return;
@@ -60,12 +59,15 @@ public final class CeeNativeWorld implements AutoCloseable {
         try {
             coordinator=new FaultDomainManager(backend,null);
             if(retained!=null) {
-                NativeWorldPersistence.restoreDomains(retained,metadata,coordinator,quarantinedDomains,quarantinedSessions);
+                NativeWorldPersistence.restoreDomains(retained,coordinator,quarantinedDomains,quarantinedSessions);
+                deferredEffects.restore(retained.getList("DeferredEffects",Tag.TAG_COMPOUND));
                 delivery.restoreEvents(retained.getList("ConfirmedEvents",Tag.TAG_COMPOUND));
                 if(retained.contains("AssemblyIdentities",Tag.TAG_LIST))alternators.restoreIdentities(retained.getList("AssemblyIdentities",Tag.TAG_COMPOUND));
             }
             delivery.retainPendingEvents(coordinator,quarantinedSessions);
             var recorded=coordinator.lastRecordedFrame();
+            latest=recorded;
+            if(retained!=null)inputs.retainedCircuits.restore(retained.getList("DeviceCircuits",Tag.TAG_COMPOUND),recorded);
             if(recorded!=null && (retained==null || !retained.contains("AssemblyIdentities",Tag.TAG_LIST)))alternators.restore(recorded.recipients().assemblies());
         } catch(RuntimeException invalid) {
             coordinator=null;
@@ -78,7 +80,6 @@ public final class CeeNativeWorld implements AutoCloseable {
         if(coordinator!=null || retained!=null)throw new IllegalStateException("Native world already has an owner");
         retained=tag.copy();
         try {
-            NativeWorldPersistence.requireMetadata(tag);
             if(tag.contains("Environment",Tag.TAG_COMPOUND))environment.restore(tag.getCompound("Environment"));
         } catch(IllegalArgumentException | IllegalStateException invalid) {
             failure=new Diagnostic(Status.UNAVAILABLE,"Native environment restore failed: "+invalid.getMessage());
@@ -86,24 +87,50 @@ public final class CeeNativeWorld implements AutoCloseable {
         }
     }
     public Diagnostic status(){return closed?new Diagnostic(Status.CLOSED,"Native world closed"):failure!=null?failure:coordinator==null?NativeSimulation.UNAVAILABLE:coordinator.status();}
-    private long captureStartedNanos, captureToDeliveryNanos;
+    private long captureStartedNanos, captureToDeliveryNanos, captureNanos;
     public Optional<FaultDomainManager.TickReport> progress(){
         if(coordinator==null || closed)return Optional.empty();
-        return Optional.of(coordinator.progress(captureToDeliveryNanos));
+        return Optional.of(coordinator.progress(captureToDeliveryNanos,captureNanos));
     }
     public OptionalDouble displayCurrent(UUID branch){return delivery.displayCurrent(branch);}
     public Optional<Reading> reading(UUID branch){return delivery.reading(branch);}
 
-    public SimulationCoordinator.Frame capture(){return inputs.capture();}
+    public Optional<Reading> meterReading(net.minecraft.world.item.ItemStack stack) {
+        var channel=com.electromagnetism.content.instruments.DualLeadVoltmeter.channel(stack,infrastructure.level,inputs.nodePorts());
+        return channel==null ? Optional.empty() : delivery.meterReading(channel);
+    }
+
+    public PortId terminal(com.george_vi.electroenergetics.foundation.nodes.InWorldNode node) {
+        return inputs.nodePorts().get(node);
+    }
+
+    public SimulationCoordinator.Frame capture(){
+        long start=System.nanoTime();
+        try {
+            var frame=deferredEffects.electricalFrame(inputs.capture());
+            var channels=new ArrayList<>(frame.waveforms());
+            for(var player:infrastructure.level.players())for(var stack:player.getHandSlots()) {
+                if(!(stack.getItem() instanceof com.electromagnetism.content.instruments.DualLeadVoltmeter))continue;
+                var channel=com.electromagnetism.content.instruments.DualLeadVoltmeter.channel(stack,infrastructure.level,inputs.nodePorts());
+                if(channel!=null && channels.size()<32 && !channels.contains(channel))channels.add(channel);
+            }
+            return channels.size()==frame.waveforms().size()?frame:new SimulationCoordinator.Frame(frame.devices(),
+                    frame.branches(),frame.blockers(),frame.removalDisposition(),channels,frame.recipients());
+        }
+        finally {captureNanos+=System.nanoTime()-start;}
+    }
     private long lastWorldTick=Long.MIN_VALUE;
     public void tick() {
         long worldTick=infrastructure.level.getGameTime();
         if(lastWorldTick==worldTick)return;
         lastWorldTick=worldTick;
-        commands.tick(infrastructure.level,infrastructure.deviceSD);
-        com.electromagnetism.content.instruments.AudioNetworking.tick(infrastructure.level,infrastructure.deviceSD);
+        var devices=inputs.synchronizeDevices();
+        commands.tick(infrastructure.level,infrastructure.deviceSD,devices.commands());
+        com.electromagnetism.content.instruments.AudioNetworking.tick(infrastructure.level,devices.microphones());
         initialize();if(coordinator==null || failure!=null || closed)return;
+        deferredEffects.deliverLoaded(infrastructure,coordinator,quarantinedSessions,inputs);
         coordinator.beginWorldTick(worldTick);
+        captureNanos=0;
         captureStartedNanos=System.nanoTime();
         var frame=capture();
         long mutations=delivery.worldMutations();
@@ -119,6 +146,7 @@ public final class CeeNativeWorld implements AutoCloseable {
         if(changed)delivery.invalidateForFrame(latest,frame);
         latest=frame;
         coordinator.tick(frame,delivery);
+        deferredEffects.deliverLoaded(infrastructure,coordinator,quarantinedSessions,inputs);
         captureToDeliveryNanos=System.nanoTime()-captureStartedNanos;
         infrastructure.setDirty();
     }
@@ -139,7 +167,7 @@ public final class CeeNativeWorld implements AutoCloseable {
         // attempt available for later delivery.
         if(coordinator==null || !coordinator.canExchangeEnergy())return false;
         boolean touched=false;
-        for(var device:infrastructure.deviceSD.getDevices()) {
+        for(var device:inputs.synchronizeDevices().exchanges()) {
             if(!infrastructure.level.isLoaded(device.pos))continue;
             var entity=infrastructure.level.getBlockEntity(device.pos);
             if(entity instanceof NativePumpBoundary pump) {
@@ -160,6 +188,8 @@ public final class CeeNativeWorld implements AutoCloseable {
         if(saved.domains().isEmpty())return retained==null?null:retained.copy();
         delivery.retainPendingEvents(coordinator,quarantinedSessions);
         var tag=NativeWorldPersistence.encode(saved,environment.save(),alternators.saveIdentities(),delivery.saveEvents());
+        tag.put("DeviceCircuits",inputs.retainedCircuits.save());
+        tag.put("DeferredEffects",deferredEffects.save());
         tag.getList("Domains",Tag.TAG_COMPOUND).addAll(quarantinedDomains);
         retained=tag;return tag.copy();
     }

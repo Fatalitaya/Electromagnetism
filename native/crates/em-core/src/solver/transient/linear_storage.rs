@@ -18,7 +18,8 @@ struct Transition {
 
 pub(crate) struct Plan {
     stamps: Vec<(usize, usize, f64, f64)>,
-    forcing: Vec<f64>,
+    size: usize,
+    source_rows: Vec<(usize,usize,f64)>,
     // Capacitor voltage increments are h*A*i/C in the two original stages.
     // Coefficients for this term have units of inverse farads.
     inverse_farads: Vec<(usize, f64)>,
@@ -51,7 +52,7 @@ impl TransientCircuit {
             });
         let plan = if supported {
             static CACHE: Cache<Plan> = Cache::new();
-            let key = Key::new(&self.branches, &self.layout);
+            let key = Key::matrix(&self.branches, &self.layout);
             Some(if let Some(plan) = CACHE.get(&key) {
                 plan
             } else {
@@ -59,7 +60,7 @@ impl TransientCircuit {
                 // return. Expanding both stages costs more than that single slot.
                 let ports = self.layout.series.as_ref().filter(|p| !p.paths.is_empty());
                 let coordinates = ports.map_or(&self.layout.coordinates, |p| &p.coordinates);
-                let mut forcing = vec![0.0; coordinates.size];
+                let mut source_rows = Vec::new();
                 let mut segment_currents = vec![None; self.branches.len()];
                 let mut inverse_farads = Vec::new();
                 let mut stamps = Vec::new();
@@ -84,8 +85,8 @@ impl TransientCircuit {
                                 Element::Resistor { ohms: r } => ohms += r,
                                 Element::Inductor { henries: l } => henries += l,
                                 Element::Capacitor { farads } => reciprocal += 1.0 / farads,
-                                Element::DcVoltageSource { volts } => {
-                                    forcing[current] += segment.sign * volts
+                                Element::DcVoltageSource { .. } => {
+                                    source_rows.push((current,segment.branch,segment.sign));
                                 }
                                 _ => unreachable!("linear storage admission"),
                             }
@@ -100,9 +101,11 @@ impl TransientCircuit {
                     if let Some(p) = ports {
                         p.project(i, &mut e);
                     }
+                    if matches!(b.element, Element::DcVoltageSource { .. }) && let Some(row)=map[2] {
+                        source_rows.push((row,i,1.0));
+                    }
                     for (i, row) in map.iter().enumerate() {
                         let Some(r) = *row else { continue };
-                        forcing[r] -= e.residual[i];
                         for (j, col) in map.iter().enumerate() {
                             let Some(c) = *col else { continue };
                             let k = i * map.len() + j;
@@ -117,7 +120,7 @@ impl TransientCircuit {
                     key,
                     Plan {
                         stamps,
-                        forcing,
+                        size:coordinates.size,source_rows,
                         inverse_farads,
                         segment_currents,
                         windows: Default::default(),
@@ -144,7 +147,7 @@ impl Plan {
         if let Some(hit) = lookup(&self.windows.lock().unwrap()) {
             return Ok(hit);
         }
-        let n = self.forcing.len();
+        let n = self.size;
         let mut matrix = Matrix::new(2 * n)?;
         for &(r, c, g, q) in &self.stamps {
             checkpoint().await;
@@ -184,11 +187,16 @@ impl Plan {
         seed: &AcceptedState,
         h: f64,
     ) -> Result<Vec<f64>, SolveError> {
-        let n = self.forcing.len();
+        let n = self.size;
         let mut initial = vec![0.0; n];
         let ports = c.layout.series.as_ref().filter(|p| !p.paths.is_empty());
         let coordinates = ports.map_or(&c.layout.coordinates, |p| &p.coordinates);
-        let mut rhs = self.forcing.repeat(2);
+        let mut rhs=vec![0.0;2*n];
+        for &(row,branch,sign) in &self.source_rows {
+            let Element::DcVoltageSource {volts}=c.branches[branch].element else {unreachable!()};
+            rhs[row]+=sign*volts;
+            rhs[n+row]+=sign*volts;
+        }
         for (i, (map, point)) in coordinates
             .mappings
             .iter()

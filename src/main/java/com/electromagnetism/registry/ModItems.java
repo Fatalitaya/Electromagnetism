@@ -18,6 +18,10 @@ public class ModItems {
         REGISTRATE.defaultCreativeTab((net.minecraft.resources.ResourceKey<net.minecraft.world.item.CreativeModeTab>) null);
     }
 
+    public static final ItemEntry<com.electromagnetism.content.instruments.DualLeadVoltmeter> DUAL_LEAD_VOLTMETER =
+            REGISTRATE.item("dual_lead_voltmeter",com.electromagnetism.content.instruments.DualLeadVoltmeter::new)
+                    .lang("Dual-lead Voltmeter").register();
+
     public static final ItemEntry<LvLightBulbItem> LV_LIGHT_BULB = REGISTRATE.item("lv_light_bulb", LvLightBulbItem::new)
             .transform(LightBulbItem.setRated(4, 12, 12, 0.001f, 1, true))
             .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/lamps/light_bulb")))

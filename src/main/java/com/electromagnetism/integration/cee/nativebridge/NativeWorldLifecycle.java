@@ -8,6 +8,12 @@ import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 @EventBusSubscriber(modid="electromagnetism")
 public final class NativeWorldLifecycle {
     private NativeWorldLifecycle() {}
+    @SubscribeEvent public static void loadedChunk(net.neoforged.neoforge.event.level.ChunkEvent.Load event) {
+        if(event.getLevel() instanceof ServerLevel level) CircuitChanges.chunkChanged(level,event.getChunk().getPos().toLong());
+    }
+    @SubscribeEvent public static void unloadedChunk(net.neoforged.neoforge.event.level.ChunkEvent.Unload event) {
+        if(event.getLevel() instanceof ServerLevel level) CircuitChanges.chunkChanged(level,event.getChunk().getPos().toLong());
+    }
     @SubscribeEvent public static void starting(net.neoforged.neoforge.event.server.ServerStartingEvent event) {
         try {
             com.electromagnetism.simulation.NativeLinearBridge.loadPackaged();

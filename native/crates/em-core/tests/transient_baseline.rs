@@ -354,12 +354,12 @@ fn restore_rejects_corruption_atomically_and_cannot_rewind_live_state() {
         assert!(target.restore(&bad).is_err());
         assert_eq!(target.snapshot(), pristine);
     }
-    let metadata_end = 8 + em_protocol::MOD_VERSION.len();
+    let header_end = 4;
     for (offset, value) in [
-        (metadata_end + 60, f64::NAN),
-        (metadata_end + 68, -1.0),
-        (metadata_end + 76, 99.0),
-        (metadata_end + 220, 5.0),
+        (header_end + 60, f64::NAN),
+        (header_end + 68, -1.0),
+        (header_end + 76, 99.0),
+        (header_end + 220, 5.0),
     ] {
         let mut bad = bytes.clone();
         bad[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
@@ -370,7 +370,7 @@ fn restore_rejects_corruption_atomically_and_cannot_rewind_live_state() {
     trailing.push(0);
     assert!(target.restore(&trailing).is_err());
     let mut wrong = bytes.clone();
-    wrong[metadata_end..metadata_end + 8].copy_from_slice(&99_u64.to_le_bytes());
+    wrong[header_end..header_end + 8].copy_from_slice(&99_u64.to_le_bytes());
     assert!(target.restore(&wrong).is_err());
     target.restore(&bytes).unwrap();
     assert_eq!(target.accepted(), source.accepted());

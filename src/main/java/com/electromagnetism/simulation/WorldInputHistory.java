@@ -92,13 +92,13 @@ final class WorldInputHistory {
         for(int i=0;i<4;i++)reader.number();
         reader.string();
         var installed=reader.count(1)==0?null:decodeFrame(reader.blob());
-        awaitingEffects=reader.count(1)==0?null:NativeWireCodec.observations(new NativeWireCodec.Reader(reader.blob()));
+        awaitingEffects=reader.count(1)==0?null:NativeWireCodec.savedObservations(new NativeWireCodec.Reader(reader.blob()));
         return installed;
     }
 
     SimulationCoordinator.Frame restoreTickBoundary(NativeWireCodec.Reader r,Revision revision,double clock) {
         var frame=r.count(1)==0?null:decodeFrame(r.blob());
-        var effects=r.count(1)==0?null:NativeWireCodec.observations(new NativeWireCodec.Reader(r.blob()));
+        var effects=r.count(1)==0?null:NativeWireCodec.savedObservations(new NativeWireCodec.Reader(r.blob()));
         if(effects!=null && (frame==null || !effects.accepted().revision().equals(revision) || effects.accepted().end()!=clock))
             throw new IllegalArgumentException("Pending effects differ from saved physical state");
         awaitingEffects=effects;
@@ -122,7 +122,7 @@ final class WorldInputHistory {
         var r=new NativeWireCodec.Reader(payload,CHECKPOINT_BYTES);
         double restoredTarget=r.number(),excluded=r.number(),start=r.number(),end=r.number();String reason=r.string();
         int hasInstalled=r.count(1);var installed=hasInstalled==0?null:decodeFrame(r.blob());
-        var effects=r.count(1)==0?null:NativeWireCodec.observations(new NativeWireCodec.Reader(r.blob()));
+        var effects=r.count(1)==0?null:NativeWireCodec.savedObservations(new NativeWireCodec.Reader(r.blob()));
         int count=r.count(MAX_BOUNDARIES),total=0;double cursor=accepted;
         var restored=new ArrayDeque<Entry>();
         for(int n=0;n<count;n++) {
@@ -156,12 +156,16 @@ final class WorldInputHistory {
             w.uuid(d.id().instance()).longInteger(d.id().generation()).string(d.model());
             ports(w,d.ports());parameters(w,d.parameters());
         }
-        w.integer(frame.branches().size());for(var b:frame.branches()) {
+        w.integer(~frame.branches().size());for(var b:frame.branches()) {
             w.uuid(b.id()).port(b.positive()).port(b.negative()).string(b.model());
             parameters(w,b.parameters());ports(w,b.additionalPorts());
+            if (b.audio()!=null) {
+                w.number(b.audio().audioStart());
+                for (double sample : b.audio().samples()) w.number(sample);
+            }
         }
         w.integer(frame.blockers().size());for(var blocker:frame.blockers())w.string(blocker);
-        w.integer(frame.waveforms().size());for(var c:frame.waveforms())w.uuid(c.channel()).port(c.positive()).port(c.negative());
+        w.integer(~frame.waveforms().size());for(var c:frame.waveforms())w.uuid(c.channel()).port(c.positive()).port(c.negative()).integer(c.purpose().ordinal());
         frame.recipients().encode(w);
         byte[] encoded=w.bytes();
         timing.bytes=encoded.length;
@@ -172,11 +176,32 @@ final class WorldInputHistory {
         var r=new NativeWireCodec.Reader(bytes);int removal=r.count(RemovalDisposition.values().length-1);
         var devices=new ArrayList<DeviceInput>();int count=r.count(4096);
         for(int n=0;n<count;n++)devices.add(new DeviceInput(new DeviceId(r.uuid(),r.longInteger()),r.string(),ports(r),parameters(r)));
-        var branches=new ArrayList<Branch>();count=r.count(4096);
-        for(int n=0;n<count;n++)branches.add(new Branch(r.uuid(),r.port(),r.port(),r.string(),parameters(r),ports(r)));
+        var branches=new ArrayList<Branch>();int branchHeader=r.integer();
+        boolean audioWindows=branchHeader<0;
+        count=audioWindows ? ~branchHeader : branchHeader;
+        if (count>4096) throw new IllegalArgumentException("Historical branch limit exceeded");
+        for(int n=0;n<count;n++) {
+            var id=r.uuid(); var positive=r.port(); var negative=r.port(); var model=r.string();
+            var parameters=parameters(r); var extra=ports(r);
+            IntervalValue audio=null;
+            if (audioWindows && audioModel(model)) {
+                double start=r.number(); var samples=new double[800];
+                for(int j=0;j<samples.length;j++) samples[j]=r.number();
+                audio=new IntervalValue(id,positive.device(),samples,start,null);
+            }
+            branches.add(new Branch(id,positive,negative,model,parameters,extra,audio));
+        }
         var blockers=new ArrayList<String>();count=r.count(4096);for(int n=0;n<count;n++)blockers.add(r.string());
-        var waves=new ArrayList<WaveformChannel>();count=r.count(32);
-        for(int n=0;n<count;n++)waves.add(new WaveformChannel(r.uuid(),r.port(),r.port()));
+        var waves=new ArrayList<WaveformChannel>();int header=r.integer();
+        boolean typed=header<0;
+        count=typed ? ~header : header;
+        if (count>32) throw new IllegalArgumentException("Waveform channel limit exceeded");
+        for(int n=0;n<count;n++) {
+            var id=r.uuid(); var positive=r.port(); var negative=r.port();
+            var purpose=typed ? ChannelPurpose.values()[r.count(1)] : NativeWireCodec.legacyMeter(id)
+                    ? ChannelPurpose.TERMINAL_DIFFERENCE : ChannelPurpose.WAVEFORM;
+            waves.add(new WaveformChannel(id,positive,negative,purpose));
+        }
         var recipients=WorldRecipients.decode(r);r.finish();
         // Validate domain identities and references even for blocked captures.
         if(blockers.isEmpty())new Topology(new Revision(new UUID(0,0),0,0,0),devices,branches,RemovalDisposition.values()[removal]);

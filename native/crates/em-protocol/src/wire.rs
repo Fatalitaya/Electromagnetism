@@ -35,6 +35,7 @@ pub enum Command {
         commit: bool,
     },
     Info,
+    InspectSnapshot(Vec<u8>),
     Create {
         revision: Revision,
         max_step: f64,
@@ -43,10 +44,13 @@ pub enum Command {
         branches: Vec<BranchInput>,
     },
     Advance(Advance),
-    Tick { revision: Revision, world_tick: u64, offset: f64, seconds: f64, edits: Vec<Command> },
+    RetainTick { base: Revision, candidate: Revision, restore: bool },
+    ResolveTick { base: Revision, candidate: Revision, accept: bool },
+    Tick { staged: bool, base: Option<Revision>, revision: Revision, world_tick: u64, offset: f64, seconds: f64, edits: Vec<Command> },
     Read,
     ReadObservations(Revision),
     AcknowledgeEvents {
+        accepted_time: Option<f64>,
         revision: Revision,
         ids: Vec<Id>,
         destroyed: Vec<Id>,
@@ -156,12 +160,12 @@ pub fn decode(bytes: &[u8]) -> Result<Request, String> {
 }
 fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, String> {
     let mut r = Reader::new(bytes)?;
-    if r.u32()? != MAGIC || r.string()? != crate::MOD_VERSION {
-        return Err("Wire format or mod metadata mismatch".into());
+    if r.u32()? != MAGIC {
+        return Err("Invalid wire format".into());
     }
     let operation = r.u32()?;
     let handle = r.u64()?;
-    if (operation <= 1 || operation == 8 || operation == 21) != (handle == 0) {
+    if (operation <= 1 || operation == 8 || operation == 21 || operation == 25) != (handle == 0) {
         return Err("Invalid handle for operation".into());
     }
     if let Some(expected) = tick_handle
@@ -187,6 +191,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
         }
         20 => Command::SetInterval(read_interval_fields(&mut r, tick_handle.is_some())?),
         0 => Command::Info,
+        op @ (26 | 27) => Command::RetainTick { base: r.revision()?, candidate: r.revision()?, restore: op == 27 },
+        25 => Command::InspectSnapshot(r.blob()?),
         1 | 8 => {
             let revision = r.revision()?;
             let max_step = r.f64()?;
@@ -221,7 +227,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 let positive = r.port()?;
                 let negative = r.port()?;
                 let model = r.u32()?;
-                if !(1..=33).contains(&model) {
+                if !(1..=35).contains(&model) {
                     return Err("Unsupported model tag".into());
                 }
                 let parameter = r.f64()?;
@@ -247,7 +253,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     || model == 22
                     || model == 23
                     || model == 24
-                    || model == 25
+                    || matches!(model, 34 | 35)
+                        || model == 25
                     || model == 26
                     || model == 27
                     || model == 28)
@@ -272,6 +279,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     26 => 805,
                     31 | 32 => 3,
                     33 => 807,
+                    34 => 2,
+                    35 => 1,
                     27 => 1,
                     28 => 3,
                     11 | 12 => 4,
@@ -296,6 +305,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 17
                         || model == 19
                         || model == 22
+                        || matches!(model, 34 | 35)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -305,6 +315,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     if model == 11 || model == 29
                         || model == 17
                         || model == 19
+                        || matches!(model, 34 | 35)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -312,6 +323,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     {
                         additional_ports.push(r.port()?);
                     }
+                    if model == 34 { additional_ports.extend([r.port()?, r.port()?]); }
                     r.f64()?
                 } else {
                     0.0
@@ -322,6 +334,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 17
                         || model == 19
                         || model == 22
+                        || matches!(model, 34 | 35)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -361,7 +374,10 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
             request.validate().map_err(|d| d.reason)?;
             Command::Advance(request)
         }
-        22 => {
+        24 => Command::ResolveTick { base: r.revision()?, candidate: r.revision()?, accept: match r.u32()? { 0 => false, 1 => true, _ => return Err("Invalid tick disposition".into()) } },
+        22 | 23 => {
+            let staged = operation == 23;
+            let base = if staged { Some(r.revision()?) } else { None };
             let revision = r.revision()?;
             let world_tick = r.u64()?;
             let offset = r.f64()?;
@@ -373,12 +389,13 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
             if count > 5 { return Err("Too many tick edits".into()); }
             let mut edits = Vec::new();
             for _ in 0..count { edits.push(decode_request(&r.blob()?, Some(handle))?.command); }
-            Command::Tick { revision, world_tick, offset, seconds, edits }
+            Command::Tick { staged, base, revision, world_tick, offset, seconds, edits }
         }
         3 => Command::Read,
         12 => Command::ReadObservations(r.revision()?),
-        15 | 18 => {
+        15 | 18 | 28 => {
             let revision = r.revision()?;
+            let accepted_time = if operation == 28 { Some(r.f64()?) } else { None };
             let count = r.u32()? as usize;
             if count == 0 || count > MAX_BRANCHES {
                 return Err("Invalid event acknowledgement boundary/count".into());
@@ -388,7 +405,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 ids.push(r.id()?);
             }
             let mut destroyed = Vec::new();
-            if operation == 18 {
+            if operation != 15 {
                 let count = r.u32()? as usize;
                 if count > MAX_BRANCHES {
                     return Err("Too many destroyed physical branches".into());
@@ -398,6 +415,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 }
             }
             Command::AcknowledgeEvents {
+                accepted_time,
                 revision,
                 ids,
                 destroyed,
@@ -422,6 +440,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     channel: r.id()?,
                     positive: r.port()?,
                     negative: r.port()?,
+                    purpose: crate::contract::ChannelPurpose::decode(r.u32()?)?,
                 });
             }
             Command::SubscribeWaveforms(crate::contract::WaveformSubscription {
@@ -476,6 +495,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     26 => 806,
                     31 | 32 => 4,
                     33 => 808,
+                    34 => 3,
+                    35 => 2,
                     27 => 2,
                     28 => 4,
                     11 | 12 => 5,
@@ -524,6 +545,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     26 => 805,
                     31 | 32 => 3,
                     33 => 807,
+                    34 => 2,
+                    35 => 1,
                     27 => 1,
                     28 => 3,
                     11 | 12 => 4,
@@ -542,6 +565,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 17
                         || model == 19
                         || model == 22
+                        || matches!(model, 34 | 35)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -551,6 +575,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     if model == 11 || model == 29
                         || model == 17
                         || model == 19
+                        || matches!(model, 34 | 35)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -558,6 +583,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     {
                         additional_ports.push(r.port()?);
                     }
+                    if model == 34 { additional_ports.extend([r.port()?, r.port()?]); }
                 }
                 if model == 20 {
                     let ports = auxiliary[5];

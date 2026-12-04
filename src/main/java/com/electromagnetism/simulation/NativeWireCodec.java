@@ -16,8 +16,8 @@ final class NativeWireCodec {
 
     static SimulationFailure rejected(String reason) { return new SimulationFailure(Status.REJECTED, reason); }
 
-    static Writer request(String metadata, int operation, long handle) {
-        return new Writer().integer(MAGIC).string(metadata).integer(operation).longInteger(handle);
+    static Writer request(int operation, long handle) {
+        return new Writer().integer(MAGIC).integer(operation).longInteger(handle);
     }
 
     static Reader exchange(Writer request) {
@@ -141,17 +141,31 @@ final class NativeWireCodec {
         r.finish();
     }
 
+    static boolean legacyMeter(UUID id) { return id.getMostSignificantBits() == 0x454d564d00008000L; }
+
     static Observations observations(Reader r) {
         return observations(r,accepted(r));
     }
     static Observations observations(Reader r,Accepted accepted) {
-        int count = r.count(MAX_BRANCHES);
+        return observations(r,accepted,r.count(MAX_BRANCHES+32),true);
+    }
+    static Observations savedObservations(Reader r) {
+        var accepted=accepted(r);
+        int header=r.integer();
+        return observations(r,accepted,header<0 ? ~header : header,header<0);
+    }
+    private static Observations observations(Reader r,Accepted accepted,int count,boolean typed) {
+        if (count > MAX_BRANCHES+32) throw rejected("Too many observations");
         var readings = new ArrayList<Reading>(count);
-        var ids = new HashSet<UUID>();
+        var branchIds = new HashSet<UUID>();
+        var meterIds = new HashSet<UUID>();
         for (int i=0;i<count;i++) {
             UUID id = r.uuid();
-            if (!ids.add(id)) throw rejected("Duplicate observation branch identity");
-            Reading reading = new Reading(id, r.number(), r.number(), r.number(), r.number(), r.number(), r.number(), r.number(),
+            var source = typed ? ReadingSource.values()[r.count(1)] : legacyMeter(id) ? ReadingSource.TERMINAL_DIFFERENCE : ReadingSource.BRANCH;
+            var ids = source==ReadingSource.BRANCH ? branchIds : meterIds;
+            if (!ids.add(id) || ids.size() > (source==ReadingSource.BRANCH ? MAX_BRANCHES : 32))
+                throw rejected("Invalid observation identity or count");
+            Reading reading = new Reading(id, source, r.number(), r.number(), r.number(), r.number(), r.number(), r.number(), r.number(),
                     r.number(), r.number(), r.number(), r.number(), r.number(), r.number(), r.number(), r.optional(), r.optional(), r.optional(),r.optional(),r.number(),r.number(),r.number());
             if (reading.windowStart() != accepted.start() || reading.windowEnd() != accepted.end())
                 throw rejected("Reading lies outside accepted window");
@@ -201,8 +215,8 @@ final class NativeWireCodec {
                 .integer(status).string(a.diagnostic().reason())
                 .integer(work.attemptedSteps()).integer(work.acceptedSteps()).integer(work.rejectedSteps())
                 .integer(work.discardedSteps()).integer(work.localizationTrials());
-        w.integer(observations.readings().size());for(var r:observations.readings()) {
-            w.uuid(r.branch()).number(r.windowStart()).number(r.windowEnd()).number(r.endVoltage()).number(r.endCurrent())
+        w.integer(~observations.readings().size());for(var r:observations.readings()) {
+            w.uuid(r.branch()).integer(r.source().ordinal()).number(r.windowStart()).number(r.windowEnd()).number(r.endVoltage()).number(r.endCurrent())
                     .number(r.meanVoltage()).number(r.rmsVoltage()).number(r.peakVoltage())
                     .number(r.meanCurrent()).number(r.rmsCurrent()).number(r.peakCurrent()).number(r.activePower())
                     .number(r.absorbedEnergy()).number(r.returnedEnergy()).number(r.dissipatedEnergy())
@@ -232,6 +246,8 @@ final class NativeWireCodec {
                 yield new Model(33,fields.toArray(String[]::new));
             }
             case "radio_transmitter" -> radioModel();
+            case "voltage_controlled_gain" -> new Model(34,"fullScaleVolts","biasRatio","spanRatio");
+            case "antenna_pair" -> new Model(35,"conductanceSiemens","coupling");
             case "carrier_mixer" -> new Model(25,"frequencyHz","phaseRadians","ratio");
             case "audio_source" -> audioModel();
             case "lightning_impulse" -> new Model(23,"startSeconds","peakAmperes","riseSeconds","fallSeconds","channelOhms","continuingAmperes","durationSeconds");
@@ -267,8 +283,7 @@ final class NativeWireCodec {
         var names=new ArrayList<String>(List.of("frequencyHz","phaseRadians"));names.addAll(Arrays.asList(audioModel().parameters()));return new Model(26,names.toArray(String[]::new));
     }
     private static Model audioModel() {
-        var names=new ArrayList<String>(List.of("startSeconds","sampleSeconds","peakVolts","resistanceOhms"));
-        for(int i=0;i<800;i++)names.add("sample"+i);return new Model(24,names.toArray(String[]::new));
+        return new Model(24,"sampleSeconds","peakVolts","resistanceOhms");
     }
     private static Model tappedModel() {
         var names=new ArrayList<String>(List.of("ambientOhms","coefficientPerKelvin","heatCapacityJoulesPerKelvin","conductanceWattsPerKelvin","ambientKelvin","tripKelvin","portCount"));
@@ -279,7 +294,7 @@ final class NativeWireCodec {
         if(name.equals("tapped_wire")){double count=values.getOrDefault("portCount",Double.NaN);if(!Double.isFinite(count)||count!=Math.rint(count)||count<2||count>32)throw rejected("Invalid tapped conductor ports");return (int)count;}
         return portCount(name);
     }
-    private static int portCount(String name) { int tag=model(name).tag(); return (tag==11 || tag==29 || tag==17 || tag==19 || tag==25 || tag==26 || tag==27 || tag==28)?4:(tag>=7 && tag<=10 || tag==14 || tag==16 || tag==22)?3:2; }
+    private static int portCount(String name) { int tag=model(name).tag(); return tag==34?6:(tag==35 || tag==11 || tag==29 || tag==17 || tag==19 || tag==25 || tag==26 || tag==27 || tag==28)?4:(tag>=7 && tag<=10 || tag==14 || tag==16 || tag==22)?3:2; }
     static double[] parameters(String name, Map<String, Double> values) {
         Model model = model(name);
         if (!values.keySet().equals(Set.of(model.parameters()))) throw rejected("Unexpected/missing SI parameters for " + name);
@@ -327,13 +342,39 @@ final class NativeWireCodec {
 
     static void branch(Writer w, Branch branch) {
         w.uuid(branch.id()).port(branch.positive()).port(branch.negative());
-        parameters(w, branch.id(), branch.model(), branch.parameters(), false);
+        parameters(w, branch.id(), branch.model(), branch.parameters(), branch.audio(), false);
         branch.additionalPorts().forEach(w::port);
     }
 
-    static void parameters(Writer w, UUID id, String name, Map<String, Double> values, boolean includeId) {
+    static void parameters(Writer w, UUID id, String name, Map<String, Double> values, IntervalValue audio, boolean includeId) {
         if (includeId) w.uuid(id);
         w.integer(model(name).tag());
-        for (double value : parameters(name, values)) w.number(value);
+        double[] samples = audio == null ? null : audio.samples();
+        double start = audio == null ? 0 : audio.audioStart();
+        if (SimulationProtocol.audioModel(name) && audio==null) {
+            // Older direct parameter callers supply the same initial window as saved branches.
+            var legacy=new HashMap<>(values);
+            var initial=legacy.remove("startSeconds");
+            if (initial==null) throw rejected("Missing initial audio window");
+            start=initial;
+            samples=new double[800];
+            for (int j=0;j<samples.length;j++) {
+                var sample=legacy.remove("sample"+j);
+                if (sample==null || Math.abs(sample)>1) throw rejected("Invalid initial audio sample");
+                samples[j]=sample;
+            }
+            values=legacy;
+        }
+        var ordered = parameters(name, values);
+        if (samples == null) {
+            for (double value : ordered) w.number(value);
+        } else {
+            // Native model installation includes the initial window after the RF prefix.
+            int prefix = ordered.length - 3;
+            for (int j=0;j<prefix;j++) w.number(ordered[j]);
+            w.number(start);
+            for (int j=prefix;j<ordered.length;j++) w.number(ordered[j]);
+            for (double sample : samples) w.number(sample);
+        }
     }
 }

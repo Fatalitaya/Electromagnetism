@@ -24,6 +24,7 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
     @Override public float electromagnetism$shaftSpeedRpm(){return isOverStressed()?0:getSpeed();}
     @Override public void electromagnetism$motor(double torque,double volts,double watts,boolean available){
         electromagnetism$torque=torque;electromagnetism$volts=volts;electromagnetism$watts=watts;electromagnetism$available=available;
+        if(available)com.electromagnetism.integration.cee.nativebridge.CircuitMetrics.of(level).torque(torque);
         reActivateSource=true;sendData();
     }
     @Inject(method="tick()V",at=@At("HEAD"),cancellable=true)

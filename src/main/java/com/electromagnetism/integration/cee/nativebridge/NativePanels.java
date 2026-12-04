@@ -14,7 +14,7 @@ import com.electromagnetism.integration.cee.display.RmsDisplayWindow;
 /** The panel owns the external ports. Each attachment owns its internal branches. */
 public final class NativePanels {
     private final Map<UUID,Consumer<Reading>> consumers=new HashMap<>();
-    private final Map<UUID,Runnable> destruction=new HashMap<>();
+    private final Map<UUID,java.util.function.BooleanSupplier> destruction=new HashMap<>();
     private final Map<DeviceId,List<Runnable>> invalidators=new HashMap<>();
     private final Map<UUID,GaugePanelAttachment> gauges = new HashMap<>();
     public void begin(){gauges.clear();consumers.clear();destruction.clear();invalidators.clear();}
@@ -32,8 +32,24 @@ public final class NativePanels {
         var sink=consumers.get(reading.branch());if(sink!=null)sink.accept(reading);
     }
     public boolean owns(UUID branch){return destruction.containsKey(branch);}
-    public boolean destroy(UUID branch){var effect=destruction.get(branch);if(effect==null)return false;effect.run();return true;}
+    public boolean destroy(UUID branch){var effect=destruction.get(branch);return effect!=null && effect.getAsBoolean();}
     private static UUID branch(PanelAttachment part,String role){return UUID.nameUUIDFromBytes((((NativePanelPart)part).electromagnetism$partId()+"/"+role).getBytes(StandardCharsets.UTF_8));}
+    static boolean destroyAttachment(ElectricalPanelDevice panel, UUID branch) {
+        for (int slot=0;slot<panel.attachments.length;slot++) {
+            var part=panel.attachments[slot];
+            if (part==null || !branch(part,"main").equals(branch)) continue;
+            if (part instanceof MCBPanelAttachment breaker) {
+                breaker.isClosed=false;
+                ((NativePanelPart)part).electromagnetism$renewElectricalIdentity();
+            } else {
+                part.onRemoved(null);
+                panel.attachments[slot]=null;
+            }
+            part.sendData();
+            return true;
+        }
+        return false;
+    }
     private static Map<String,Double> contact(boolean closed,double rated){
         double cooling=0.001*rated*rated/100;
         return Map.of("ambientOhms",closed?0.001:1e12,"coefficientPerKelvin",0.0,"heatCapacityJoulesPerKelvin",cooling,
@@ -55,8 +71,7 @@ public final class NativePanels {
                 terminals.add(port);
             }
             UUID main=branch(part,"main");
-            int index=slot;
-            destruction.put(main,()->{if(panel.attachments[index]==part){part.onRemoved(null);panel.attachments[index]=null;part.sendData();}});
+            destruction.put(main,()->destroyAttachment(panel,main));
             int firstBranch=branches.size();
             if(part instanceof GaugePanelAttachment gauge) {
                 requirePorts(p,2);branches.add(new Branch(main,p.get(0),p.get(1),"thermal_fuse",NativeProtection.gauge(gauge.voltmeter)));
@@ -75,7 +90,6 @@ public final class NativePanels {
             } else if(part instanceof MCBPanelAttachment breaker) {
                 requirePorts(p,2);if(breaker.setAmperage<=0)throw new IllegalArgumentException("Panel breaker rating must be positive");
                 branches.add(new Branch(main,p.get(0),p.get(1),"thermal_fuse",contact(breaker.isClosed,breaker.setAmperage)));
-                destruction.put(main,()->{if(panel.attachments[index]==part){breaker.isClosed=false;identity.electromagnetism$renewElectricalIdentity();breaker.sendData();}});
             } else if(part instanceof BaseEnergyMeterAttachment meter) {
                 var counter=(NativeEnergyMeter)meter;
                 if(!counter.electromagnetism$counterProblem().isEmpty())throw new IllegalArgumentException(counter.electromagnetism$counterProblem());

@@ -41,7 +41,7 @@ final class NativeSwitchAdapter implements NativeDeviceAdapter {
             var declared=new ArrayList<>(terminals);declared.add(coil);
             descriptors.add(new DeviceInput(id,"ports",declared,Map.of()));
             for(int n=0;n<4;n++)ports.put(new InWorldNode(n,device.pos),terminals.get(n));
-            branches.add(new Branch(main,coil,p1,"relay",Map.of("coilOhms",1000.0,"closedOhms",0.001,"openOhms",1e12,"pickupVolts",4.0,"dropoutVolts",3.0,"inverted",relay.inverted?1.0:0.0,"initialActive",0.0),List.of(terminals.get(2),terminals.get(3))));
+            branches.add(new Branch(main,coil,p1,"relay",Map.of("coilOhms",1000.0,"closedOhms",0.001,"openOhms",1e12,"pickupVolts",4.0,"dropoutVolts",3.0,"inverted",relay.inverted?1.0:0.0,"initialActive",relay.closed?1.0:0.0),List.of(terminals.get(2),terminals.get(3))));
             branches.add(new Branch(branchId(device,"relay/flux"),p0,coil,"inductor",Map.of("inductanceHenries",0.05)));
             devicesByBranch.put(main,device);return true;
         } else         if(device instanceof com.electromagnetism.content.electrical.switching.ReversingSwitchDevice reversing) {

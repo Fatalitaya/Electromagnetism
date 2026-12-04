@@ -53,6 +53,8 @@ public class ElectromagnetismMod {
         ModFanProcessingTypes.register(modEventBus);
         ModCreativeTabs.register(modEventBus);
         ModConfigs.register(modContainer);
+        modEventBus.addListener((net.neoforged.fml.event.config.ModConfigEvent.Reloading event) ->
+                com.electromagnetism.integration.cee.nativebridge.CircuitChanges.configurationChanged());
         ModDisplaySources.register();
 
         // Bind display sources after common registration so the CEE block entity types are

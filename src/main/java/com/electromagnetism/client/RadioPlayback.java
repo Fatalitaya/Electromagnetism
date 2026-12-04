@@ -19,9 +19,9 @@ public final class RadioPlayback {
     public static void reset(){for(var receiver:RECEIVERS.values())receiver.shutdown();RECEIVERS.clear();}
     public static void receive(AudioNetworking.Output frame){
         var mc=Minecraft.getInstance();
+        if(frame.samples().length==0){var old=RECEIVERS.remove(frame.instance());if(old!=null)old.shutdown();return;}
         if(mc.level==null||mc.player==null||!mc.level.isLoaded(frame.pos())||mc.player.distanceToSqr(frame.pos().getCenter())>256)return;
         if(!(mc.level.getBlockState(frame.pos()).getBlock() instanceof RadioBlock radio)||radio.transmitter())return;
-        if(frame.samples().length==0){var old=RECEIVERS.remove(frame.instance());if(old!=null)old.shutdown();return;}
         RECEIVERS.entrySet().removeIf(entry->{if(entry.getValue().isStopped())return true;if(entry.getValue().world!=mc.level||entry.getValue().pos.equals(frame.pos())&&!entry.getKey().equals(frame.instance())){entry.getValue().shutdown();return true;}return false;});
         var sound=RECEIVERS.get(frame.instance());
         if(sound==null){if(RECEIVERS.size()>=16)return;sound=new Receiver(frame.pos());RECEIVERS.put(frame.instance(),sound);mc.getSoundManager().play(sound);}

@@ -55,7 +55,7 @@ fn circuit(hertz: f64, step: f64) -> CircuitSession {
 fn subscription(capacity: u32) -> WaveformSubscription {
     WaveformSubscription {
         revision: revision(1),
-        channels: vec![WaveformChannel {
+        channels: vec![WaveformChannel { purpose: em_protocol::contract::ChannelPurpose::Waveform,
             channel: Id([9, 1]),
             positive: port(0),
             negative: port(1),
@@ -115,7 +115,7 @@ fn thirty_two_audio_channels_keep_two_complete_ticks_without_drops() {
     sub.samples_per_second = 16000.0;
     sub.bandwidth_hertz = 2000.0;
     sub.channels = (0..32)
-        .map(|i| WaveformChannel {
+        .map(|i| WaveformChannel { purpose: em_protocol::contract::ChannelPurpose::Waveform,
             channel: Id([9, i]),
             positive: port(0),
             negative: port(1),

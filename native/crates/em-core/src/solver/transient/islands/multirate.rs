@@ -1,0 +1,224 @@
+//! Advance independent units to a common delivery or protection boundary.
+use super::*;
+
+impl TransientCircuit {
+    pub(crate) fn multirate_ready(&self) -> bool {
+        self.plans
+            .get()
+            .is_some_and(|p| p.islands.len() > 1 && !p.islands.iter().all(|i| i.rc.is_some()))
+    }
+
+    pub(in crate::solver::transient) async fn prepare_game_units(&self) -> Result<(), SolveError> {
+        if self.plans.get().is_none() {
+            let _ = self.plans.set(Plans::compile(self).await?);
+        }
+        Ok(())
+    }
+
+    async fn advance_unit(
+        mut self,
+        end: f64,
+        accuracy: Accuracy,
+        prefix: &mut std::collections::VecDeque<AcceptedState>,
+        keep_prefix: bool,
+    ) -> Result<AcceptedState, SolveError> {
+        // Checkpoints include the complete local measurement, energy and sampler prefix.
+        prefix.retain(|p| p.time_seconds <= end);
+        if let Some(point) = prefix.back() {
+            self.accepted = point.clone();
+            if self.accepted.time_seconds == end { return Ok(self.accepted); }
+        }
+        let mut suggested = end - self.accepted.time_seconds;
+        while self.accepted.time_seconds < end {
+            checkpoint().await;
+            let start = self.accepted.time_seconds;
+            let seed = self.trial_seed(None);
+            let envelope = seed.envelope_frequency().filter(|hz| suggested * hz >= 4.0);
+            let analytic = seed.constant_electrical();
+            let sampled_radio = seed.sampled_broadcast();
+            let limit = if analytic || sampled_radio || envelope.is_some() {
+                suggested
+            } else {
+                suggested.min(seed.source_step_limit())
+            };
+            let mut next = (start + limit).min(end);
+            if !sampled_radio && seed.has_radio() {
+                next = next.min(seed.next_audio_boundary());
+            }
+            if !sampled_radio && !analytic && !seed.supports_game_stage() {
+                next = next.min(seed.accepted.sampler.next_time());
+            }
+            let step = next - start;
+            if step <= 0.0 {
+                return Err(crate::solver::permanent(
+                    "Unrepresentable fault-domain unit step",
+                ));
+            }
+            let trial = if sampled_radio {
+                seed.broadcast_window(next, accuracy).await
+            } else if analytic {
+                seed.constant_trial(next).await
+            } else if let Some(hz) = envelope {
+                seed.envelope_window(next, hz, accuracy).await
+            } else if step <= accuracy.minimum_step && next <= seed.accepted.sampler.next_time() {
+                seed.refine_step_floor(next, accuracy).await
+            } else {
+                seed.refine_local(next, accuracy, false, true).await
+            };
+            let trial = match trial {
+                Ok(t) if t.error <= 1.0 => t,
+                Ok(_) | Err(SolveError::Subdivide(_)) if step > accuracy.minimum_step => {
+                    suggested = (0.5 * step).max(accuracy.minimum_step);
+                    continue;
+                }
+                Err(e) if e.retryable() && step > accuracy.minimum_step => {
+                    suggested = (0.5 * step).max(accuracy.minimum_step);
+                    continue;
+                }
+                Ok(_) => {
+                    return Err(SolveError::Subdivide(crate::model::element::rejected(
+                        "Unit accuracy floor",
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+            let growth = if trial.error == 0.0 {
+                2.0
+            } else {
+                (0.9 / trial.error.sqrt()).clamp(0.5, 2.0)
+            };
+            suggested = (step * growth).max(accuracy.minimum_step);
+            let crossed = |p: &AcceptedState| {
+                p.operating_point
+                    .branches
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| self.protection_triggered(i, b))
+            };
+            let mut point = trial
+                .intermediate
+                .into_iter()
+                .find(&crossed)
+                .unwrap_or(trial.end);
+            let event = crossed(&point);
+            if point.time_seconds <= start || point.time_seconds > next {
+                return Err(crate::solver::permanent("Invalid fault-domain unit boundary"));
+            }
+            point
+                .measurements
+                .prepend_window(&self.accepted.measurements)?;
+            self.commit_owned_candidate(point);
+            if keep_prefix {
+                if prefix.len()==4 {prefix.pop_front();}
+                prefix.push_back(self.accepted.clone());
+            }
+            if event {
+                break;
+            }
+        }
+        Ok(self.accepted)
+    }
+
+    pub(in crate::solver::transient) async fn multirate_window(
+        &self,
+        mut end: f64,
+        accuracy: Accuracy,
+    ) -> Result<Trial, SolveError> {
+        let plans = self.plans.get().unwrap();
+        let mut prefixes=vec![std::collections::VecDeque::new();plans.islands.len()];
+        loop {
+            let mut result = self.accepted.clone();
+            result.energy.stored_joules = 0.0;
+            result.operating_point.power_balance_watts = 0.0;
+            let mut boundary = end;
+            let mut representative: Option<(&Island, AcceptedState)> = None;
+            for (island,prefix) in plans.islands.iter().zip(&mut prefixes) {
+                if let Some((previous, state)) = &representative
+                    && island.same_equations_as_previous
+                    && self.accepted.sampler.channels.is_empty()
+                    && previous.same_inputs(island, &self.accepted)
+                {
+                    island.copy_trajectory(previous, state, &mut result);
+                    accumulate(&mut result, state);
+                    continue;
+                }
+                let mut unit = Self::island_seed(island, &self.accepted);
+                unit.game_interval = true;
+                unit.accepted.sampler = self.accepted.sampler.candidate();
+                unit.accepted
+                    .sampler
+                    .channels
+                    .retain(|c| island.layout.rows.contains_key(&c.channel.positive));
+                let state = if let Some(rc) = &island.rc {
+                    let curves = unit
+                        .accepted
+                        .sampler
+                        .channels
+                        .iter()
+                        .map(|p| {
+                            Ok::<_, em_protocol::contract::Diagnostic>((
+                                crate::observation::waveform::probe(
+                                    &p.channel,
+                                    &unit.accepted.operating_point,
+                                )?,
+                                crate::observation::waveform::probe(&p.channel, &rc.equilibrium)?,
+                                rc.tau_seconds(),
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    unit.accepted
+                        .sampler
+                        .analytic_interval(unit.accepted.time_seconds, end, &curves)
+                        .await?;
+                    rc.advance(unit, end).await?
+                } else {
+                    unit.advance_unit(end, accuracy,prefix,plans.protected>0).await?
+                };
+                if state.time_seconds < end {
+                    boundary = state.time_seconds;
+                    break;
+                }
+                accumulate(&mut result, &state);
+                if !state.sampler.channels.is_empty() {
+                    result.sampler.next_index = state.sampler.next_index;
+                    for channel in &state.sampler.channels {
+                        let slot = result
+                            .sampler
+                            .channels
+                            .iter_mut()
+                            .find(|c| c.channel == channel.channel)
+                            .unwrap();
+                        slot.clone_from(channel);
+                    }
+                }
+                result
+                    .operating_point
+                    .voltages
+                    .extend(&state.operating_point.voltages);
+                result.source_phases.extend(&state.source_phases);
+                for ((&i, p), m) in island
+                    .indices
+                    .iter()
+                    .zip(&state.operating_point.branches)
+                    .zip(&state.measurements.branches)
+                {
+                    result.operating_point.branches[i].clone_from(p);
+                    result.measurements.branches[i].clone_from(m);
+                }
+                representative = Some((island, state));
+            }
+            if boundary < end {
+                end = boundary;
+                continue;
+            }
+            if !result.energy.is_finite() || !result.operating_point.power_balance_watts.is_finite()
+            {
+                return Err(
+                    crate::model::element::rejected("Non-finite multirate domain result").into(),
+                );
+            }
+            result.time_seconds = end;
+            return Ok(Trial::single(result, 0.0));
+        }
+    }
+}

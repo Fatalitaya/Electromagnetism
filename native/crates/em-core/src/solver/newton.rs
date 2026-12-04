@@ -77,6 +77,7 @@ pub(crate) struct StepPlan {
     compact: Option<Box<StepPlan>>,
     rows: BranchRows,
     fixed: Vec<(usize, usize, f64, f64)>,
+    fixed_matrix: std::sync::Mutex<Option<(u64,Matrix)>>,
     variable_linear: Vec<bool>,
 }
 
@@ -117,7 +118,7 @@ impl StepPlan {
     pub(super) async fn compile(branches: &[DcBranch], layout: &Layout) -> Result<std::sync::Arc<Self>, Diagnostic> {
         use super::coefficients::{Cache, Key};
         static CACHE: Cache<StepPlan> = Cache::new();
-        let key = Key::new(branches, layout);
+        let key = Key::matrix(branches, layout);
         if let Some(plan) = CACHE.get(&key) {
             return Ok(plan);
         }
@@ -135,6 +136,7 @@ impl StepPlan {
             compact: None,
             rows: BranchRows::compile(branches, layout, &[]),
             fixed: Vec::new(),
+            fixed_matrix: Default::default(),
             variable_linear: vec![false; branches.len()],
         };
         for &i in &plan.rows.linear {
@@ -182,6 +184,33 @@ pub(super) fn residual_tolerance(unit: &ResidualUnit) -> f64 {
         ResidualUnit::Watt => 1e-9,
         ResidualUnit::Kelvin => 1e-8,
     }
+}
+
+pub(super) fn residual_details(reason: &str, branches: &[DcBranch], layout: &Coordinates,
+    residual: &[f64], tolerance: &[f64]) -> Diagnostic {
+    let mut rows: Vec<_>=(0..residual.len()).collect();
+    let ratio=|i:usize| residual[i].abs()/tolerance[i];
+    rows.sort_by(|&a,&b| ratio(b).total_cmp(&ratio(a)).then(a.cmp(&b)));
+    let mut detail=reason.to_owned();
+    use std::fmt::Write;
+    for i in rows.into_iter().take(5) {
+        let row=i%layout.size;
+        let _=write!(detail," | residual row={i} ratio={:e} value={:e} tolerance={:e}",ratio(i),residual[i],tolerance[i]);
+        for (b,map) in branches.iter().zip(&layout.mappings) {
+            if !map.contains(&Some(row)) {continue;}
+            let [a,z]=b.id.0;
+            let id=(u128::from(a)<<64)|u128::from(z);
+            let _=write!(detail," branch={:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                id>>96,(id>>80)&0xffff,(id>>64)&0xffff,(id>>48)&0xffff,id&0xffffffffffff);
+            if row<layout.node_count {
+                for (pin,port) in b.ports().enumerate() {
+                    let index=if pin<2 {pin} else {2*pin-1};
+                    if map.get(index)==Some(&Some(row)) {let _=write!(detail," terminal={port:?}");}
+                }
+            }
+        }
+    }
+    rejected(&detail)
 }
 
 fn correction_norm(layout: &Coordinates, x: &[f64], correction: &[f64]) -> f64 {
@@ -268,11 +297,19 @@ async fn iterate(
     let mut fixed_residual = vec![0.0; n];
     let generic;
     let rows = if let Some((plan, h)) = step {
-        for (slot, terms) in plan.fixed.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
-            if slot % 128 == 0 { super::cooperative::checkpoint().await; }
-            let coefficient = terms.iter().map(|&(_, _, g, q)| g + q/h).sum();
-            fixed.append(terms[0].0, terms[0].1, coefficient)?;
+        let found = {
+            let cache = plan.fixed_matrix.lock().unwrap();
+            cache.as_ref().filter(|(bits,_)| *bits==h.to_bits()).map(|(_,matrix)|fixed.clone_from(matrix)).is_some()
+        };
+        if !found {
+            for (slot, terms) in plan.fixed.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
+                if slot % 128 == 0 { super::cooperative::checkpoint().await; }
+                let coefficient = terms.iter().map(|&(_, _, g, q)| g + q/h).sum();
+                fixed.append(terms[0].0, terms[0].1, coefficient)?;
+            }
+            *plan.fixed_matrix.lock().unwrap()=Some((h.to_bits(),fixed.clone()));
         }
+        super::progress::fixed_block(timing,found);
         &plan.rows
     } else {
         generic = BranchRows::compile(branches, layout, initial_voltage_rows);
@@ -505,15 +542,14 @@ async fn iterate(
                 assemble(&x, &mut system, direct).await?;
                 continue;
             }
-            return Err(rejected("Newton line search failed; candidate discarded").into());
+            return Err(residual_details("Newton line search failed",branches,layout,&system.0,&system.2).into());
         }
         std::mem::swap(&mut x, &mut trial);
         // The accepted line-search point carries its exact residual and Jacobian.
         std::mem::swap(&mut system, &mut trial_system);
     }
-    Err(rejected(
-        "Newton iteration budget exhausted; candidate discarded",
-    ).into())
+    assemble(&x,&mut system,true).await?;
+    Err(residual_details("Newton iteration budget exhausted",branches,layout,&system.0,&system.2).into())
 }
 
 #[cfg(test)]

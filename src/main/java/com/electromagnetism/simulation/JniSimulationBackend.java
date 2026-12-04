@@ -10,10 +10,9 @@ import static com.electromagnetism.simulation.NativeWireCodec.*;
 
 /**
  * Each JNI session has its own handle. Java submits immutable requests, Rust advances physical
- * state, and the handshake uses installed mod metadata.
+ * state, and the handshake checks native capabilities.
  */
 public final class JniSimulationBackend implements SimulationBackend, AutoCloseable {
-    private final String metadata;
     private final boolean adaptive;
     private final Diagnostic availability;
     private final ConcurrentHashMap<UUID, Session> sessions = new ConcurrentHashMap<>();
@@ -25,42 +24,43 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         final AtomicBoolean closing = new AtomicBoolean();
         Revision revision;
         double time;
+        Revision resolvedBase, resolvedCandidate;
+        boolean acceptedCandidate;
         TickRequest inFlightTick;
+        boolean protectionResponsePending;
         Writer inFlightBytes;
         Session(long handle, Revision revision) { this.handle=handle; this.revision=revision; }
     }
 
     @FunctionalInterface private interface Loader { void load() throws IOException; }
-    private JniSimulationBackend(String metadata, Loader loader) {
-        this(metadata,loader,false);
+    private JniSimulationBackend(Loader loader) {
+        this(loader,false);
     }
-    private JniSimulationBackend(String metadata, Loader loader,boolean adaptive) {
-        this.metadata = Objects.requireNonNull(metadata);
+    private JniSimulationBackend(Loader loader,boolean adaptive) {
         this.adaptive=adaptive;
         Diagnostic status;
         try {
-            if (metadata.isBlank()) throw rejected("Missing mod metadata");
             loader.load();
-            Reader info = exchange(request(metadata, 0, 0));
-            if (!info.string().equals(metadata) || info.longInteger()!=1) throw rejected("Native capability or mod metadata mismatch");
+            Reader info = exchange(request(0, 0));
+            if (info.longInteger()!=1) throw rejected("Native capability mismatch");
             info.finish();
             status = new Diagnostic(Status.READY, "JNI circuit kernel loaded; world coverage must be validated separately");
         } catch (IOException | LinkageError | RuntimeException failure) {
             status = new Diagnostic(Status.UNAVAILABLE, "Native backend unavailable: " + failure.getMessage());
-            new SimulationFaultLog().report("Loading JNI backend; mod metadata="+metadata,status,failure);
+            new SimulationFaultLog().report("Loading JNI backend",status,failure);
         }
         availability=status;
     }
 
-    public static JniSimulationBackend packaged(String modVersion) {
-        return new JniSimulationBackend(modVersion, NativeLinearBridge::loadPackaged);
+    public static JniSimulationBackend packaged() {
+        return new JniSimulationBackend(NativeLinearBridge::loadPackaged);
     }
     /** Choose adaptive steps from charge, flux and energy error limits. */
-    public static JniSimulationBackend adaptivePackaged(String modVersion) {
-        return new JniSimulationBackend(modVersion, NativeLinearBridge::loadPackaged,true);
+    public static JniSimulationBackend adaptivePackaged() {
+        return new JniSimulationBackend(NativeLinearBridge::loadPackaged,true);
     }
-    public static JniSimulationBackend library(Path library, String modVersion) {
-        return new JniSimulationBackend(modVersion, () -> NativeLinearBridge.load(library));
+    public static JniSimulationBackend library(Path library) {
+        return new JniSimulationBackend(() -> NativeLinearBridge.load(library));
     }
     @Override public Diagnostic availability() {
         return closed.get() ? new Diagnostic(Status.CLOSED,"Backend closed") : availability;
@@ -88,7 +88,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
             Revision revision=new Revision(id,0,0,0);
             // Create the empty topology with explicit initial storage. Accuracy, source periods
             // and waveform sampling constrain subsequent steps.
-            Writer w=request(metadata,adaptive?8:1,0).revision(revision).number(adaptive?0.05:0.0001);
+            Writer w=request(adaptive?8:1,0).revision(revision).number(adaptive?0.05:0.0001);
             if(adaptive)w.number(1e-3).number(1e-6).number(1e-9).number(1e-15).number(1e-12).number(1e-9).number(1e-12);
             w.integer(1).integer(0);
             Reader result=exchange(w);
@@ -96,7 +96,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
             Session session=new Session(handle,revision);
             Session previous=sessions.putIfAbsent(id,session);
             if (previous!=null) {
-                exchange(request(metadata,4,handle)).finish();
+                exchange(request(4,handle)).finish();
                 throw rejected("Session identity already has a Java owner");
             }
             return session;
@@ -119,7 +119,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                 double clock=owners.stream().mapToDouble(s->s.time).max().orElseThrow();
                 var ids=new HashSet<UUID>();
                 for(var target:request.targets())if(!ids.add(target.revision().session()) || sessions.containsKey(target.revision().session()))throw rejected("Destination already owned");
-                var w=request(metadata,21,0).integer(request.sources().size());
+                var w=request(21,0).integer(request.sources().size());
                 for(var revision:request.sources())w.longInteger(session(revision.session()).handle).revision(revision);
                 w.integer(request.targets().size());
                 for(var target:request.targets()){w.revision(target.revision()).integer(target.branches().size());target.branches().forEach(w::uuid);}
@@ -147,7 +147,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         var compiled=compile(topology);
         int operation=parameters ? (topology.removalDisposition()==RemovalDisposition.EXPORT_STORED_ENERGY ? 17 : 16)
                 : (topology.removalDisposition()==RemovalDisposition.EXPORT_STORED_ENERGY ? 14 : 11);
-        Writer w=request(metadata,operation,s.handle).revision(topology.revision());
+        Writer w=request(operation,s.handle).revision(topology.revision());
         if(!tick)w.number(s.time);
         w.integer(compiled.size());
         compiled.forEach(b -> branch(w,b));
@@ -162,7 +162,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
     private Writer encodeInterval(Session s,IntervalInputs inputs,boolean tick) {
-        Writer w=request(metadata,20,s.handle).revision(inputs.revision());
+        Writer w=request(20,s.handle).revision(inputs.revision());
         if(!tick)w.number(inputs.start()).number(inputs.end());
         w.integer(inputs.inputs().size());
         for(var value:inputs.inputs()) {
@@ -184,13 +184,13 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         var changes=new ArrayList<>(parameters.branches());
         for (DeviceInput device:parameters.devices()) {
             Branch branch=deviceBranch(device);
-            changes.add(new BranchParameters(branch.id(),branch.model(),branch.parameters()));
+            changes.add(new BranchParameters(branch.id(),branch.model(),branch.parameters(),branch.audio()));
         }
         if (changes.size()>MAX_BRANCHES) throw rejected("Parameter target limit exceeded");
-        Writer w=request(metadata,10,s.handle).revision(parameters.revision());
+        Writer w=request(10,s.handle).revision(parameters.revision());
         if(!tick)w.number(s.time);
         w.integer(changes.size());
-        changes.forEach(p -> parameters(w,p.id(),p.model(),p.parameters(),true));
+        changes.forEach(p -> parameters(w,p.id(),p.model(),p.parameters(),p.audio(),true));
         return w;
     }
 
@@ -206,6 +206,42 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
     }
 
     @Override public Optional<Observations> pollTick(TickRequest tick) {
+        return pollTick(tick,false);
+    }
+
+    @Override public boolean stagesTicks() { return true; }
+    @Override public Optional<Observations> prepareTick(TickRequest tick) { return pollTick(tick,true); }
+
+    @Override public boolean retainsTicks() { return true; }
+
+    @Override public void retainTick(Revision base,Revision candidate,boolean restore) {
+        Session s=session(base.session());
+        synchronized(s) {
+            requireOpen(s);
+            if(!s.revision.equals(base))throw rejected("Stale retained tick base");
+            exchange(request(restore?27:26,s.handle).revision(base).revision(candidate)).finish();
+        }
+    }
+
+    @Override public void resolveTick(Revision base, Accepted candidate, boolean accept) {
+        Session s=session(base.session());
+        synchronized (s) {
+            requireOpen(s);
+            if(base.equals(s.resolvedBase) && candidate.revision().equals(s.resolvedCandidate)) {
+                if(accept!=s.acceptedCandidate)throw rejected("Conflicting tick disposition");
+                return;
+            }
+            if (!base.equals(s.revision)) throw rejected("Stale tick disposition");
+            exchange(request(24,s.handle).revision(base).revision(candidate.revision()).integer(accept?1:0)).finish();
+            s.resolvedBase=base; s.resolvedCandidate=candidate.revision(); s.acceptedCandidate=accept;
+            if (accept) {
+                s.revision=candidate.revision();
+                s.time=candidate.end();
+            }
+        }
+    }
+
+    private Optional<Observations> pollTick(TickRequest tick, boolean staged) {
         Revision revision=tick.revision();
         Session s=session(revision.session());
         synchronized (s) {
@@ -223,38 +259,43 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                     };
                     inputs.add(input.bytes());
                 }
-                var request=request(metadata,22,s.handle).revision(revision).longInteger(tick.worldTick()).number(tick.offset())
+                var request=request(staged?23:22,s.handle);
+                if(staged) request.revision(tick.base());
+                request.revision(revision).longInteger(tick.worldTick()).number(tick.offset())
                     .number(tick.seconds()).integer(inputs.size());
                 inputs.forEach(request::blob);
                 s.inFlightBytes=request;
                 s.inFlightTick=tick;
             } else if(!s.inFlightTick.equals(tick))throw rejected("Different input submitted during a tick continuation");
-            Reader reader;
-            try { reader=exchange(s.inFlightBytes, resumedTick); }
-            catch(RuntimeException failure) {
+            try {
+                Reader reader=exchange(s.inFlightBytes,resumedTick);
+                int outcome=reader.count(3);
+                if(outcome==0) {
+                    reader.finish();
+                    return Optional.empty();
+                }
                 s.inFlightBytes=null;
                 s.inFlightTick=null;
+                if(outcome!=1) {
+                    String reason=reader.string();
+                    reader.finish();
+                    throw new SimulationFailure(new Diagnostic(outcome==2?Status.REJECTED:Status.PARTIAL,reason));
+                }
+                if(!reader.revision().equals(revision))throw rejected("Native tick revision mismatch");
+                double start=tick.worldTick()*0.05+tick.offset();
+                var result=accepted(reader,revision,start,start+reader.number(),start+tick.seconds());
+                var observed=observations(reader,result);
+                if (!staged) { s.revision=revision; s.time=result.end(); }
+                return Optional.of(observed);
+            } catch(RuntimeException failure) {
+                s.inFlightBytes=null;
+                s.inFlightTick=null;
+                if(staged) {
+                    try {exchange(request(24,s.handle).revision(tick.base()).revision(revision).integer(0)).finish();}
+                    catch(RuntimeException abortFailure) {failure.addSuppressed(abortFailure);}
+                }
                 throw failure;
             }
-            int outcome=reader.count(3);
-            if(outcome==0) {
-                reader.finish();
-                return Optional.empty();
-            }
-            s.inFlightBytes=null;
-            s.inFlightTick=null;
-            if(outcome!=1) {
-                String reason=reader.string();
-                reader.finish();
-                throw new SimulationFailure(new Diagnostic(outcome==2?Status.REJECTED:Status.PARTIAL,reason));
-            }
-            if(!reader.revision().equals(revision))throw rejected("Native tick revision mismatch");
-            double start=tick.worldTick()*0.05+tick.offset();
-            var result=accepted(reader,revision,start,start+reader.number(),start+tick.seconds());
-            var observed=observations(reader,result);
-            s.revision=revision;
-            s.time=result.end();
-            return Optional.of(observed);
         }
     }
 
@@ -262,7 +303,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         Session s=session(advance.revision().session());
         synchronized (s) {
             requireOpen(s);
-            Reader r=exchange(request(metadata,2,s.handle).revision(advance.revision())
+            Reader r=exchange(request(2,s.handle).revision(advance.revision())
                     .number(advance.acceptedStart()).number(advance.requestedEnd())
                     .integer(advance.maxSteps()).longInteger(advance.budgetNanos()));
             Accepted accepted=accepted(r);
@@ -280,13 +321,21 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
     @Override public boolean exchangeEnergy(Revision revision,UUID branch,double joules,double maximumJoules,boolean commit) {
         Session s=session(revision.session());synchronized(s) {
             requireOpen(s);
-            var reader=exchange(request(metadata,19,s.handle).revision(revision).uuid(branch).number(joules).number(maximumJoules).integer(commit?1:0));
+            var reader=exchange(request(19,s.handle).revision(revision).uuid(branch).number(joules).number(maximumJoules).integer(commit?1:0));
             int result=reader.integer();reader.finish();
             if(result!=0 && result!=1)throw rejected("Invalid external energy exchange result");
             if(result==1 && commit)s.revision=revision;return result==1;
         }
     }
     @Override public void acknowledgeDestruction(Revision revision,List<UUID> eventIds,List<UUID> destroyedBranches) {
+        settleProtection(revision,eventIds,destroyedBranches,18);
+    }
+
+    @Override public void commitProtection(Revision revision,List<UUID> eventIds,List<UUID> destroyedBranches) {
+        settleProtection(revision,eventIds,destroyedBranches,28);
+    }
+
+    private void settleProtection(Revision revision,List<UUID> eventIds,List<UUID> destroyedBranches,int operation) {
         var ids=List.copyOf(eventIds);
         var destroyed=List.copyOf(destroyedBranches);
         if (ids.isEmpty() || ids.size()>MAX_BRANCHES) throw rejected("Invalid event acknowledgement count");
@@ -294,9 +343,14 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         Session s=session(revision.session());
         synchronized(s) {
             requireOpen(s);
-            Writer w=request(metadata,18,s.handle).revision(revision).integer(ids.size());
+            Writer w=request(operation,s.handle).revision(revision);
+            if (operation==28) w.number(s.time);
+            w.integer(ids.size());
             ids.forEach(w::uuid);w.integer(destroyed.size());destroyed.forEach(w::uuid);
-            exchange(w).finish();s.revision=revision;
+            s.protectionResponsePending=true;
+            exchange(w).finish();
+            s.revision=revision;
+            s.protectionResponsePending=false;
         }
     }
 
@@ -304,7 +358,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         Session s=session(revision.session());
         synchronized (s) {
             requireOpen(s);
-            Observations observations=observations(exchange(request(metadata,12,s.handle).revision(revision)));
+            Observations observations=observations(exchange(request(12,s.handle).revision(revision)));
             if (!observations.accepted().revision().equals(revision) || observations.accepted().end()!=s.time)
                 throw rejected("Native observation revision/time mismatch");
             return observations;
@@ -319,10 +373,10 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
     private Writer encodeSubscription(Session s,WaveformSubscription subscription) {
-        Writer w=request(metadata,13,s.handle).revision(subscription.revision())
+        Writer w=request(13,s.handle).revision(subscription.revision())
                 .number(subscription.samplesPerSecond()).number(subscription.bandwidthHertz())
                 .integer(subscription.maxSamples()).integer(subscription.channels().size());
-        for (WaveformChannel channel:subscription.channels()) w.uuid(channel.channel()).port(channel.positive()).port(channel.negative());
+        for (WaveformChannel channel:subscription.channels()) w.uuid(channel.channel()).port(channel.positive()).port(channel.negative()).integer(channel.purpose().ordinal());
         return w;
     }
 
@@ -331,31 +385,28 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         synchronized (s) {
             requireOpen(s);
             if (!revision.equals(s.revision)) throw rejected("Snapshot revision conflict");
-            Reader r=exchange(request(metadata,6,s.handle));
+            Reader r=exchange(request(6,s.handle));
             byte[] payload=r.blob(); r.finish();
-            return new Snapshot(revision,metadata,s.time,payload);
+            if (s.protectionResponsePending && snapshotClock(payload,revision)!=s.time)
+                throw rejected("Unconfirmed protection commit changed snapshot time");
+            return new Snapshot(revision,s.time,payload);
         }
     }
 
     /** Read the domain's accepted physical time from the native checkpoint. */
-    public static double snapshotClock(byte[] payload,String metadata,Revision revision) {
-        Reader envelope=new Reader(payload);
-        envelope.count(1);
-        Reader inner=new Reader(envelope.blob());
-        envelope.finish();
-        if(inner.integer()!=0x50534d45 || !inner.string().equals(metadata) || !inner.revision().equals(revision))
-            throw rejected("Snapshot envelope revision mismatch");
-        inner.number();
-        inner.number();
-        if(inner.count(1)==1)for(int i=0;i<7;i++)inner.number();
-        return inner.number();
+    public static double snapshotClock(byte[] payload,Revision revision) {
+        var result=exchange(request(25,0).blob(payload));
+        if(!result.revision().equals(revision))throw rejected("Snapshot revision mismatch");
+        double clock=result.number();
+        result.finish();
+        return clock;
     }
 
     @Override public void restore(UUID id, Snapshot snapshot) {
         requireAvailable();
-        if (!snapshot.modVersion().equals(metadata) || !snapshot.revision().session().equals(id))
-            throw rejected("Snapshot mod metadata/session mismatch");
-        if(snapshotClock(snapshot.payload(),metadata,snapshot.revision())!=snapshot.acceptedTime())
+        if (!snapshot.revision().session().equals(id))
+            throw rejected("Snapshot session mismatch");
+        if(snapshotClock(snapshot.payload(),snapshot.revision())!=snapshot.acceptedTime())
             throw rejected("Snapshot envelope accepted time mismatch");
         synchronized (lifecycle) {
             requireAvailable();
@@ -364,7 +415,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
             try {
                 synchronized (s) {
                     requireOpen(s);
-                    exchange(request(metadata,7,s.handle).blob(snapshot.payload())).finish();
+                    exchange(request(7,s.handle).blob(snapshot.payload())).finish();
                     s.revision=snapshot.revision(); s.time=snapshot.acceptedTime();
                 }
             } catch (RuntimeException failure) {
@@ -379,10 +430,10 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         if (s==null || !s.closing.compareAndSet(false,true)) return;
         // Cancellation may run while advancement holds the Java monitor. Destruction waits for
         // active native operations before releasing the handle.
-        try { exchange(request(metadata,5,s.handle)).finish(); }
+        try { exchange(request(5,s.handle)).finish(); }
         finally {
             synchronized (s) {
-                try { exchange(request(metadata,4,s.handle)).finish(); }
+                try { exchange(request(4,s.handle)).finish(); }
                 finally { sessions.remove(id,s); }
             }
         }

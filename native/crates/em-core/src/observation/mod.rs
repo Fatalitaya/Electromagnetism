@@ -10,6 +10,8 @@ pub mod waveform;
 /// Use the backward Euler ledger's endpoint quadrature. Peaks are maxima among accepted samples.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BranchMoments {
+    /// Optional benchmark receiver lock-in (clock, cosine integral, sine integral).
+    pub pilot_quadrature: Option<[f64; 3]>,
     pub torque_seconds: f64,
     pub voltage_seconds: f64,
     pub current_seconds: f64,
@@ -68,6 +70,7 @@ impl BranchMoments {
             }
         }
         Ok(Self {
+            pilot_quadrature: None,
             torque_seconds: 0.0,
             voltage_seconds: v[0],
             current_seconds: v[1],
@@ -87,6 +90,7 @@ impl BranchMoments {
 
     fn reset_window(&mut self) {
         *self = Self {
+            pilot_quadrature: self.pilot_quadrature.map(|[time, ..]| [time, 0.0, 0.0]),
             periodicity: self.periodicity,
             total_absorbed_joules: self.total_absorbed_joules,
             total_returned_joules: self.total_returned_joules,
@@ -106,6 +110,17 @@ impl BranchMoments {
 
     fn integrate_stage(&mut self, before: &BranchOperatingPoint, after: &BranchOperatingPoint,
         h: f64, physical_seconds: f64) -> Result<(), Diagnostic> {
+        if let Some([time, cosine, sine]) = &mut self.pilot_quadrature {
+            let start = *time;
+            *time += physical_seconds;
+            // Clip the stage quadrature weight at the measurement window start.
+            if *time > 0.01 && physical_seconds > 0.0 {
+                let weight = h * ((*time - start.max(0.01)) / physical_seconds);
+                let (s, c) = (std::f64::consts::TAU * 50.0 * *time).sin_cos();
+                *cosine += weight * after.voltage * c;
+                *sine += weight * after.voltage * s;
+            }
+        }
         self.periodicity.integrate(before.voltage, after.voltage, physical_seconds)?;
         self.voltage_seconds += h * after.voltage;
         self.current_seconds += h * after.current;
@@ -162,6 +177,10 @@ impl Measurements {
     pub(crate) fn prepend_window(&mut self, prefix: &Self) -> Result<(), Diagnostic> {
         self.window_start = prefix.window_start;
         for (next, old) in self.branches.iter_mut().zip(&prefix.branches) {
+            if let (Some(next), Some(old)) = (&mut next.pilot_quadrature, old.pilot_quadrature) {
+                next[1] += old[1];
+                next[2] += old[2];
+            }
             next.torque_seconds += old.torque_seconds;
             next.voltage_seconds += old.voltage_seconds;
             next.current_seconds += old.current_seconds;
@@ -224,6 +243,7 @@ impl Measurements {
             .map(|(m, p)| {
                 BranchMoments::from_fields(m.fields(), duration)?;
                 Ok(Reading {
+                    source: em_protocol::contract::ReadingSource::Branch,
                     branch: p.id,
                     window_start: self.window_start,
                     window_end: end,

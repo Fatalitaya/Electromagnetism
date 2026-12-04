@@ -17,26 +17,47 @@ import java.util.*;
  * delivers the accepted traction impulse.
  */
 public final class NativeTrains {
-    private record Contact(Train train,InWorldNodeConnection wire,WireSimulationState.WireCutHandle handle,AttachedNode node){}
+    private record Contact(Train train,InWorldNodeConnection wire,WireSimulationState.WireCutHandle handle,AttachedNode node,float fraction){}
     private final Map<UUID,Contact> contacts=new HashMap<>();
+    private final Map<DeviceId,List<String>> missingInputs = new HashMap<>();
+    Map<DeviceId,List<String>> missingInputs() { return missingInputs; }
+    // Create shares a Train across levels. An outgoing level may capture after the new owner.
+    private static final Map<Train,net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level>> tractionOwners = new WeakHashMap<>();
     private final Set<Train> active=Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<Train> lastActive=Collections.newSetFromMap(new IdentityHashMap<>());
     private static UUID branch(UUID id,String role){return UUID.nameUUIDFromBytes((id+"/native-train/"+role).getBytes(StandardCharsets.UTF_8));}
+    private static boolean participates(InfrastructureSavedData sd, Train train) {
+        return train.carriages.stream().anyMatch(c -> c.getDimensionalIfPresent(sd.level.dimension()) != null
+                && ((IPantographList)c).electroEnergetics$hasElectricMotor());
+    }
+
+    boolean requiresCapture(InfrastructureSavedData sd) {
+        return !contacts.isEmpty() || !missingInputs.isEmpty() || !active.isEmpty() || !lastActive.isEmpty()
+                || Create.RAILWAYS.trains.values().stream().anyMatch(train -> participates(sd, train));
+    }
+
     public Map<Node,UUID> prepare(InfrastructureSavedData sd){
+        missingInputs.clear();
         active.clear();var used=new HashSet<UUID>();
-        if(Create.RAILWAYS.trains.size()>256)throw new IllegalArgumentException("Native train capacity exceeded");
-        for(var train:Create.RAILWAYS.trains.values()) {
-            if (train.carriages.stream().noneMatch(c -> c.getDimensionalIfPresent(sd.level.dimension()) != null
-                    && ((IPantographList)c).electroEnergetics$hasElectricMotor())) continue;
+        var participating = Create.RAILWAYS.trains.values().stream().filter(train -> participates(sd, train)).toList();
+        if (participating.size() > 256) throw new IllegalArgumentException("Native train capacity exceeded");
+        for (var train : participating) {
             // Carriages share a traction bus, so motors and pantographs may occupy different
             // carriages.
-            if (train.carriages.stream().anyMatch(c -> c.presentInMultipleDimensions()))
-                throw new IllegalArgumentException("Electric train spans dimension boundary");
+            if (train.carriages.stream().anyMatch(c -> c.presentInMultipleDimensions())) {
+                missingInputs.put(new DeviceId(branch(train.id,"motor-owner"),0),List.of("Electric train spans dimension boundary"));
+                continue;
+            }
             active.add(train);
             for(int carriageIndex=0;carriageIndex<train.carriages.size();carriageIndex++) {
                 var carriage=train.carriages.get(carriageIndex);var electrical=(IPantographList)carriage;
                 var dimension=carriage.getDimensionalIfPresent(sd.level.dimension());if(dimension==null)continue;
-                var head=dimension.rotationAnchors.getFirst();var tail=dimension.rotationAnchors.getSecond();if(head==null||tail==null)continue;
+                var head=dimension.rotationAnchors.getFirst();var tail=dimension.rotationAnchors.getSecond();
+                if(head==null || tail==null || !sd.level.isLoaded(net.minecraft.core.BlockPos.containing(head))
+                        || !sd.level.isLoaded(net.minecraft.core.BlockPos.containing(tail))) {
+                    missingInputs.put(new DeviceId(branch(train.id,"motor-owner"),0),List.of("Unavailable carriage motion: "+train.id));
+                    continue;
+                }
                 double dx=head.x-tail.x,dy=head.y-tail.y,dz=head.z-tail.z;
                 double yaw=Math.toDegrees(Math.atan2(dz,dx))+180,pitch=-Math.toDegrees(Math.atan2(dy,Math.sqrt(dx*dx+dz*dz)));
                 var pivot=carriage.isOnTwoBogeys()?head:head.add(tail).scale(0.5);
@@ -59,18 +80,24 @@ public final class NativeTrains {
                     var old=contacts.get(id);if(old==null||!old.wire().equals(selected)||!sd.wireSimulationState.cutExists(old.handle(),old.node())) {
                         if(old!=null&&old.handle().valid())sd.wireSimulationState.invalidateHandle(old.handle());
                         var handle=sd.wireSimulationState.createHandle("NativeTrain/"+id);var node=sd.wireSimulationState.createCut(handle,selected,fraction);
-                        contacts.put(id,new Contact(train,selected,handle,node));
-                    }else sd.wireSimulationState.relocateCut(old.handle(),old.node(),fraction);
+                        contacts.put(id,new Contact(train,selected,handle,node,fraction));
+                    } else if (old.fraction()!=fraction) {
+                        sd.wireSimulationState.relocateCut(old.handle(),old.node(),fraction);
+                        contacts.put(id,new Contact(train,selected,old.handle(),old.node(),fraction));
+                    }
                     used.add(id);
                 }
             }
         }
+        for (var train : lastActive) if (!active.contains(train)) unavailable(sd,train);
+        lastActive.retainAll(active);
         var iterator=contacts.entrySet().iterator();while(iterator.hasNext()){var entry=iterator.next();if(!used.contains(entry.getKey())){if(entry.getValue().handle().valid())sd.wireSimulationState.invalidateHandle(entry.getValue().handle());iterator.remove();}}
         var stable=new HashMap<Node,UUID>();contacts.forEach((id,value)->stable.put(value.node(),id));return stable;
     }
     public void capture(InfrastructureSavedData sd,NativeConductors.Capture conductors,Map<InWorldNode,PortId> ports,List<DeviceInput> devices,List<Branch> branches,Set<DeviceId> identities){
         var rails = new NativeRunningRails(sd, ports, devices, branches, identities);
         for(var train:active) {
+            if(missingInputs.containsKey(new DeviceId(branch(train.id,"motor-owner"),0)))continue;
             var id=new DeviceId(branch(train.id,"motor-owner"),0);if(!identities.add(id))throw new IllegalArgumentException("Duplicate train motor owner");
             var p=java.util.stream.IntStream.range(0,8).mapToObj(i->new PortId(id,i)).toList();devices.add(new DeviceInput(id,"ports",p,Map.of()));
             var trainData=((ICEETrainExtension)train).getElectricTrainData();
@@ -119,6 +146,9 @@ public final class NativeTrains {
     }
     private static void unavailable(InfrastructureSavedData sd,Train train){unavailable(sd,train,true);}
     private static void unavailable(InfrastructureSavedData sd,Train train,boolean clearImpulse){
+        var owner=tractionOwners.get(train);
+        if (owner!=null && !owner.equals(sd.level.dimension())) return;
+        if(clearImpulse) tractionOwners.remove(train);
         if(clearImpulse)((NativeTrainBoundary)train).electromagnetism$tractionUnavailable();
         var data=((ICEETrainExtension)train).getElectricTrainData();if(!Double.isFinite(data.lastVoltage)&&!Double.isFinite(data.displayCurrent))return;
         data.lastVoltage=data.displayCurrent=data.accumulatorCharge=Double.NaN;sync(sd,train);
@@ -131,15 +161,16 @@ public final class NativeTrains {
             boolean valid=copper!=null&&flux!=null&&shaft.torqueNewtonMetres().isPresent();
             double direction=Math.signum(train.targetSpeed==0?train.speed:train.targetSpeed);if(direction==0)direction=1;
             double force=valid?direction*shaft.torqueNewtonMetres().getAsDouble():0;
+            tractionOwners.put(train,sd.level.dimension());
             var boundary=(NativeTrainBoundary)train;
             if(valid)boundary.electromagnetism$traction(accepted.revision().session(),accepted.start(),accepted.end(),force,sd.level.getServer().getTickCount());
             else boundary.electromagnetism$tractionUnavailable();
             var display=((ICEETrainExtension)train).getElectricTrainData();display.lastVoltage=valid?shaft.meanVoltage()+copper.meanVoltage()+flux.meanVoltage():Double.NaN;display.displayCurrent=valid?shaft.rmsCurrent():Double.NaN;
-            var charge=readings.get(branch(train.id,"battery-charge"));display.accumulatorCharge=display.accumulators==0?0:charge==null?Double.NaN:charge.meanVoltage()/3000*display.accumulators;
+            var charge=readings.get(branch(train.id,"battery-charge"));display.accumulatorCharge=display.accumulators==0?0:charge==null?Double.NaN:charge.endVoltage()/3000*display.accumulators;
             sync(sd,train);
             if(valid&&force*direction>1&&train.fuelTicks<2)train.fuelTicks=2;
         }
-        for(var train:lastActive)if(!active.contains(train))unavailable(sd,train);lastActive.clear();lastActive.addAll(active);
+        lastActive.addAll(active);
     }
     void invalidate(InfrastructureSavedData sd,Set<DeviceId> members,boolean clearImpulse) {
         var affected=new HashSet<>(active);

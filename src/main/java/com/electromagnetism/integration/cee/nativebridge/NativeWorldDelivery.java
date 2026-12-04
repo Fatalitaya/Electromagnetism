@@ -17,6 +17,7 @@ import static com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld.m
 
 final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
     private final InfrastructureSavedData infrastructure;
+    private final NativeWorldCapture inputs;
     private final NativePanels panels;
     private final NativeAlternators alternators;
     private final NativeEnvironment environment;
@@ -24,17 +25,23 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
     private final Map<UUID,InWorldNodeConnection> wiresByBranch;
     private final java.util.function.Supplier<SimulationCoordinator.Frame> capture;
     private final Map<UUID,Reading> readings=new HashMap<>();
+    private final Map<WaveformChannel,Reading> meterReadings=new HashMap<>();
+    Optional<Reading> meterReading(WaveformChannel channel) { return Optional.ofNullable(meterReadings.get(channel)); }
     private record EventKey(UUID session,UUID event) {}
-    private final Set<EventKey> confirmedEvents=new HashSet<>();
+    private record Confirmation(Revision revision,double time,EffectOutcome outcome) {}
+    private final Map<EventKey,Confirmation> confirmedEvents=new HashMap<>();
+    private final DeferredCircuitEffects deferredEffects;
     private long worldMutations;
     long worldMutations(){return worldMutations;}
-    NativeWorldDelivery(InfrastructureSavedData infrastructure,NativePanels panels,NativeAlternators alternators,NativeEnvironment environment,NativeTrains trains,Map<UUID,InWorldNodeConnection> wiresByBranch,java.util.function.Supplier<SimulationCoordinator.Frame> capture) {
+    NativeWorldDelivery(InfrastructureSavedData infrastructure,NativePanels panels,NativeAlternators alternators,NativeEnvironment environment,NativeTrains trains,NativeWorldCapture inputs,DeferredCircuitEffects deferredEffects,java.util.function.Supplier<SimulationCoordinator.Frame> capture) {
         this.infrastructure=infrastructure;
         this.panels=panels;
         this.alternators=alternators;
         this.environment=environment;
         this.trains=trains;
-        this.wiresByBranch=wiresByBranch;
+        this.inputs=inputs;
+        this.wiresByBranch=inputs.wires();
+        this.deferredEffects=deferredEffects;
         this.capture=capture;
     }
     Optional<Reading> reading(UUID branch){return Optional.ofNullable(readings.get(branch));}
@@ -47,7 +54,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         return window == null || window.sample() == null || !readings.containsKey(branch)
                 ? OptionalDouble.empty() : OptionalDouble.of(window.sample().current());
     }
-    void clear(){readings.clear();displayWindows.clear();}
+    void clear(){meterReadings.clear();readings.clear();displayWindows.clear();}
     void invalidateFaultedRecipients(SimulationCoordinator.Frame latest,Set<DeviceId> faulted) {
         invalidateMembers(latest,faulted,true,true);
     }
@@ -59,7 +66,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         if(revokeMechanical && latest!=null)for(var assembly:latest.recipients().assemblies())if(faulted.contains(new DeviceId(assembly.identity(),0))) {
             for(UUID member:assembly.members()) {
                 Long position=latest.recipients().positions().get(new DeviceId(member,0));
-                if(position!=null && infrastructure.level.getBlockEntity(net.minecraft.core.BlockPos.of(position)) instanceof NativeRotorBoundary rotor
+                if(position!=null && infrastructure.level.isLoaded(net.minecraft.core.BlockPos.of(position)) && infrastructure.level.getBlockEntity(net.minecraft.core.BlockPos.of(position)) instanceof NativeRotorBoundary rotor
                         && rotor.electromagnetism$rotorIdentity().equals(member))rotor.electromagnetism$torque(0,false);
             }
         }
@@ -72,11 +79,14 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         if(latest!=null)latest.recipients().branches().forEach((branch,owner)->{if(faulted.contains(owner))readings.remove(branch);});
         if(latest!=null)for(var branch:latest.branches())
             if(faulted.contains(branch.positive().device()))readings.remove(branch.id());
+        meterReadings.keySet().removeIf(c -> faulted.contains(c.positive().device()) || faulted.contains(c.negative().device()));
         displayWindows.keySet().retainAll(readings.keySet());
     }
     void invalidateForFrame(SimulationCoordinator.Frame latest,SimulationCoordinator.Frame frame) {
         boolean changedBindings=!SimulationCoordinator.sameBindings(frame,latest)
                 || latest==null || !frame.waveforms().equals(latest.waveforms());
+        if(latest!=null)for(var channel:latest.waveforms())
+            if(channel.voltmeter() && !frame.waveforms().contains(channel))meterReadings.remove(channel);
         alternators.revokeChanged(infrastructure,latest,frame);
         if(latest!=null)for(var entry:latest.recipients().mechanicalNetworks().entrySet()) {
             var id=entry.getKey();
@@ -127,13 +137,17 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
     }
     private SimulatedDevice resolve(WorldRecipients recipients,DeviceId id) {
         Long position=recipients.positions().get(id);if(position==null)return null;
-        var device=infrastructure.deviceSD.getDevice(net.minecraft.core.BlockPos.of(position));
+        var pos=net.minecraft.core.BlockPos.of(position);
+        if(!infrastructure.level.isLoaded(pos))return null;
+        var device=infrastructure.deviceSD.getDevice(pos);
         return device instanceof CeeDeviceIdentity identity && identity.electromagnetism$nativeIdentity().equals(id)?device:null;
     }
-    @Override public List<UUID> apply(SimulationCoordinator.Frame historical,SimulationCoordinator.Frame live,Observations observations,java.util.function.BiConsumer<List<UUID>,SimulationCoordinator.Frame> destroyed) {
+    @Override public DeliveryReceipt apply(SimulationCoordinator.Frame historical,SimulationCoordinator.Frame live,Observations observations,java.util.function.BiConsumer<List<UUID>,SimulationCoordinator.Frame> destroyed) {
         worldMutations++;
+        for(var channel:historical.waveforms())if(channel.voltmeter())meterReadings.remove(channel);
         var devicesByBranch=new HashMap<UUID,SimulatedDevice>();
-        historical.recipients().branches().forEach((branch,id)->{var device=resolve(historical.recipients(),id);if(device!=null)devicesByBranch.put(branch,device);});
+        historical.recipients().branches().forEach((branch,id)->{if(!id.equals(live.recipients().branches().get(branch)))return;
+            var device=resolve(historical.recipients(),id);if(device!=null)devicesByBranch.put(branch,device);});
         var wiresByBranch=new HashMap<UUID,InWorldNodeConnection>();
         historical.recipients().wires().forEach((id,target)->{
             if(target.equals(live.recipients().wires().get(id)) && this.wiresByBranch.containsKey(id))wiresByBranch.put(id,this.wiresByBranch.get(id));
@@ -146,27 +160,32 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         var beforeEvents=observations.events().isEmpty()?List.<Branch>of():historical.branches();
         var currentBranches=live.branches().stream().map(Branch::id).collect(java.util.stream.Collectors.toSet());
         historical.recipients().wires().keySet().stream().filter(id->!wiresByBranch.containsKey(id)).forEach(currentBranches::remove);
-        var confirmed=new ArrayList<UUID>();
+        var settled=new ArrayList<EffectReceipt>();
         // Validate the entire protection event batch before applying the first effect.
         if(!observations.events().isEmpty() && !live.blockers().isEmpty())
             throw new IllegalStateException("Cannot resolve protection targets: "+live.blockers());
-        for(var event:observations.events())if(!confirmedEvents.contains(new EventKey(observations.accepted().revision().session(),event.id()))) {
+        for(var event:observations.events())if(!confirmedEvents.containsKey(new EventKey(observations.accepted().revision().session(),event.id()))) {
             if(!currentBranches.contains(event.branch()))continue; // The recipient bound at capture has been explicitly retired.
             var owner=devicesByBranch.get(event.branch());
             if(owner==null && historical.recipients().branches().containsKey(event.branch()))continue; // The original instance was removed. Never deliver its effect to a replacement at the same position.
             if(event.action()!=EventAction.DAMAGE && !(owner instanceof com.george_vi.electroenergetics.content.relay.RelayDevice))
                 throw new IllegalStateException("Missing relay event consumer: "+event.branch());
-            if(owner instanceof NativeFuseHolder holder && holder.electromagnetism$slots().stream()
-                    .noneMatch(slot->event.branch().equals(branchId(owner,"fuse-holder/"+slot.identity()))))
-                throw new IllegalStateException("Missing captured fuse slot: "+event.branch());
             if(event.action()==EventAction.DAMAGE && owner==null && !wiresByBranch.containsKey(event.branch()) && !panels.owns(event.branch()))
                 throw new IllegalStateException("Missing protection event consumer: "+event.branch());
         }
-        environment.apply(infrastructure,observations,historical.recipients().effects());
+        var effects=new HashMap<>(historical.recipients().effects());
+        effects.entrySet().removeIf(entry->!entry.getValue().equals(live.recipients().effects().get(entry.getKey())));
+        environment.apply(infrastructure,observations,effects);
         devicesByBranch.values().removeIf(device->infrastructure.deviceSD.getDevice(device.pos)!=device);
 
         if(observations.accepted().end()>observations.accepted().start()) {
             historical.branches().forEach(b->readings.remove(b.id()));for(var reading:observations.readings()) {
+                if(reading.source()==ReadingSource.TERMINAL_DIFFERENCE) {
+                    live.waveforms().stream().filter(c -> c.voltmeter() && c.channel().equals(reading.branch())
+                            && historical.waveforms().contains(c)).findFirst().ifPresent(c -> meterReadings.put(c,reading));
+                    continue;
+                }
+                if(!currentBranches.contains(reading.branch()))continue;
                 panels.accept(reading,this::displaySample);
                 if(wiresByBranch.containsKey(reading.branch()))displaySample(reading);
                 readings.put(reading.branch(),reading);
@@ -280,12 +299,12 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                 for(int cell=0;cell<(accumulator.isDoubleCell?2:1);cell++) {
                     var observation=readings.get(branchId(device,"cell/"+cell+"/charge"));
                     if(observation==null){display.electromagnetism$cellsUnavailable();break;}
-                    display.electromagnetism$cell(cell,observation.meanVoltage()/full,0.5*capacitance*observation.rmsVoltage()*observation.rmsVoltage());
+                    display.electromagnetism$cell(cell,observation.endVoltage()/full,0.5*capacitance*observation.endVoltage()*observation.endVoltage());
                 }
             }
         }
         alternators.apply(infrastructure,historical,live,readings);
-        var mechanicalReadings=new HashMap<UUID,Reading>();observations.readings().forEach(r->mechanicalReadings.put(r.branch(),r));
+        var mechanicalReadings=new HashMap<UUID,Reading>();observations.readings().stream().filter(r -> r.source()==ReadingSource.BRANCH).forEach(r->mechanicalReadings.put(r.branch(),r));
         mechanicalReadings.entrySet().removeIf(e->e.getValue().torqueNewtonMetres().isPresent() && !SimulationCoordinator.currentMechanicalBranch(live,historical,e.getKey()));
         trains.apply(infrastructure,mechanicalReadings,observations.accepted());
         for(var waveform:observations.waveforms()) {
@@ -297,86 +316,69 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                 }
             }
         }
-        for(var event:observations.events()) {
-            var eventKey=new EventKey(observations.accepted().revision().session(),event.id());
-            if(!confirmedEvents.contains(eventKey)) {
-                if(!currentBranches.contains(event.branch())){confirmedEvents.add(eventKey);confirmed.add(event.id());continue;}
-                var wire=wiresByBranch.get(event.branch());var device=devicesByBranch.get(event.branch());
-                if(historical.recipients().branches().containsKey(event.branch())
-                        && (device==null || infrastructure.deviceSD.getDevice(device.pos)!=device)) {
-                    confirmedEvents.add(eventKey);confirmed.add(event.id());continue;
-                }
-                if(event.action()!=EventAction.DAMAGE) {
-                    if(!(device instanceof com.george_vi.electroenergetics.content.relay.RelayDevice relay))throw new IllegalStateException("Missing relay event consumer");
-                    relay.closed=event.action()==EventAction.ENERGIZE;
-                    if(relay.behaviour!=null)relay.behaviour.isClosed=relay.closed^relay.inverted;
-                    infrastructure.level.playSound(null,device.pos,net.minecraft.sounds.SoundEvents.LEVER_CLICK,net.minecraft.sounds.SoundSource.BLOCKS,0.1f,relay.closed?1.0f:0.8f);
-                    infrastructure.deviceSD.setDirty();
-                }
-                else if(wire!=null) {
-                    var target=historical.recipients().wires().get(event.branch());
-                    if(NativeConductors.stillOwns(infrastructure,wire,event.branch(),target.catenary())) {
-                        if(target.catenary())infrastructure.removeCatenary(wire.node1().sourcePos(),wire.node2().sourcePos());
-                        else infrastructure.removeConnection(wire);
-                    }
-                }
-                else if(panels.owns(event.branch())) {
-                    panels.destroy(event.branch());
-                }
-                else if(device!=null && infrastructure.deviceSD.getDevice(device.pos)==device) {
-                    if(device instanceof NativeFuseHolder holder) {
-                        holder.electromagnetism$slots().stream().filter(part->event.branch().equals(branchId(device,"fuse-holder/"+part.identity())))
-                                .findFirst().ifPresent(slot->holder.electromagnetism$slotBurn(slot.identity()));
-                    }
-                    else if(device instanceof NativeLamp lamp)lamp.acceptNativeBurn(event);
-                    else if(device instanceof HeatingCoilDevice heater)heater.acceptNativeBurn(event);
-                    else if(device instanceof com.george_vi.electroenergetics.content.bulb.BulbDevice bulb) {
-                        bulb.destroyed=true;
-                        var state=infrastructure.level.getBlockState(device.pos);
-                        if(state.getBlock() instanceof com.george_vi.electroenergetics.content.bulb.BulbBlock)
-                            infrastructure.level.setBlockAndUpdate(device.pos,com.george_vi.electroenergetics.CEEBlocks.BROKEN_BULB.get().withPropertiesOf(state).setValue(com.george_vi.electroenergetics.content.bulb.BulbBlock.LIGHT,0));
-                        if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeBulbDisplay display)display.electromagnetism$setNativeLight(0,false);
-                    }
-                    else if(device instanceof com.george_vi.electroenergetics.content.fuse.FuseDevice fuse) {
-                        fuse.isBroken=true;
-                        var state=infrastructure.level.getBlockState(device.pos);
-                        if(state.getBlock() instanceof com.george_vi.electroenergetics.content.fuse.FuseBlock) {
-                            infrastructure.level.setBlockAndUpdate(device.pos,com.george_vi.electroenergetics.CEEBlocks.BROKEN_FUSE.get().withPropertiesOf(state));
-                            if(infrastructure.level.getBlockEntity(device.pos) instanceof com.george_vi.electroenergetics.content.fuse.FuseBlockEntity be) {
-                                be.setAmperage=fuse.setAmperage;be.setChanged();be.sendData();
-                            }
-                        }
-                    }
-                    else if(damageAssemblies.containsKey(device)) {
-                        var assembly=damageAssemblies.get(device);
-                        // Validate all instances before the first world change. Neighbour
-                        // callbacks can remove the other half of an assembly, so recheck
-                        // recipients as effects are applied.
-                        for(var part:assembly)if(infrastructure.deviceSD.getDevice(part.pos)!=part)
-                            throw new IllegalStateException("Damage assembly ownership changed at "+part.pos);
-                        var states=assembly.stream().map(part->infrastructure.level.getBlockState(part.pos)).toList();
-                        for(int member=0;member<assembly.size();member++) {
-                            var part=assembly.get(member);
-                            if(infrastructure.deviceSD.getDevice(part.pos)==part && infrastructure.level.getBlockState(part.pos).equals(states.get(member)))
-                                infrastructure.level.destroyBlock(part.pos,true);
-                            if(infrastructure.deviceSD.getDevice(part.pos)==part)infrastructure.deviceSD.removeDevice(part.pos);
-                        }
-                    }
-                    else {infrastructure.level.destroyBlock(device.pos,true);if(infrastructure.deviceSD.getDevice(device.pos)==device)infrastructure.deviceSD.removeDevice(device.pos);}
-                }
-                confirmedEvents.add(eventKey);readings.remove(event.branch());displayWindows.remove(event.branch());
+        for (var event : observations.events()) {
+            var key = new EventKey(observations.accepted().revision().session(),event.id());
+            var receipt = confirmedEvents.get(key);
+            var boundary=observations.accepted();
+            if (receipt == null) {
+                var result=deliverEffect(key.session(),event,historical,currentBranches,wiresByBranch,devicesByBranch);
+                receipt=new Confirmation(boundary.revision(),boundary.end(),result);
+                confirmedEvents.put(key,receipt);
+                infrastructure.setDirty();
+            } else if (receipt.revision()!=null && (!receipt.revision().equals(boundary.revision()) || receipt.time()!=boundary.end())) {
+                throw new IllegalStateException("Saved world effect belongs to a different accepted boundary");
             }
-            confirmed.add(event.id());
+            var outcome=receipt.outcome();
+            if (outcome != EffectOutcome.RETIRED) {
+                readings.remove(event.branch());
+                displayWindows.remove(event.branch());
+            }
+            settled.add(new EffectReceipt(event.id(),outcome));
         }
-        if(!confirmed.isEmpty()) {
+        if(!settled.isEmpty() || CircuitChanges.pending(infrastructure.level)) {
             var afterEffects=capture.get();
             if(!afterEffects.blockers().isEmpty())
                 throw new IllegalStateException("Cannot verify topology after protection effects: "+afterEffects.blockers());
             var remaining=afterEffects.branches().stream().map(Branch::id).collect(java.util.stream.Collectors.toSet());
             destroyed.accept(beforeEvents.stream().map(Branch::id).filter(id->!remaining.contains(id)).sorted().toList(),afterEffects);
         }
-        infrastructure.setDirty();return confirmed;
+        infrastructure.setDirty();return new DeliveryReceipt(observations.accepted().revision(),observations.accepted().end(),settled);
     }
+    private EffectOutcome deliverEffect(UUID session, ProtectionEvent event, SimulationCoordinator.Frame historical,
+                                        Set<UUID> currentBranches, Map<UUID,InWorldNodeConnection> wiresByBranch,
+                                        Map<UUID,SimulatedDevice> devicesByBranch) {
+        var staged=deferredEffects.settle(infrastructure,session,event,historical.recipients(),inputs);
+        if (staged!=null) return staged;
+        if(!currentBranches.contains(event.branch())){return EffectOutcome.RETIRED;}
+        var wire=wiresByBranch.get(event.branch());var device=devicesByBranch.get(event.branch());
+        if(historical.recipients().branches().containsKey(event.branch())
+                && (device==null || !DeviceProtection.ownsBlock(infrastructure,device))) {
+            return EffectOutcome.RETIRED;
+        }
+        if(event.action()!=EventAction.DAMAGE) {
+            if(!(device instanceof com.george_vi.electroenergetics.content.relay.RelayDevice relay))throw new IllegalStateException("Missing relay event consumer");
+            DeviceProtection.switchRelay(infrastructure,relay,event);
+        }
+        else if(wire!=null) {
+            var target=historical.recipients().wires().get(event.branch());
+            if(NativeConductors.stillOwns(infrastructure,wire,event.branch(),target.catenary())) {
+                if(target.catenary())infrastructure.removeCatenary(wire.node1().sourcePos(),wire.node2().sourcePos());
+                else infrastructure.removeConnection(wire);
+            } else {return EffectOutcome.RETIRED;}
+        }
+        else if(panels.owns(event.branch())) {
+            if(!panels.destroy(event.branch())){return EffectOutcome.RETIRED;}
+        }
+        else if(device!=null && infrastructure.deviceSD.getDevice(device.pos)==device) {
+            if(DeviceProtection.appliesToPart(device)) {
+                if(!DeviceProtection.apply(infrastructure,device,event)){return EffectOutcome.RETIRED;}
+            }
+            else DeviceProtection.destroy(infrastructure,device);
+        }
+        else {return EffectOutcome.RETIRED;}
+        return EffectOutcome.DELIVERED;
+    }
+
     private double converterPower(com.george_vi.electroenergetics.content.converter.ConverterDevice converter) {
         var roles=converter.isSource ? List.of("main","output-copper","buffer-gate","fe-buffer")
                 : List.of("main","rectifier/1","rectifier/2","rectifier/3","buffer-gate","fe-buffer");
@@ -394,18 +396,41 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         return watts;
     }
     void restoreEvents(ListTag events) {
-        var restored=new HashSet<EventKey>();
-        for(var value:events) {var event=(CompoundTag)value;restored.add(new EventKey(event.getUUID("Session"),event.getUUID("Event")));}
-        confirmedEvents.clear();confirmedEvents.addAll(restored);
+        var restored=new HashMap<EventKey,Confirmation>();
+        for(var value:events) {
+            var tag=(CompoundTag)value;
+            var key=new EventKey(tag.getUUID("Session"),tag.getUUID("Event"));
+            var outcome=tag.contains("Outcome") ? EffectOutcome.valueOf(tag.getString("Outcome")) : EffectOutcome.LEGACY_SETTLED;
+            Revision revision=null;
+            if (tag.contains("Topology")) {
+                if (!tag.contains("Parameters") || !tag.contains("Sequence") || !tag.contains("Time"))
+                    throw new IllegalArgumentException("Incomplete saved protection boundary");
+                revision=new Revision(key.session(),tag.getLong("Topology"),tag.getLong("Parameters"),tag.getLong("Sequence"));
+            }
+            if (restored.putIfAbsent(key,new Confirmation(revision,tag.getDouble("Time"),outcome))!=null) throw new IllegalArgumentException("Duplicate saved protection receipt");
+        }
+        confirmedEvents.clear();confirmedEvents.putAll(restored);
     }
     void retainPendingEvents(FaultDomainManager domains,Set<UUID> quarantined) {
         if(confirmedEvents.isEmpty())return;
         var pending=domains.pendingEvents();
-        confirmedEvents.removeIf(key->!quarantined.contains(key.session()) && !pending.getOrDefault(key.session(),Set.of()).contains(key.event()));
+        confirmedEvents.keySet().removeIf(key->!quarantined.contains(key.session()) && !pending.getOrDefault(key.session(),Set.of()).contains(key.event()));
     }
     ListTag saveEvents() {
         var events=new ListTag();
-        for(var key:confirmedEvents){var event=new CompoundTag();event.putUUID("Session",key.session());event.putUUID("Event",key.event());events.add(event);}
+        confirmedEvents.forEach((key,receipt)->{
+            var event=new CompoundTag();
+            event.putString("Outcome",receipt.outcome().name());
+            event.putUUID("Session",key.session());
+            event.putUUID("Event",key.event());
+            if (receipt.revision()!=null) {
+                event.putLong("Topology",receipt.revision().topology());
+                event.putLong("Parameters",receipt.revision().parameters());
+                event.putLong("Sequence",receipt.revision().sequence());
+                event.putDouble("Time",receipt.time());
+            }
+            events.add(event);
+        });
         return events;
     }
 }

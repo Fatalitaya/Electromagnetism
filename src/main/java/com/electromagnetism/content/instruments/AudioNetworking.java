@@ -27,12 +27,18 @@ public final class AudioNetworking {
         public static final StreamCodec<RegistryFriendlyByteBuf,Output> CODEC=StreamCodec.of((b,p)->{b.writeBlockPos(p.pos());b.writeUUID(p.instance());b.writeDouble(p.start());b.writeDouble(p.end());b.writeVarInt(p.sampleRate());b.writeVarInt(p.samples.length);for(short sample:p.samples)b.writeShort(sample);},b->{var pos=b.readBlockPos();var instance=b.readUUID();double start=b.readDouble(),end=b.readDouble();int rate=b.readVarInt(),count=b.readVarInt();if(count<0||count>1024||b.readableBytes()!=count*2)throw new IllegalArgumentException("Receiver audio packet length mismatch");var samples=new short[count];for(int i=0;i<count;i++)samples[i]=b.readShort();return new Output(pos,instance,start,end,rate,samples);});
         @Override public Type<Output> type(){return TYPE;}
     }
-    public static void output(ServerLevel level,BlockPos pos,com.electromagnetism.simulation.SimulationProtocol.Waveform frame,
-                              double deliveredThrough,Map<UUID,Double> listenerProgress){
-        int count=0;
-        for(var player:level.players()) {
-            if(player.distanceToSqr(pos.getCenter())>256 || count++>=16)continue;
-            double after=listenerProgress.getOrDefault(player.getUUID(),deliveredThrough);
+    static void output(ServerLevel level,BlockPos pos,com.electromagnetism.simulation.SimulationProtocol.Waveform frame,
+                              double deliveredThrough,Map<UUID,Double> listenerProgress, ScopeNetworking.Rotation rotation, Set<UUID> recipients){
+        var eligible = level.players().stream().filter(player -> player.distanceToSqr(pos.getCenter()) <= 256).toList();
+        var present = eligible.stream().map(ServerPlayer::getUUID).collect(java.util.stream.Collectors.toSet());
+        var departed = new HashSet<>(recipients);
+        departed.removeAll(present);
+        if (!departed.isEmpty()) {
+            stopOutput(level,pos,frame.positive().device().instance(),departed);
+            recipients.removeAll(departed);
+        }
+        for (var player : rotation.select(eligible)) {
+            double after=Math.max(deliveredThrough,listenerProgress.getOrDefault(player.getUUID(),deliveredThrough));
             var samples=frame.samples().stream().filter(sample->sample.time()>after).toList();
             if(samples.isEmpty())continue;
             var pcm=new short[samples.size()];
@@ -40,19 +46,23 @@ public final class AudioNetworking {
             double end=samples.getLast().time();
             var packet=new Output(pos,frame.positive().device().instance(),samples.getFirst().time(),end,16000,pcm);
             PacketDistributor.sendToPlayer(player,packet);
+            recipients.add(player.getUUID());
             listenerProgress.put(player.getUUID(),end);
         }
     }
-    public static void stopOutput(ServerLevel level,BlockPos pos,UUID instance){
-        var packet=new Output(pos,instance,0,0,16000,new short[0]);int count=0;
-        for(var player:level.players())if(player.distanceToSqr(pos.getCenter())<=256&&count++<16)PacketDistributor.sendToPlayer(player,packet);
+    public static void stopOutput(ServerLevel level,BlockPos pos,UUID instance,Set<UUID> recipients){
+        var packet=new Output(pos,instance,0,0,16000,new short[0]);
+        for (var id : recipients) {
+            var player = level.getServer().getPlayerList().getPlayer(id);
+            if (player != null) PacketDistributor.sendToPlayer(player,packet);
+        }
     }
     private record Key(ResourceKey<Level> dimension,UUID device){}
     private static final class State {
         final BlockPos pos;final long generation;UUID player,epoch=UUID.randomUUID();
         long sequence=-1,lastPacket=Long.MIN_VALUE,lastTick=Long.MIN_VALUE,lastLease=Long.MIN_VALUE;
         int packets;short[] samples;
-        long frozenTick=Long.MIN_VALUE;Map<String,Double> frozen;
+        long frozenTick=Long.MIN_VALUE;com.electromagnetism.simulation.SimulationProtocol.IntervalValue frozen;
         long consumed=-1;
         State(BlockPos pos,long generation){this.pos=pos;this.generation=generation;}
     }
@@ -86,8 +96,11 @@ public final class AudioNetworking {
         }));
     }
     public static void tick(ServerLevel level,DevicesSavedData devices){
+        tick(level,devices.getDevices());
+    }
+    public static void tick(ServerLevel level,java.util.Collection<com.george_vi.electroenergetics.devices.device.SimulatedDevice> devices){
         long tick=level.getGameTime();var present=new HashSet<Key>();
-        for(var device:devices.getDevices()) {
+        for(var device:devices) {
             if(!(device instanceof MicrophoneDevice)||!level.isLoaded(device.pos))continue;
             var id=((CeeDeviceIdentity)device).electromagnetism$nativeIdentity();var key=new Key(level.dimension(),id.instance());present.add(key);
             var prior=STATES.get(key);
@@ -114,16 +127,16 @@ public final class AudioNetworking {
             }
         }
     }
-    public static Map<String,Double> input(ServerLevel level,MicrophoneDevice device,double time){
+    public static com.electromagnetism.simulation.SimulationProtocol.IntervalValue input(ServerLevel level,MicrophoneDevice device,UUID branch,double time){
         var id=((CeeDeviceIdentity)device).electromagnetism$nativeIdentity();var state=STATES.get(new Key(level.dimension(),id.instance()));
         if(state!=null && state.frozenTick==level.getGameTime() && state.frozen!=null)return state.frozen;
-        var parameters=new HashMap<String,Double>();parameters.put("startSeconds",time);parameters.put("sampleSeconds",1.0/16000);parameters.put("peakVolts",1.0);parameters.put("resistanceOhms",600.0);
         var samples=state!=null&&state.samples!=null&&state.sequence>state.consumed&&level.getGameTime()-state.lastPacket<=2?state.samples:null;
         if(state!=null&&samples!=null)state.consumed=state.sequence;
-        for(int i=0;i<800;i++)parameters.put("sample"+i,samples==null?0:samples[i]/32768.0);
+        var normalized=new double[800];
+        if(samples!=null)for(int i=0;i<800;i++)normalized[i]=samples[i]/32768.0;
         device.audioAvailable=samples!=null;
         if(level.getBlockEntity(device.pos) instanceof InstrumentBlockEntity instrument)instrument.audioInput(samples!=null);
-        var frozen=Map.copyOf(parameters);if(state!=null){state.frozen=frozen;state.frozenTick=level.getGameTime();}return frozen;
+        var frozen=new com.electromagnetism.simulation.SimulationProtocol.IntervalValue(branch,id,normalized,time,null);if(state!=null){state.frozen=frozen;state.frozenTick=level.getGameTime();}return frozen;
     }
     public static void clear(){STATES.clear();}
 }

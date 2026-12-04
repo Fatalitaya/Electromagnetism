@@ -1,5 +1,5 @@
 //! Run in release mode for timings and physical reference values.
-//! `--broadcast [carrier-hz]` runs 200 three-station radio windows at 16 kHz with a 400 Hz pilot.
+//! `--broadcast [carrier-hz] [receivers] [steps-per-cycle]` measures a wired AM front end and antenna loads.
 //! `--replay <snapshot> [ticks] [rad/s]` advances consecutive 50 ms windows, using captured shaft speeds unless overridden.
 //! The three-phase-bridge fixtures model a 256 RPM alternator feeding six rated rectifiers.
 //! `open` and `loaded` (1 kΩ) start at 0.05 s. `pretrip` starts at 0.55 s after the
@@ -381,7 +381,7 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
     if let Some(sampled) = sampling && sampled == session.accepted().sampler.channels.is_empty() {
         let channels = if sampled {
             let branch = session.branches().iter().find(|b| b.positive != b.negative).expect("plant voltage terminals");
-            vec![em_protocol::contract::WaveformChannel { channel: Id([0,1]), positive: branch.positive, negative: branch.negative }]
+            vec![em_protocol::contract::WaveformChannel { purpose: em_protocol::contract::ChannelPurpose::Waveform, channel: Id([0,1]), positive: branch.positive, negative: branch.negative }]
         } else { Vec::new() };
         let mut revision = session.revision();
         revision.sequence += 1;
@@ -407,7 +407,10 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
         let p = em_core::solver::last_advance_profile();
         let actions: Vec<_> = session.pending_events().iter().map(|event| event.action).collect();
         let ids: Vec<_> = session.pending_events().iter().map(|event| event.id.0).collect();
-        let profile = format!(r#""full_factorizations":{},"reduced_factorizations":{},"recovery_failures":{},"second_rhs_solves":{},"factor_hits":{},"newton_iterations":{},"backtracks":{},"linear_solves":{},"factorizations":{},"factor_us":{},"assembly_us":{},"substitution_us":{},"max_unknowns":{},"max_nonzeros":{},"localization_probe_us":{},"localization_validation_us":{},"localization_newton_iterations":{},"localization_factorizations":{}"#,
+        let solver_mode=if std::env::var("EM_GAME_REFERENCE").as_deref()==Ok("1") ||
+            std::env::var("EM_BRIDGE_REFERENCE").as_deref()==Ok("1") {"reference"} else {"game"};
+        let profile = format!(r#""solver_mode":"{solver_mode}","symbolic_rebuilds":{},"max_reduced_unknowns":{},"sample_points":{},"game_stages":{},"carrier_steps":{},"envelope_steps":{},"full_factorizations":{},"reduced_factorizations":{},"recovery_failures":{},"second_rhs_solves":{},"factor_hits":{},"newton_iterations":{},"backtracks":{},"linear_solves":{},"factorizations":{},"factor_us":{},"assembly_us":{},"substitution_us":{},"max_unknowns":{},"max_nonzeros":{},"localization_probe_us":{},"localization_validation_us":{},"localization_newton_iterations":{},"localization_factorizations":{}"#,
+            p.symbolic_rebuilds,p.max_reduced_unknowns,p.sample_points,p.game_stages,p.carrier_steps,p.envelope_steps,
             p.factorizations-p.reduced_factorizations, p.reduced_factorizations, p.recovery_failures, p.second_rhs_solves, p.factor_hits,
             p.newton_iterations, p.backtracks, p.linear_solves, p.factorizations, p.factor_us,
             p.assembly_us, p.substitution_us, p.max_unknowns, p.max_nonzeros, p.localization_probe_us,
@@ -580,8 +583,12 @@ fn main() {
 fn benchmark() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--broadcast")) {
-        broadcast::run(args.next().map_or(8000.0, |v| v.to_str().unwrap().parse().unwrap()));
+    let mode_name=mode.as_deref().and_then(|s|s.to_str());
+    if matches!(mode_name,Some("--broadcast" | "--broadcast-game" | "--broadcast-game-no-scope" | "--broadcast-no-scope")) {
+        broadcast::run(args.next().map_or(8000.0, |v| v.to_str().unwrap().parse().unwrap()),
+            args.next().map_or(1, |v| v.to_str().unwrap().parse().unwrap()),
+            args.next().map_or(32, |v| v.to_str().unwrap().parse().unwrap()),
+            mode_name.unwrap().contains("-game"), !mode_name.unwrap().ends_with("-no-scope"));
         return;
     }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--bridge-stages")) {
@@ -717,8 +724,14 @@ fn benchmark() {
         replay_snapshots(std::iter::once(first).chain(args));
         return;
     }
-    let full = mode.as_deref() == Some(std::ffi::OsStr::new("--full-interval"));
-    assert!(mode.is_none() || full, "expected --full-interval, --antennas, --snapshot, --replay or --alternator");
+    let game = mode.as_deref() == Some(std::ffi::OsStr::new("--scale-game"));
+    let reference = mode.as_deref() == Some(std::ffi::OsStr::new("--scale-reference"));
+    let full = game || reference || mode.as_deref() == Some(std::ffi::OsStr::new("--full-interval"));
+    assert!(mode.is_none() || full, "unknown scale benchmark mode");
+    let solver_mode = if game && !["EM_GAME_REFERENCE", "EM_BRIDGE_REFERENCE"].iter()
+        .any(|key| std::env::var(key).as_deref() == Ok("1")) { "game" } else { "reference" };
+    let max_step_seconds = if game || reference { 0.05 } else { 0.0001 };
+    let algorithm = if game { "advance_tick" } else { "advance" };
     let budget_ms = if full { "null" } else { "20" };
     let topologies = [
         "chain",
@@ -743,7 +756,7 @@ fn benchmark() {
             parameters: 1,
             sequence: 0,
         };
-        let mut session = CircuitSession::new_adaptive(revision, kernel, 0.0001, accuracy()).unwrap();
+        let mut session = CircuitSession::new_adaptive(revision, kernel, max_step_seconds, accuracy()).unwrap();
         let build_ms = build.elapsed().as_secs_f64() * 1000.0;
         let mut elapsed = vec![];
         let mut rejected = 0;
@@ -763,7 +776,12 @@ fn benchmark() {
                 budget_nanos: if full { i64::MAX as u64 } else { 20_000_000 },
             };
             let clock = Instant::now();
-            let result = session.advance(request, &AtomicBool::new(false)).unwrap();
+            let cancelled = AtomicBool::new(false);
+            let result = if game {
+                session.advance_tick(request, &cancelled)
+            } else {
+                session.advance(request, &cancelled)
+            }.unwrap();
             elapsed.push(clock.elapsed().as_secs_f64() * 1000.0);
             if full {
                 assert_eq!(interval_outcome(&result, session.pending_events().len()), "complete");
@@ -785,7 +803,7 @@ fn benchmark() {
             "V"
         };
         println!(
-            "{{\"topology\":\"{name}\",\"branches\":1024,\"build_ms\":{build_ms},\"request_count\":{requests},\"request_budget_ms\":{budget_ms},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"accepted_steps\":{accepted},\"rejected_steps\":{rejected},\"discarded_steps\":{discarded},\"accepted_seconds\":{time},\"uncompleted_seconds\":{},\"max_reference_error\":{error},\"error_unit\":\"{unit}\",\"energy_residual_joules\":{},\"snapshot_bytes\":{snapshot}}}",
+            "{{\"topology\":\"{name}\",\"solver_mode\":\"{solver_mode}\",\"algorithm\":\"{algorithm}\",\"max_step_seconds\":{max_step_seconds},\"window_seconds\":0.05,\"branches\":1024,\"build_ms\":{build_ms},\"request_count\":{requests},\"request_budget_ms\":{budget_ms},\"p50_ms\":{},\"p95_ms\":{},\"p99_ms\":{},\"accepted_steps\":{accepted},\"rejected_steps\":{rejected},\"discarded_steps\":{discarded},\"accepted_seconds\":{time},\"uncompleted_seconds\":{},\"max_reference_error\":{error},\"error_unit\":\"{unit}\",\"energy_residual_joules\":{},\"snapshot_bytes\":{snapshot}}}",
             percentile(50),
             percentile(95),
             percentile(99),

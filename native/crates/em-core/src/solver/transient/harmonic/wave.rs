@@ -1,8 +1,30 @@
 use super::{PI, Phasor};
 
+pub(super) struct PhaseWindow {
+    start: f64,
+    end: f64,
+    pub(super) start_fundamental: (f64, f64),
+    pub(super) end_fundamental: (f64, f64),
+    start_second: (f64, f64),
+    end_second: (f64, f64),
+}
+
+impl PhaseWindow {
+    pub(super) fn new(start: f64, end: f64) -> Self {
+        Self {
+            start,
+            end,
+            start_fundamental: start.sin_cos(),
+            end_fundamental: end.sin_cos(),
+            start_second: (2. * start).sin_cos(),
+            end_second: (2. * end).sin_cos(),
+        }
+    }
+}
+
 impl Phasor {
-    pub(super) fn at(self, phase: f64) -> f64 {
-        self.real * phase.cos() - self.imaginary * phase.sin()
+    pub(super) fn at(self, (sin, cos): (f64, f64)) -> f64 {
+        self.real * cos - self.imaginary * sin
     }
     pub(super) fn peak(self) -> f64 {
         self.real.hypot(self.imaginary)
@@ -13,15 +35,17 @@ impl Phasor {
             imaginary: self.imaginary - other.imaginary,
         }
     }
-    pub(super) fn integral(self, a: f64, b: f64, omega: f64) -> f64 {
-        (self.real * (b.sin() - a.sin()) + self.imaginary * (b.cos() - a.cos())) / omega
+    pub(super) fn integral(self, window: &PhaseWindow, omega: f64) -> f64 {
+        let (sa, ca) = window.start_fundamental;
+        let (sb, cb) = window.end_fundamental;
+        (self.real * (sb - sa) + self.imaginary * (cb - ca)) / omega
     }
-    pub(super) fn window_peak(self, a: f64, b: f64) -> f64 {
+    pub(super) fn window_peak(self, window: &PhaseWindow) -> f64 {
         let peak = (-self.imaginary).atan2(self.real);
-        if ((a - peak) / PI).ceil() <= ((b - peak) / PI).floor() {
+        if ((window.start - peak) / PI).ceil() <= ((window.end - peak) / PI).floor() {
             self.peak()
         } else {
-            self.at(a).abs().max(self.at(b).abs())
+            self.at(window.start_fundamental).abs().max(self.at(window.end_fundamental).abs())
         }
     }
 }
@@ -46,16 +70,16 @@ impl Power {
         self.cos += other.cos;
         self.sin += other.sin;
     }
-    pub(super) fn integral(self, a: f64, b: f64, omega: f64) -> f64 {
-        (self.dc * (b - a)
-            + (self.cos * ((2. * b).sin() - (2. * a).sin())
-                - self.sin * ((2. * b).cos() - (2. * a).cos()))
-                * 0.5)
-            / omega
+    fn segment_integral(self, span: f64, (sa, ca): (f64, f64), (sb, cb): (f64, f64), omega: f64) -> f64 {
+        (self.dc * span + (self.cos * (sb - sa) - self.sin * (cb - ca)) * 0.5) / omega
     }
-    pub(super) fn positive_negative(self, a: f64, b: f64, omega: f64) -> (f64, f64) {
+    pub(super) fn integral(self, window: &PhaseWindow, omega: f64) -> f64 {
+        self.segment_integral(window.end - window.start, window.start_second, window.end_second, omega)
+    }
+    pub(super) fn positive_negative(self, window: &PhaseWindow, omega: f64) -> (f64, f64) {
+        let (a, b) = (window.start, window.end);
         let amplitude = self.cos.hypot(self.sin);
-        let mut cuts = vec![a, b];
+        let mut cuts = Vec::new();
         if self.dc.abs() < amplitude {
             let phi = self.sin.atan2(self.cos);
             let delta = (-self.dc / amplitude).acos();
@@ -69,22 +93,30 @@ impl Power {
                 }
             }
         }
+        if cuts.is_empty() {
+            let work = self.integral(window, omega);
+            return (work.max(0.), (-work).max(0.));
+        }
         cuts.sort_by(f64::total_cmp);
         let mut pos = 0.;
         let mut neg = 0.;
-        for pair in cuts.windows(2) {
-            let work = self.integral(pair[0], pair[1], omega);
+        let mut previous = (a, window.start_second);
+        let interior = cuts.into_iter().map(|t| (t, (2. * t).sin_cos()));
+        for (t, second) in interior.chain(std::iter::once((b, window.end_second))) {
+            let work = self.segment_integral(t - previous.0, previous.1, second, omega);
             pos += work.max(0.);
             neg += (-work).max(0.);
+            previous = (t, second);
         }
         (pos, neg)
     }
     // Solve τy′ + y = forcing exactly for a DC term plus a second harmonic.
-    pub(super) fn filtered(self, old: f64, a: f64, b: f64, omega: f64, tau: f64) -> f64 {
+    pub(super) fn filtered(self, old: f64, window: &PhaseWindow, omega: f64, tau: f64) -> f64 {
         let k = 2. * omega * tau;
         let c = (self.cos - k * self.sin) / (1. + k * k);
         let s = (self.sin + k * self.cos) / (1. + k * k);
-        let particular = |p: f64| self.dc + c * (2. * p).cos() + s * (2. * p).sin();
-        particular(b) + (old - particular(a)) * (-(b - a) / (omega * tau)).exp()
+        let particular = |(sin, cos)| self.dc + c * cos + s * sin;
+        particular(window.end_second) + (old - particular(window.start_second))
+            * (-(window.end - window.start) / (omega * tau)).exp()
     }
 }

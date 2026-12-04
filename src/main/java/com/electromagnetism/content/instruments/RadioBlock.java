@@ -37,6 +37,8 @@ public class RadioBlock extends SimpleElectricalDeviceBlock<RadioDevice> impleme
             .add(9.5f, 12f, 0.5f)
             .add(6.5f, 8f, 0.5f)
             .add(9.5f, 8f, 0.5f)
+            .add(6.5f, 4.5f, 0.5f)
+            .add(9.5f, 4.5f, 0.5f)
             .simple(Direction.SOUTH);
 
     private final boolean transmitter;
@@ -73,8 +75,7 @@ public class RadioBlock extends SimpleElectricalDeviceBlock<RadioDevice> impleme
 
     @Override
     public Map<Integer, Vec3> getNodePositions(Level level, BlockPos pos, BlockState state) {
-        var nodes=NODES.getNodes(state.getValue(HORIZONTAL_FACING));
-        return transmitter ? Map.of(0,nodes.get(0),1,nodes.get(1)) : nodes;
+        return NODES.getNodes(state.getValue(HORIZONTAL_FACING));
     }
 
     @Override
@@ -84,7 +85,9 @@ public class RadioBlock extends SimpleElectricalDeviceBlock<RadioDevice> impleme
 
     @Override
     public MutableComponent getNodeLabel(Level level, BlockPos pos, BlockState state, int id) {
-        return Component.literal(id < 2 ? "Supply " + id : "Output " + (id-2));
+        String role = id < 2 ? "supply" : id < 4 ? (transmitter ? "audio_in" : "audio_out")
+                : (transmitter ? "rf_out" : "rf_in");
+        return Component.translatable("electromagnetism.radio." + role, id % 2 == 0 ? "+" : "−");
     }
 
     @Override
@@ -103,8 +106,9 @@ public class RadioBlock extends SimpleElectricalDeviceBlock<RadioDevice> impleme
                 var device=com.george_vi.electroenergetics.devices.device.DevicesSavedData.load(server).getDevice(pos);
                 if(device instanceof RadioDevice radio) {
                     radio.carrierHz=radio.carrierHz==8000?8100:radio.carrierHz==8100?9000:8000;
-                    player.displayClientMessage(Component.literal("AM " + radio.carrierHz + " Hz | supply 0/1; output 2/3"),true);
-                    if(level.getBlockEntity(pos) instanceof InstrumentBlockEntity instrument) instrument.resetObservations();
+                    com.george_vi.electroenergetics.devices.device.DevicesSavedData.load(server).setDirty();
+                    player.displayClientMessage(Component.translatable("electromagnetism.radio.tuning", (int)radio.carrierHz),true);
+                    if(level.getBlockEntity(pos) instanceof InstrumentBlockEntity instrument) instrument.nativeUnavailable();
                 }
             }
             return net.minecraft.world.InteractionResult.sidedSuccess(level.isClientSide);

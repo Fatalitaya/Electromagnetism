@@ -26,7 +26,7 @@ public final class NativeTransformerGeometry {
             for(var direction:Direction.values()) {
                 var next=current.relative(direction);
                 if(next.distSqr(origin)>16 || seen.contains(next))continue;
-                if(!level.isLoaded(next))throw new IllegalArgumentException("Unloaded transformer cooling boundary at "+next);
+                if(!level.isLoaded(next))throw new RetainedDeviceCircuits.UnloadedGeometry("Unloaded transformer cooling boundary at "+next);
                 if(level.getBlockState(next).is(CEETags.TRANSFORMER_HEAT_DISSIPATORS)) {seen.add(next);pending.add(next);fins++;}
             }
         }

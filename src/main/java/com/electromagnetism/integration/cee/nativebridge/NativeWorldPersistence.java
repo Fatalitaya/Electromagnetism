@@ -2,20 +2,13 @@ package com.electromagnetism.integration.cee.nativebridge;
 
 import com.electromagnetism.simulation.FaultDomainManager;
 import net.minecraft.nbt.*;
-import net.neoforged.fml.ModList;
 import java.util.*;
 import static com.electromagnetism.simulation.SimulationProtocol.*;
 
 final class NativeWorldPersistence {
     private NativeWorldPersistence() {}
-    static void requireMetadata(CompoundTag tag) {
-        String metadata=ModList.get().getModContainerById("electromagnetism").orElseThrow().getModInfo().getVersion().toString();
-        if(!metadata.equals(tag.getString("ModMetadata")))
-            throw new IllegalArgumentException("Saved mod metadata differs from installed mod; original state retained");
-    }
-    static void restoreDomains(CompoundTag retained,String metadata,FaultDomainManager coordinator,
+    static void restoreDomains(CompoundTag retained,FaultDomainManager coordinator,
                                ListTag quarantinedDomains,Set<UUID> quarantinedSessions) {
-        NativeWorldPersistence.requireMetadata(retained);
         var records=retained.getList("Domains",Tag.TAG_COMPOUND);
         if(records.isEmpty())throw new IllegalArgumentException("Invalid saved fault domains");
         var sessionCounts=new HashMap<UUID,Integer>();
@@ -35,7 +28,7 @@ final class NativeWorldPersistence {
                 members=NativeWorldPersistence.members(record);
                 if(record.hasUUID("Session") && sessionCounts.get(record.getUUID("Session"))==1
                         && (members==null || members.stream().noneMatch(id->memberCounts.get(id)>1))) {
-                    coordinator.restore(NativeWorldPersistence.decodeDomain(record,metadata,members));
+                    coordinator.restore(NativeWorldPersistence.decodeDomain(record,members));
                     continue;
                 }
                 coordinator.quarantine(members,"Ambiguous saved electrical domain ownership");
@@ -58,14 +51,14 @@ final class NativeWorldPersistence {
         return members;
     }
 
-    static FaultDomainManager.SavedDomain decodeDomain(CompoundTag domain,String metadata,Set<DeviceId> members) {
+    static FaultDomainManager.SavedDomain decodeDomain(CompoundTag domain,Set<DeviceId> members) {
         var revision=new Revision(domain.getUUID("Session"),domain.getLong("Topology"),domain.getLong("Parameters"),domain.getLong("Sequence"));
         var payload=domain.getByteArray("State");
-        double clock=com.electromagnetism.simulation.JniSimulationBackend.snapshotClock(payload,metadata,revision);
+        double clock=com.electromagnetism.simulation.JniSimulationBackend.snapshotClock(payload,revision);
         if(domain.contains("AcceptedTime") && domain.getDouble("AcceptedTime")!=clock)
             throw new IllegalArgumentException("Inconsistent saved physical clock");
         boolean boundary=domain.contains("TickBoundary",Tag.TAG_BYTE_ARRAY);
-        return new FaultDomainManager.SavedDomain(new Snapshot(revision,metadata,clock,payload),
+        return new FaultDomainManager.SavedDomain(new Snapshot(revision,clock,payload),
                 domain.getByteArray(boundary?"TickBoundary":"InputHistory"),boundary,members);
     }
     static CompoundTag encodeDomains(FaultDomainManager.Saved saved) {
@@ -81,9 +74,10 @@ final class NativeWorldPersistence {
                 }
                 domain.put("Members",members);
             }
+            domain.putDouble("AcceptedTime",snapshot.acceptedTime());
             domain.putByteArray("State",snapshot.payload());domain.putByteArray(savedDomain.tickBoundary()?"TickBoundary":"InputHistory",savedDomain.history());domains.add(domain);
         }
-        tag.putString("ModMetadata",saved.domains().getFirst().snapshot().modVersion());tag.put("Domains",domains);
+        tag.put("Domains",domains);
         return tag;
     }
     static CompoundTag encode(FaultDomainManager.Saved saved,CompoundTag environment,ListTag assemblies,ListTag events) {

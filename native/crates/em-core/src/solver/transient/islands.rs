@@ -8,6 +8,7 @@ use em_protocol::contract::{Id, PortId};
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
 mod rc;
+mod multirate;
 
 #[derive(Clone)]
 pub(crate) struct Plans {
@@ -113,6 +114,21 @@ impl Plans {
             for port in b.ports() {
                 let other = root(&mut parents, components[&port]);
                 parents[other] = a;
+            }
+        }
+        if circuit.has_radio() {
+            let routes=circuit.broadcast.get_or_init(||super::broadcast::Routes::compile(&circuit.branches));
+            for (tx,rx) in routes.coupled_receivers() {
+                let a=root(&mut parents,components[&circuit.branches[tx].positive]);
+                let b=root(&mut parents,components[&circuit.branches[rx].positive]);
+                parents[b]=a;
+            }
+            // Spatial paths use passive antenna positions as well as electrical terminals.
+            // Keep station geometry in the same unit when recreating its route table.
+            let mut first=None;
+            for b in circuit.branches.iter().filter(|b|matches!(b.element,Element::Broadcast(_))) {
+                let r=root(&mut parents,components[&b.positive]);
+                if let Some(a)=first {let a=root(&mut parents,a);parents[r]=a;} else {first=Some(r);}
             }
         }
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
@@ -261,6 +277,7 @@ impl TransientCircuit {
             newton_plan: island.newton_plan.clone(),
             plans: Default::default(),
             accepted: AcceptedState {
+                envelope: None,
                 time_seconds: before.time_seconds,
                 operating_point: point,
                 energy: EnergyLedger {
@@ -328,7 +345,7 @@ impl TransientCircuit {
     pub(super) async fn island_or_coupled_trial(
         self,
         end: f64,
-        accuracy: Accuracy,
+        accuracy: Accuracy,world_tick:bool,
     ) -> Result<Trial, SolveError> {
         if self.plans.get().is_none() {
             let plans = Plans::compile(&self).await?;
@@ -337,7 +354,7 @@ impl TransientCircuit {
         let plans = self.plans.get().expect("compiled island layouts");
         let islands = &plans.islands;
         if islands.is_empty() || plans.joint_trajectory {
-            return self.refine_local(end, accuracy, true).await;
+            return self.refine_local(end, accuracy, true,world_tick).await;
         }
         // This trial owns its seed. Islands have disjoint branches, ports and source clocks.
         // Replace each island only after reading its inputs, keeping the representative intact
@@ -374,7 +391,7 @@ impl TransientCircuit {
                 // Equivalent small islands already share a representative trajectory.
                 let independent = !island.same_equations_as_previous
                     && !remaining.peek().is_some_and(|other| other.same_equations_as_previous);
-                let trial = local.refine_local(end, local_accuracy, independent).await?;
+                let trial = local.refine_local(end, local_accuracy, independent,world_tick).await?;
                 error = error.max(trial.error);
                 recovered_with_quarters |= trial.recovered_with_quarters;
                 trial.end

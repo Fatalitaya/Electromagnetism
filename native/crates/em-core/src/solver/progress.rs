@@ -11,6 +11,17 @@ thread_local! {
 /// EM_NATIVE_PROGRESS_LOG enables additional timing.
 #[derive(Clone, Copy, Default)]
 pub struct AdvanceProfile {
+    pub game_stages: u64,
+    pub symbolic_rebuilds: u64,
+    pub sample_points: u64,
+    pub sampling_us: u128,
+    pub envelope_validation_us: u128,
+    pub fixed_assembly_us: u128,
+    pub fixed_cache_hits: u64,
+    pub carrier_steps: u64,
+    pub envelope_steps: u64,
+    pub envelope_batches: u64,
+    pub max_reduced_unknowns: usize,
     pub radau_fallbacks: u64,
     pub newton_iterations: u64,
     pub backtracks: u64,
@@ -72,6 +83,17 @@ pub(super) struct Progress {
     refinement: [u64; 5],
     harmonic_plan: &'static str,
     limiting_components: std::collections::HashMap<(Option<Id>, &'static str), u64>,
+    game_stages: u64,
+    symbolic_rebuilds: u64,
+    sample_points: u64,
+    sampling:Duration,
+    envelope_validation:Duration,
+    fixed_assembly:Duration,
+    fixed_cache_hits:u64,
+    carrier_steps: u64,
+    envelope_steps: u64,
+    envelope_batches: u64,
+    max_reduced_unknowns: usize,
     radau_fallbacks: u64,
     last_failure: Option<String>,
     phase: &'static str,
@@ -95,6 +117,8 @@ pub(crate) struct Guard;
 pub(crate) fn begin(request: Advance) -> Guard {
     let now = Instant::now();
     ACTIVE.with(|slot| *slot.borrow_mut() = Some(Progress {
+        game_stages:0,symbolic_rebuilds:0,sample_points:0,carrier_steps:0,envelope_steps:0,envelope_batches:0,max_reduced_unknowns:0,
+        sampling:Duration::ZERO,envelope_validation:Duration::ZERO,fixed_assembly:Duration::ZERO,fixed_cache_hits:0,
         request, started: now, reported: now, time: request.accepted_start,
         step: 0.0, smallest_step: f64::INFINITY, work: AdvanceWork::default(),
         plan: (0,0,0,0,"unexamined"), final_validation: Duration::ZERO, failed_probes: 0, localization: [Duration::ZERO; 2], localization_counts: [0; 5],
@@ -114,7 +138,7 @@ impl Progress {
         self.reported = Instant::now();
         let dominant_limiter = self.limiting_components.iter().max_by_key(|((branch, quantity), count)| (**count, branch.map(|id| id.0), *quantity));
         let line = format!(
-            "[em-native-progress] session={:?} sequence={} elapsed_s={:.3} phase={} accepted_time={:.17e} target={:.17e} trial_step={:.17e} min_trial_step={:.17e} work={:?} newton_iterations={} backtracks={} linear_solves={} fast_trials={} newton_trials={} largest_error={:.9e} error_branch={:?} last_failure={:?} physical_seconds={:.9e} assembly_us={} factor_us={} substitution_us={} factorizations={} cache_hits={} max_unknowns={} max_factor_dimension={} max_nonzeros={} harmonic_trials={} mixed_intervals={} periodic_fallbacks={} error_quantity={} adaptive_limited={} max_step_limited={} sample_limited={} source_limited={} window_limited={} full_us={} halves_us={} quarters_us={} dominant_limiter={:?} radau_fallbacks={} localization_probe_us={} localization_validation_us={} localization_probes={} localization_validations={} localization_newton_iterations={} localization_factorizations={} localization_backtracks={} electrical_component_count={} protected_component_count={} largest_component_unknowns={} layout_unknowns={} island_plan={} localization_final_validation_us={} localization_rejected_probes={} harmonic_plan={} refined_trials={} full_step_solves={} half_step_solves={} quarter_step_solves={} refinement_error_retries={}",
+            "[em-native-progress] session={:?} sequence={} elapsed_s={:.3} phase={} accepted_time={:.17e} target={:.17e} trial_step={:.17e} min_trial_step={:.17e} work={:?} newton_iterations={} backtracks={} linear_solves={} fast_trials={} newton_trials={} largest_error={:.9e} error_branch={:?} last_failure={:?} physical_seconds={:.9e} assembly_us={} factor_us={} substitution_us={} factorizations={} cache_hits={} max_unknowns={} max_factor_dimension={} max_nonzeros={} harmonic_trials={} mixed_intervals={} periodic_fallbacks={} error_quantity={} adaptive_limited={} max_step_limited={} sample_limited={} source_limited={} window_limited={} full_us={} halves_us={} quarters_us={} dominant_limiter={:?} radau_fallbacks={} localization_probe_us={} localization_validation_us={} localization_probes={} localization_validations={} localization_newton_iterations={} localization_factorizations={} localization_backtracks={} electrical_component_count={} protected_component_count={} largest_component_unknowns={} layout_unknowns={} island_plan={} localization_final_validation_us={} localization_rejected_probes={} harmonic_plan={} refined_trials={} full_step_solves={} half_step_solves={} quarter_step_solves={} refinement_error_retries={} symbolic_rebuilds={} sample_points={} carrier_steps={} envelope_steps={} max_reduced_unknowns={} game_stages={} fixed_block_assembly_us={} fixed_block_hits={} sampling_us={} envelope_validation_us={}",
             self.request.revision.session, self.request.revision.sequence,
             self.started.elapsed().as_secs_f64(), self.phase, self.time,
             self.request.requested_end, self.step, self.smallest_step, self.work,
@@ -122,7 +146,7 @@ impl Progress {
             self.fast_trials, self.newton_trials, self.largest_error, self.error_branch, self.last_failure,
             self.time - self.request.accepted_start, self.assembly.as_micros(), self.factorization.as_micros(),
             self.substitution.as_micros(), self.factorizations, self.cache_hits,
-            self.largest_matrix, self.largest_factor, self.peak_nonzeros, self.harmonic_trials, self.mixed_intervals, self.periodic_fallbacks, self.error_quantity, self.step_limits[0], self.step_limits[1], self.step_limits[2], self.step_limits[3], self.step_limits[4], self.trajectory_time[0].as_micros(), self.trajectory_time[1].as_micros(), self.trajectory_time[2].as_micros(), dominant_limiter, self.radau_fallbacks, self.localization[0].as_micros(), self.localization[1].as_micros(), self.localization_counts[0], self.localization_counts[1], self.localization_counts[2], self.localization_counts[3], self.localization_counts[4], self.plan.0, self.plan.1, self.plan.2, self.plan.3, self.plan.4, self.final_validation.as_micros(), self.failed_probes, self.harmonic_plan, self.refinement[0], self.refinement[1], self.refinement[2], self.refinement[3], self.refinement[4],
+            self.largest_matrix, self.largest_factor, self.peak_nonzeros, self.harmonic_trials, self.mixed_intervals, self.periodic_fallbacks, self.error_quantity, self.step_limits[0], self.step_limits[1], self.step_limits[2], self.step_limits[3], self.step_limits[4], self.trajectory_time[0].as_micros(), self.trajectory_time[1].as_micros(), self.trajectory_time[2].as_micros(), dominant_limiter, self.radau_fallbacks, self.localization[0].as_micros(), self.localization[1].as_micros(), self.localization_counts[0], self.localization_counts[1], self.localization_counts[2], self.localization_counts[3], self.localization_counts[4], self.plan.0, self.plan.1, self.plan.2, self.plan.3, self.plan.4, self.final_validation.as_micros(), self.failed_probes, self.harmonic_plan, self.refinement[0], self.refinement[1], self.refinement[2], self.refinement[3], self.refinement[4],self.symbolic_rebuilds,self.sample_points,self.carrier_steps,self.envelope_steps,self.max_reduced_unknowns,self.game_stages,self.fixed_assembly.as_micros(),self.fixed_cache_hits,self.sampling.as_micros(),self.envelope_validation.as_micros(),
         );
         if let Some((id, values, _)) = self.winding_error {
             let _ = writeln!(std::io::stderr().lock(),
@@ -181,7 +205,7 @@ pub(crate) fn localization_end(start: Option<(Instant, u64, u64, u64)>, probe: b
     }
 }
 
-pub(super) fn timer() -> Option<Instant> {
+pub(crate) fn timer() -> Option<Instant> {
     ACTIVE.with(|slot| slot.borrow().as_ref().filter(|p| p.profile).map(|_| Instant::now()))
 }
 
@@ -191,6 +215,15 @@ pub(super) fn matrix_size(unknowns: usize, nonzeros: usize) {
             p.largest_matrix = p.largest_matrix.max(unknowns);
             p.peak_nonzeros = p.peak_nonzeros.max(nonzeros);
         }
+    });
+}
+
+pub(crate) fn sampled(start:Option<Instant>) {if let Some(start)=start {update(|p|p.sampling+=start.elapsed());}}
+pub(super) fn envelope_validation(start:Option<Instant>) {if let Some(start)=start {update(|p|p.envelope_validation+=start.elapsed());}}
+pub(super) fn fixed_block(start:Option<Instant>,hit:bool) {
+    update(|p|{
+        if let Some(start)=start {p.fixed_assembly+=start.elapsed();}
+        p.fixed_cache_hits+=u64::from(hit);
     });
 }
 
@@ -206,6 +239,13 @@ pub(super) fn winding_error(id: Id, score: f64, values: impl FnOnce() -> [f64; 8
     });
 }
 pub(super) fn recovery_failed() { update(|p| p.recovery_failures += 1); }
+pub(super) fn game_stage() { update(|p| p.game_stages+=1); }
+pub(crate) fn samples(count: usize) { update(|p| p.sample_points+=count as u64); }
+pub(super) fn envelope_batch() { update(|p|p.envelope_batches+=1); }
+pub(super) fn carrier_step(reconstructed:bool) { update(|p| if reconstructed {p.envelope_steps+=1} else {p.carrier_steps+=1}); }
+pub(super) fn symbolic_rebuild() { update(|p| p.symbolic_rebuilds+=1); }
+pub(super) fn reduced_dimension(n:usize) { update(|p| p.max_reduced_unknowns=p.max_reduced_unknowns.max(n)); }
+pub(super) fn stage_cache_hit() { update(|p| p.cache_hits += 1); }
 pub(super) fn second_rhs() { update(|p| p.second_rhs_solves += 1); }
 
 pub(super) fn factored(start: Option<Instant>, dimension: usize, reduced: bool) {
@@ -261,6 +301,10 @@ pub(crate) fn complete(time: f64, work: AdvanceWork, diagnostic: &Diagnostic) {
     update(|p| {
         p.time = time; p.work = work; p.phase = "complete";
         LAST.set(AdvanceProfile {
+            sampling_us:p.sampling.as_micros(),envelope_validation_us:p.envelope_validation.as_micros(),
+            fixed_assembly_us:p.fixed_assembly.as_micros(),fixed_cache_hits:p.fixed_cache_hits,
+            game_stages:p.game_stages,symbolic_rebuilds:p.symbolic_rebuilds,sample_points:p.sample_points,carrier_steps:p.carrier_steps,
+            envelope_steps:p.envelope_steps,envelope_batches:p.envelope_batches,max_reduced_unknowns:p.max_reduced_unknowns,
             radau_fallbacks: p.radau_fallbacks,
             newton_iterations: p.newton_iterations, backtracks: p.backtracks, linear_solves: p.linear_solves,
             reduced_factorizations: p.reduced_factorizations, recovery_failures: p.recovery_failures,
@@ -338,6 +382,15 @@ pub(super) fn on_worker<T>(request: Option<(Advance, bool)>, work: impl FnOnce()
 pub(super) fn merge_worker(worker: Option<Progress>) {
     if let Some(w) = worker {
         update(|p| {
+            p.game_stages+=w.game_stages;
+            p.symbolic_rebuilds+=w.symbolic_rebuilds;
+            p.sampling+=w.sampling; p.envelope_validation+=w.envelope_validation;
+            p.fixed_assembly+=w.fixed_assembly; p.fixed_cache_hits+=w.fixed_cache_hits;
+            p.sample_points+=w.sample_points;
+            p.carrier_steps+=w.carrier_steps;
+            p.envelope_steps+=w.envelope_steps;
+            p.envelope_batches+=w.envelope_batches;
+            p.max_reduced_unknowns=p.max_reduced_unknowns.max(w.max_reduced_unknowns);
             p.radau_fallbacks += w.radau_fallbacks;
             p.newton_iterations += w.newton_iterations;
             p.newton_trials += w.newton_trials;

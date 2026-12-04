@@ -11,7 +11,8 @@ use em_protocol::{
 };
 use std::collections::{HashMap, HashSet};
 
-const MAGIC: u32 = 0x50534d45; // EMSP identifies a circuit snapshot.
+const MAGIC: u32 = u32::from_le_bytes(*b"EMCK");
+const LEGACY_MAGIC: u32 = u32::from_le_bytes(*b"EMSP");
 
 impl CircuitSession {
     pub fn revision(&self) -> Revision {
@@ -22,7 +23,6 @@ impl CircuitSession {
     pub fn snapshot(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u32(MAGIC);
-        w.string(em_protocol::MOD_VERSION);
         w.revision(self.revision);
         w.f64(self.max_step_seconds);
         w.f64(self.suggested_step);
@@ -156,8 +156,10 @@ fn close_with_tolerance(actual: f64, expected: f64, scale: f64, absolute: f64) -
 
 fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     let mut r = Reader::new(bytes)?;
-    if r.u32()? != MAGIC || r.string()? != em_protocol::MOD_VERSION {
-        return Err("Snapshot format or mod metadata mismatch".into());
+    match r.u32()? {
+        MAGIC => {}
+        LEGACY_MAGIC => { r.string()?; }
+        _ => return Err("Unknown snapshot format".into()),
     }
     let revision = r.revision()?;
     let max_step_seconds = r.f64()?;
@@ -258,6 +260,8 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             26 => 805,
             31 | 32 => 3,
             33 => 807,
+            34 => 2,
+            35 => 1,
             27 => 1,
             28 => 3,
             11 | 12 => 4,
@@ -563,6 +567,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     };
     r.finish()?;
     let accepted = AcceptedState {
+        envelope: None,
         time_seconds,
         energy,
         measurements,

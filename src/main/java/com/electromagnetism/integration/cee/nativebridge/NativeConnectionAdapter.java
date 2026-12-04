@@ -20,7 +20,6 @@ final class NativeConnectionAdapter implements NativeDeviceAdapter {
         var infrastructure=context.infrastructure();
         var panels=context.panels();
         var devicesByBranch=context.devicesByBranch();
-        var nodesByPosition=context.nodesByPosition();
         var descriptors=context.descriptors();
         var branches=context.branches();
         var ports=context.ports();
@@ -37,7 +36,7 @@ final class NativeConnectionAdapter implements NativeDeviceAdapter {
                 || device instanceof com.george_vi.electroenergetics.content.bundled_wire.BundledWireTerminationDevice
                 || device instanceof com.george_vi.electroenergetics.foundation.base.TemporaryDevice) {
             // Declare a separate port for each node ID. Only explicit branches connect terminals.
-            var terminals=nodesByPosition.getOrDefault(device.pos,List.of()).stream()
+            var terminals=infrastructure.getNodesAt(device.pos).stream().map(data -> data.node)
                     .sorted(Comparator.comparingInt(InWorldNode::id)).toList();
             var declared=new ArrayList<PortId>();
             for(var node:terminals) {var port=new PortId(id,node.id());declared.add(port);ports.put(node,port);}

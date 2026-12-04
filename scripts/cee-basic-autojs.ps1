@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][string]$Script,
-    [ValidateSet('layout','benchmark','observe','setup','connect','open','close','discharge','charge','start','start-three-phase','stop','input-low','input-high','input-normal','load-light','load-heavy','load-normal','wiper-low','wiper-high','meter-reset','signal-low','signal-high','core-down','core-up','core-unity','transformer-unity','transformer-rated','verify-machines')][string]$Action = 'observe',
+    [ValidateSet('layout','benchmark','observe','setup','connect','wired','wireless','forward','reverse','amplify','bias-off','rc-long','rc-normal','rx-off','rx-on','mute','open','close','discharge','charge','start','start-three-phase','stop','input-low','input-high','input-normal','load-light','load-heavy','load-normal','wiper-low','wiper-high','meter-reset','signal-low','signal-high','core-down','core-up','core-unity','transformer-unity','transformer-rated','verify-machines')][string]$Action = 'observe',
     [ValidateSet('components','loads','bench')][string]$Fixture = 'components',
     [ValidateCount(3,3)][int[]]$Origin,
     [ValidateRange(1,65535)][int]$Port = 25585,

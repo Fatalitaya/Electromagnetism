@@ -12,6 +12,14 @@ pub(super) struct Key(Vec<u64>);
 
 impl Key {
     pub(super) fn new(branches: &[DcBranch], layout: &Layout) -> Self {
+        Self::build(branches,layout,false)
+    }
+
+    pub(super) fn matrix(branches: &[DcBranch], layout:&Layout) -> Self {
+        Self::build(branches,layout,true)
+    }
+
+    fn build(branches:&[DcBranch],layout:&Layout,rhs_independent:bool)->Self {
         // Identical devices can use full coordinates in a small independent
         // island and compact coordinates in a coupled solve.
         let mut words = vec![layout.series.as_ref().map_or(layout.size, |p| p.kept.len()) as u64];
@@ -19,6 +27,7 @@ impl Key {
         for (branch, rows) in branches.iter().zip(&layout.mappings) {
             // The Newton stamp for audio has the same coefficients for every sample block.
             let (kind, parameters) = match &branch.element {
+                Element::DcVoltageSource {..} if rhs_independent => (2,vec![]),
                 Element::Windings(model) => (11, model.parameters()),
                 Element::Audio(audio) => (24, vec![audio.ohms]),
                 Element::RadioTransmitter {

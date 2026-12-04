@@ -41,11 +41,13 @@ public class AcMotorBlockEntity extends GeneratingKineticBlockEntity implements 
                 / ModConfigs.server().nativeTorquePerBaseStress.getF());
         float nextRpm = (float) rpm;
         boolean speedChanged = nextRpm != generatedRpm;
+        var metrics=com.electromagnetism.integration.cee.nativebridge.CircuitMetrics.of(level);
+        metrics.torque(torqueNewtonMetres);
         if (!speedChanged && stressCapacity == nextCapacity) return;
         stressCapacity = nextCapacity;
         generatedRpm = nextRpm;
-        if (speedChanged) updateGeneratedRotation();
-        if (hasNetwork()) notifyStressCapacityChange(calculateAddedStressCapacity());
+        if (speedChanged) {updateGeneratedRotation();metrics.rotationUpdated();}
+        if (hasNetwork()) {notifyStressCapacityChange(calculateAddedStressCapacity());metrics.capacityUpdated();}
         sendData();
     }
 

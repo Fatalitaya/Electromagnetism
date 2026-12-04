@@ -6,7 +6,7 @@ use std::f64::consts::{PI, TAU};
 
 mod mixed;
 mod wave;
-use wave::Power;
+use wave::{PhaseWindow, Power};
 
 struct BranchWave {
     local: Vec<Phasor>,
@@ -190,7 +190,8 @@ impl Response {
                 power.add(Power::product(pair[0].minus(local[1]), pair[1]));
             }
             // Copper losses are homogeneous quadratic functions of terminal values.
-            let loss_at = |phase| {
+            let loss_at = |angle: f64| {
+                let phase = angle.sin_cos();
                 b.element
                     .evaluate(&local.iter().map(|v| v.at(phase)).collect::<Vec<_>>(), 0.)
                     .map(|e| e.dissipated_watts)
@@ -226,7 +227,7 @@ impl Response {
     fn ready(&self, circuit: &TransientCircuit) -> bool {
         let state = &circuit.accepted;
 
-        let phase = self.direction * state.source_phases[&circuit.branches[self.source].clock_id()];
+        let phase = (self.direction * state.source_phases[&circuit.branches[self.source].clock_id()]).sin_cos();
         self.waves
             .iter()
             .zip(&state.operating_point.branches)
@@ -254,23 +255,22 @@ impl Response {
         let dt = end - old.time_seconds;
         let a = self.direction * old.source_phases[&c.branches[self.source].clock_id()];
         let b = a + self.omega * dt;
-        if !(b > a && b - a <= TAU) {
+        if !(b > a && b - a <= 64.0*TAU) {
             return Ok(None);
         }
+        let window = PhaseWindow::new(a, b);
         const SLICES_PER_CYCLE: usize = 32;
         let slices = ((b - a) * SLICES_PER_CYCLE as f64 / TAU).ceil().max(1.) as usize;
         let phase_step = (b - a) / slices as f64;
         let slice_seconds = dt / slices as f64;
-        // The trial spans at most one cycle, so the grid has at most 33 endpoints.
-        let mut grid = [(0.0, 0.0); SLICES_PER_CYCLE + 1];
-        let grid = &mut grid[..=slices];
+        let mut grid = vec![(0.0, 0.0);slices+1];
         for (j, endpoint) in grid.iter_mut().enumerate() {
             let phase = a + phase_step * j as f64;
             *endpoint = (phase.cos(), phase.sin());
         }
 
         let mut candidate = old.clone();
-        let mut x: Vec<_> = self.values.iter().map(|p| p.at(b)).collect();
+        let mut x: Vec<_> = self.values.iter().map(|p| p.at(window.end_fundamental)).collect();
         for (i, (branch, w)) in c.branches.iter().zip(&self.waves).enumerate() {
             checkpoint().await;
             let old_point = &old.operating_point.branches[i];
@@ -279,7 +279,7 @@ impl Response {
             let square = Power::product(v, v);
             if let Element::Regulator(m) = branch.element {
                 let prev = old_point.local_values[5];
-                let detector = square.filtered(prev, a, b, self.omega, m.seconds);
+                let detector = square.filtered(prev, &window, self.omega, m.seconds);
                 let gain = |d: f64| m.gain(d).0;
                 let change = -(-dt / m.seconds).exp_m1();
                 let low = prev * (1. - change);
@@ -294,8 +294,8 @@ impl Response {
             } else {
                 w.power
             };
-            let (absorbed, returned) = observed.positive_negative(a, b, self.omega);
-            let mut loss = w.loss.integral(a, b, self.omega).max(0.);
+            let (absorbed, returned) = observed.positive_negative(&window, self.omega);
+            let mut loss = w.loss.integral(&window, self.omega).max(0.);
             if let Some((m, row)) = branch.element.thermal_node() {
                 if m.coefficient_per_kelvin != 0. {
                     return Ok(None);
@@ -310,23 +310,23 @@ impl Response {
                 }
                 let temp =
                     w.power
-                        .filtered(prev * conductance, a, b, self.omega, capacity / conductance)
+                        .filtered(prev * conductance, &window, self.omega, capacity / conductance)
                         / conductance;
                 if !temp.is_finite() || temp < 0. {
                     return Ok(None);
                 }
                 x[c.layout.mappings[i][row].unwrap()] = temp;
-                loss = (w.power.integral(a, b, self.omega) - capacity * (temp - prev)).max(0.);
+                loss = (w.power.integral(&window, self.omega) - capacity * (temp - prev)).max(0.);
             }
             let m = &mut candidate.measurements.branches[i];
-            m.voltage_seconds += v.integral(a, b, self.omega);
-            m.current_seconds += current.integral(a, b, self.omega);
-            m.voltage_squared_seconds += square.integral(a, b, self.omega).max(0.);
+            m.voltage_seconds += v.integral(&window, self.omega);
+            m.current_seconds += current.integral(&window, self.omega);
+            m.voltage_squared_seconds += square.integral(&window, self.omega).max(0.);
             m.current_squared_seconds += Power::product(current, current)
-                .integral(a, b, self.omega)
+                .integral(&window, self.omega)
                 .max(0.);
-            m.peak_voltage = m.peak_voltage.max(v.window_peak(a, b));
-            m.peak_current = m.peak_current.max(current.window_peak(a, b));
+            m.peak_voltage = m.peak_voltage.max(v.window_peak(&window));
+            m.peak_current = m.peak_current.max(current.window_peak(&window));
             m.absorbed_joules += absorbed;
             m.returned_joules += returned;
             m.dissipated_joules += loss;
@@ -378,6 +378,19 @@ impl Response {
             return Ok(None);
         }
         candidate.energy.numerical_damping_joules += drift.max(0.);
+        if !candidate.sampler.channels.is_empty() {
+            let voltage=|port|c.layout.rows[&port].map_or(Phasor::default(),|r|self.values[r]);
+            let mut signals=Vec::with_capacity(candidate.sampler.channels.len());
+            for probe in &candidate.sampler.channels {
+                let wave=voltage(probe.channel.positive).minus(voltage(probe.channel.negative));
+                let initial=crate::observation::waveform::probe(&probe.channel,&old.operating_point)?;
+                if (wave.at(window.start_fundamental)-initial).abs()>0.01+0.01*initial.abs() {
+                    return Ok(None);
+                }
+                signals.push((wave.real,wave.imaginary));
+            }
+            candidate.sampler.harmonic_interval(old.time_seconds,end,a,self.omega,&signals).await?;
+        }
         candidate.time_seconds = end;
         candidate
             .source_phases
@@ -436,7 +449,6 @@ impl TransientCircuit {
     ) -> Result<Option<Trial>, SolveError> {
         let disabled = if !self.game_interval { Some("outside-game-interval") }
             else if !accuracy.gameplay() { Some("accuracy") }
-            else if !self.accepted.sampler.channels.is_empty() { Some("sampler") }
             else if self.layout.size > 256 { Some("dimension") }
             else { None };
         if let Some(reason) = disabled {
@@ -465,7 +477,7 @@ impl TransientCircuit {
                     super::super::progress::harmonic_trial();
                     return Ok(Some(trial));
                 }
-                if let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await {
+                if self.accepted.sampler.channels.is_empty() && let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await {
                     super::super::progress::mixed_interval();
                     return Ok(Some(trial));
                 }

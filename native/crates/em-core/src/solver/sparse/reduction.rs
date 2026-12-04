@@ -11,9 +11,11 @@ struct Pivot {
     updates: Vec<(usize, f64)>,
 }
 
-pub(super) struct Reduced {
+pub(crate) struct Reduced {
     matrix: Matrix,
     kept: Vec<usize>,
+    boundary_factors: std::sync::Mutex<Option<(Matrix,std::sync::Arc<FactorCache>)>>,
+    inverse: Vec<usize>,
     blocks: Vec<Vec<usize>>,
     work: usize,
     pivots: Vec<Pivot>,
@@ -21,7 +23,17 @@ pub(super) struct Reduced {
 
 impl Reduced {
     pub(super) async fn compile(original: &Matrix, symbolic: &Symbolic) -> Result<Option<Self>, SolveError> {
-        if symbolic.pivots.is_empty() && symbolic.contacts.is_empty() { return Ok(None); }
+        Self::compile_inner(original, symbolic, None).await
+    }
+
+    pub(super) async fn compile_stage(original: &Matrix, symbolic: &Symbolic, changing: &[usize])
+        -> Result<Option<Self>, SolveError> {
+        Self::compile_inner(original, symbolic, Some(changing)).await
+    }
+
+    async fn compile_inner(original: &Matrix, symbolic: &Symbolic, changing: Option<&[usize]>)
+        -> Result<Option<Self>, SolveError> {
+        if changing.is_none() && symbolic.pivots.is_empty() && symbolic.contacts.is_empty() { return Ok(None); }
         let n = original.rows.len();
         let mut matrix = original.clone();
         let mut columns = ColumnRows::new(n);
@@ -35,7 +47,10 @@ impl Reduced {
         let mut retained_entries = 0usize;
         let pairs = symbolic.pivots.iter().copied()
             .chain(symbolic.contacts.iter().map(|&current| (current, current)));
-        for (node, current) in pairs {
+        let diagonals = symbolic.order.iter().copied().map(|i| (i, i));
+        for (node, current) in pairs.chain(diagonals.filter(|_| changing.is_some())) {
+            if removed[node] || removed[current] || changing.is_some_and(|rows|
+                rows.binary_search(&node).is_ok() || rows.binary_search(&current).is_ok()) { continue; }
             checkpoint().await;
             // Verify that KCL determines current and the constitutive row determines voltage.
             // Storage initialization may change these constraints.
@@ -67,6 +82,7 @@ impl Reduced {
                         if matrix.entries > previous { columns.insert(col, target); }
                         if matrix.entries < previous { columns.remove(col, target); }
                     }
+                    if changing.is_some() && matrix.entries > original.entries { return Ok(None); }
                     updates.push((target, factor));
                 }
                 retained_entries += tail.0.len() + updates.len();
@@ -87,17 +103,62 @@ impl Reduced {
                 reduced.add_solver(i, inverse[col], value)?;
             }
         }
+        if changing.is_some() && reduced.entries.saturating_mul(n)>original.entries.saturating_mul(kept.len()) {
+            return Ok(None);
+        }
         let blocks = symbolic.blocks.iter().filter_map(|block| {
             let indices: Vec<_> = block.iter().map(|&i| inverse[symbolic.order[i]])
                 .filter(|&i| i != usize::MAX).collect();
             (!indices.is_empty()).then_some(indices)
         }).collect();
-        Ok(Some(Self { matrix: reduced, kept, blocks, work, pivots }))
+        Ok(Some(Self { matrix: reduced, kept, inverse, boundary_factors:Default::default(), blocks, work, pivots }))
     }
 
     pub(super) async fn solve(&self, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>)
         -> Result<Option<Vec<f64>>, SolveError>
     {
+        self.solve_with(&self.matrix, original, rhs, cache).await
+    }
+
+    pub(crate) async fn solve_stage(
+        &self,
+        fixed: &Matrix,
+        jacobian: &Matrix,
+        changing: &[usize],
+        rhs: &[f64],
+    ) -> Result<Option<Vec<f64>>, SolveError> {
+        crate::solver::progress::matrix_size(fixed.rows.len(), jacobian.entries);
+        let mut boundary = self.matrix.clone();
+        for &row in changing {
+            // Only entries with both indices on the boundary can depend on the iterate.
+            for (&col, &v) in jacobian.rows[row].iter() {
+                let delta = v - fixed.rows[row].get(&col).copied().unwrap_or(0.0);
+                if delta != 0.0 {
+                    boundary.add_solver(self.inverse[row], self.inverse[col], delta)?;
+                }
+            }
+            for (&col, &v) in fixed.rows[row].iter() {
+                if jacobian.rows[row].get(&col).is_none() {
+                    boundary.add_solver(self.inverse[row], self.inverse[col], -v)?;
+                }
+            }
+        }
+        let factors = {
+            let mut cached = self.boundary_factors.lock().unwrap();
+            if cached
+                .as_ref()
+                .is_none_or(|(matrix, _)| matrix != &boundary)
+            {
+                *cached = Some((boundary.clone(), std::sync::Arc::default()));
+            }
+            cached.as_ref().unwrap().1.clone()
+        };
+        self.solve_with(&boundary, jacobian, rhs, Some(&factors))
+            .await
+    }
+
+    async fn solve_with(&self, matrix: &Matrix, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>)
+        -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() { return Err(crate::solver::permanent("Invalid series system dimension")); }
         let mut b = rhs.to_vec();
         for pivot in &self.pivots {
@@ -105,9 +166,10 @@ impl Reduced {
             let source = b[pivot.row];
             for &(row, factor) in &pivot.updates { b[row] -= factor * source; }
         }
+        crate::solver::progress::reduced_dimension(self.kept.len());
         let condensed_rhs: Vec<_> = self.kept.iter().map(|&i| b[i]).collect();
         crate::solver::progress::linear_solve();
-        let solved = match self.matrix.solve_blocks(&condensed_rhs, MAX_ENTRIES, self.work, &self.blocks, cache, true).await {
+        let solved = match matrix.solve_blocks(&condensed_rhs, MAX_ENTRIES, self.work, &self.blocks, cache, true).await {
             Ok(values) => values,
             Err(_) => return Ok(None),
         };

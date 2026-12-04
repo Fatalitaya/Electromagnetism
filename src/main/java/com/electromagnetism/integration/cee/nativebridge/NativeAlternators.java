@@ -149,7 +149,7 @@ public final class NativeAlternators {
             for(UUID phase:assembly.phases()){var value=readings.get(phase);if(value==null){valid=false;break;}torque+=value.torqueNewtonMetres().orElse(0);}
             for(UUID member:assembly.members()) {
                 Long position=historical.recipients().positions().get(new DeviceId(member,0));if(position==null)continue;
-                if(sd.level.getBlockEntity(net.minecraft.core.BlockPos.of(position)) instanceof AlternatorRotorBlockEntity rotor
+                if(sd.level.isLoaded(net.minecraft.core.BlockPos.of(position)) && sd.level.getBlockEntity(net.minecraft.core.BlockPos.of(position)) instanceof AlternatorRotorBlockEntity rotor
                         && ((NativeRotorBoundary)rotor).electromagnetism$rotorIdentity().equals(member)) {
                     lastRotors.add(rotor);((NativeRotorBoundary)rotor).electromagnetism$torque(torque/assembly.members().size(),valid);
                 }
@@ -165,7 +165,8 @@ public final class NativeAlternators {
                 var id=new DeviceId(member,0);Long position=before.recipients().positions().get(id);
                 if(position==null)continue;
                 var pos=net.minecraft.core.BlockPos.of(position);
-                boolean changed=revoked || !sd.level.isLoaded(pos) || !Objects.equals(before.recipients().mechanicalNetworks().get(id),after.recipients().mechanicalNetworks().get(id));
+                if(!sd.level.isLoaded(pos))continue;
+                boolean changed=revoked || !Objects.equals(before.recipients().mechanicalNetworks().get(id),after.recipients().mechanicalNetworks().get(id));
                 if(sd.level.getBlockEntity(pos) instanceof NativeRotorBoundary rotor && rotor.electromagnetism$rotorIdentity().equals(member) && changed)rotor.electromagnetism$torque(0,false);
             }
         }

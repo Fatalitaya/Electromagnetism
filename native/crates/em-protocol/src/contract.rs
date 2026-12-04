@@ -126,8 +126,12 @@ pub struct Accepted {
     pub work: AdvanceWork,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadingSource { Branch, TerminalDifference }
+
 #[derive(Clone, Debug)]
 pub struct Reading {
+    pub source: ReadingSource,
     pub branch: Id,
     pub window_start: f64,
     pub window_end: f64,
@@ -202,11 +206,29 @@ pub struct Waveform {
     pub dropped_samples: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelPurpose { Waveform, TerminalDifference }
+
+impl ChannelPurpose {
+    pub fn decode(tag: u32) -> Result<Self, String> {
+        match tag {
+            0 => Ok(Self::Waveform),
+            1 => Ok(Self::TerminalDifference),
+            _ => Err("Unknown channel purpose".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaveformChannel {
+    pub purpose: ChannelPurpose,
     pub channel: Id,
     pub positive: PortId,
     pub negative: PortId,
+}
+
+impl WaveformChannel {
+    pub fn voltmeter(&self) -> bool { self.purpose == ChannelPurpose::TerminalDifference }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,7 +244,6 @@ pub struct WaveformSubscription {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub revision: Revision,
-    pub mod_version: String,
     pub accepted_time: f64,
     pub payload: Vec<u8>,
 }

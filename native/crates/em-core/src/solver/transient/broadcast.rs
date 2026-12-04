@@ -3,6 +3,7 @@ use crate::model::broadcast::{Role, Station};
 
 #[derive(Default)]
 pub(crate) struct Routes {
+    pub(super) carrier: std::sync::OnceLock<Option<f64>>,
     response: std::sync::OnceLock<Response>,
     receivers: Vec<(usize, Vec<(usize, f64)>)>,
 }
@@ -39,6 +40,7 @@ impl Routes {
         }
         let index = |i: usize| new[&previous[i].id].0;
         Some(Self {
+            carrier: Default::default(),
             response: Default::default(),
             receivers: self
                 .receivers
@@ -127,12 +129,17 @@ impl Routes {
             }
         }
         Self {
+            carrier: Default::default(),
             response: Default::default(),
             receivers: targets
                 .into_iter()
                 .map(|(i, _, paths)| (i, paths))
                 .collect(),
         }
+    }
+
+    pub(super) fn coupled_receivers(&self) -> impl Iterator<Item=(usize,usize)> + '_ {
+        self.receivers.iter().flat_map(|(rx,paths)|paths.iter().map(move |(tx,_)|(*tx,*rx)))
     }
 
     pub(super) fn drives(
@@ -387,7 +394,7 @@ impl TransientCircuit {
                         }
                         return self
                             .trial_seed(None)
-                            .refine_local(next, accuracy, false)
+                            .refine_local(next, accuracy, false,false)
                             .await;
                     }
                 }

@@ -64,7 +64,7 @@ final class FaultDomainMigration {
         if(boundaryFailure==null)faults.recovered();
     }
 
-    private boolean migrate(List<Domain> sources,List<Set<DeviceId>> destinations) {
+    boolean migrate(List<Domain> sources,List<Set<DeviceId>> destinations) {
         if(sources.isEmpty()) {
             // A newly disconnected circuit has no accepted state to inherit from another domain.
             var empty=new SimulationCoordinator.Frame(List.of(),List.of(),List.of(),RemovalDisposition.EXPORT_STORED_ENERGY);

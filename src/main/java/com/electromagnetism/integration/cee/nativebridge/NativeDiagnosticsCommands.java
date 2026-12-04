@@ -30,7 +30,7 @@ public final class NativeDiagnosticsCommands {
                             var status=access.electromagnetism$nativeStatus();
                             source.sendSuccess(()->Component.literal(status.status()+": "+status.reason()),false);
                             access.electromagnetism$nativeProgress().ifPresent(p->source.sendSuccess(()->Component.literal(
-                                    "Tick "+p.tick()+" "+p.domains()),false));return 1;
+                                    "Tick "+p.tick()+" captureNanos="+p.captureNanos()+" captureToDeliveryNanos="+p.captureToDeliveryNanos()+" "+p.domains()+" "+CircuitMetrics.of(source.getLevel()).snapshot()),false));return 1;
                         }))
                         .then(Commands.literal("resume_missing_inputs").executes(context->{
                             context.getSource().sendSuccess(()->Component.literal("Electrical inputs are retried on the next world tick."),false);

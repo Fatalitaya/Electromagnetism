@@ -4,7 +4,6 @@ use em_protocol::wire::{self, Writer};
 fn bounded_arbitrary_bytes_never_panic_and_truncated_headers_reject() {
     let mut w = Writer::default();
     w.u32(wire::MAGIC);
-    w.string(em_protocol::MOD_VERSION);
     w.u32(0);
     w.u64(0);
     assert!(wire::decode(&w.0).is_ok());

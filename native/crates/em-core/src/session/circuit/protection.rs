@@ -50,8 +50,7 @@ impl CircuitSession {
         Ok(())
     }
 
-    /// After the world confirms destruction, remove the thermal bodies and settle their remaining
-    /// heat atomically. Failed algebraic reconstruction preserves events and accepted state.
+    /// Commit the electrical transition for the event branches at the accepted boundary.
     pub fn acknowledge_events(
         &mut self,
         revision: Revision,
@@ -70,8 +69,30 @@ impl CircuitSession {
         ids: Vec<Id>,
         destroyed: Vec<Id>,
     ) -> Result<(), Diagnostic> {
+        self.settle_protection(revision, accepted_time, ids, destroyed, true)
+    }
+
+    /// Settle disconnected branches atomically. Physical delivery receipts belong to the world.
+    pub fn commit_protection(
+        &mut self,
+        revision: Revision,
+        accepted_time: f64,
+        ids: Vec<Id>,
+        destroyed: Vec<Id>,
+    ) -> Result<(), Diagnostic> {
+        self.settle_protection(revision, accepted_time, ids, destroyed, false)
+    }
+
+    fn settle_protection(
+        &mut self,
+        revision: Revision,
+        accepted_time: f64,
+        ids: Vec<Id>,
+        destroyed: Vec<Id>,
+        include_damage_targets: bool,
+    ) -> Result<(), Diagnostic> {
         if self.event_cached.as_ref()
-            == Some(&(revision, accepted_time, ids.clone(), destroyed.clone()))
+            == Some(&(include_damage_targets, revision, accepted_time, ids.clone(), destroyed.clone()))
         {
             return Ok(());
         }
@@ -90,7 +111,7 @@ impl CircuitSession {
         let mut removed = self
             .pending_events
             .iter()
-            .filter(|e| e.action == 0)
+            .filter(|e| include_damage_targets && e.action == 0)
             .map(|e| e.branch)
             .collect::<std::collections::HashSet<_>>();
         let mut explicit = std::collections::HashSet::new();
@@ -160,7 +181,7 @@ impl CircuitSession {
         self.parameter_cached = None;
         self.topology_cached = None;
         self.subscription_cached = None;
-        self.event_cached = Some((revision, accepted_time, ids, destroyed));
+        self.event_cached = Some((include_damage_targets, revision, accepted_time, ids, destroyed));
         self.suggested_step = self.max_step_seconds;
         Ok(())
     }

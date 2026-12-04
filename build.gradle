@@ -160,7 +160,7 @@ def cargoCommand = providers.environmentVariable('CARGO').orElse('cargo')
 def nativeBuild = tasks.register('buildNative', Exec) {
     workingDir 'native'
     commandLine cargoCommand.get(), 'build', '--release', '--locked', '-p', 'em-ffi'
-    inputs.files(fileTree('native') { include '**/*.rs', '**/Cargo.toml', 'Cargo.lock'; exclude 'target/**' }, 'gradle.properties')
+    inputs.files(fileTree('native') { include '**/*.rs', '**/Cargo.toml', 'Cargo.lock'; exclude 'target/**' })
     outputs.file 'native/target/release/electromagnetism_native.dll'
 }
 tasks.named('processResources') {
@@ -195,7 +195,6 @@ verificationTasks.each { taskName, entryPoint ->
         javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
         mainClass = entryPoint
         classpath = sourceSets.verification.runtimeClasspath
-        systemProperty 'electromagnetism.modVersion', mod_version
         systemProperty 'electromagnetism.nativeLibrary', file('native/target/release/electromagnetism_native.dll').absolutePath
         if (taskName == 'verifyPackagedNativeBridge') {
             dependsOn tasks.named('jar')

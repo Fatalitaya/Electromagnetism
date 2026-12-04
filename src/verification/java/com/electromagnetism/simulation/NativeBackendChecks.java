@@ -82,15 +82,12 @@ public final class NativeBackendChecks {
         } finally {backend.destroy(id);}
     }
 
-    public static void run(Path library,String metadata) throws Exception {
-        try (var missing=JniSimulationBackend.library(library.resolveSibling("absent-native-backend.dll"),metadata)) {
+    public static void run(Path library) throws Exception {
+        try (var missing=JniSimulationBackend.library(library.resolveSibling("absent-native-backend.dll"))) {
             require(missing.availability().status()==Status.UNAVAILABLE,"Missing library was available");
             reject(missing::create);
         }
-        try (var mismatch=JniSimulationBackend.library(library,metadata+"-mismatch")) {
-            require(mismatch.availability().status()==Status.UNAVAILABLE,"Metadata mismatch was accepted");
-        }
-        try (var backend=JniSimulationBackend.library(library,metadata)) {
+        try (var backend=JniSimulationBackend.library(library)) {
             require(backend.availability().status()==Status.READY,"Typed JNI backend unavailable");
             wattmeter(backend);
             multiport(backend);
@@ -141,7 +138,7 @@ public final class NativeBackendChecks {
             Snapshot checkpoint=backend.snapshot(shortRequest.revision());
             backend.destroy(id);
             reject(() -> backend.readObservations(shortRequest.revision()));
-            Snapshot forged=new Snapshot(checkpoint.revision(),metadata,checkpoint.acceptedTime()+1,checkpoint.payload());
+            Snapshot forged=new Snapshot(checkpoint.revision(),checkpoint.acceptedTime()+1,checkpoint.payload());
             reject(() -> backend.restore(id,forged));
             backend.restore(id,checkpoint);
             require(Arrays.equals(checkpoint.payload(),backend.snapshot(checkpoint.revision()).payload()),"Typed restore changed state");
@@ -301,7 +298,7 @@ public final class NativeBackendChecks {
     private static double[] energy(Snapshot snapshot) {
         var envelope=new NativeWireCodec.Reader(snapshot.payload());envelope.integer();
         var inner=new NativeWireCodec.Reader(envelope.blob());envelope.finish();
-        inner.integer();inner.string();inner.revision();inner.number();inner.number();
+        inner.integer();inner.revision();inner.number();inner.number();
         if (inner.integer()==1) for(int i=0;i<7;i++) inner.number();
         inner.number();
         double[] values=new double[8];for(int i=0;i<values.length;i++) values[i]=inner.number();
