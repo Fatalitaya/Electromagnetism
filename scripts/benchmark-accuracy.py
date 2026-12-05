@@ -1,0 +1,139 @@
+"""Compare one accepted window from each capture with a converged full-transient reference."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "native/crates/em-core/examples/fixtures"
+BINARY = ROOT / "native/target/release/examples" / ("scale_benchmark.exe" if os.name == "nt" else "scale_benchmark")
+
+# Absolute floor in the field's units, then relative allowance against the reference.
+LIMITS = {
+    "start": (1e-10, 0), "end": (1e-7, 0), "time": (1e-7, 0),
+    "mean_V": (.01, .01), "rms_V": (.01, .01), "end_V": (.01, .01), "peak_V": (.01, .05),
+    "mean_A": (1e-6, .01), "rms_A": (1e-6, .01), "end_A": (1e-6, .01), "peak_A": (1e-6, .05),
+    "power_W": (1e-5, .01), "torque_Nm": (4e-6, .01), "temperature_K": (.01, 1e-5),
+    "absorbed_J": (1e-9, .01), "returned_J": (1e-9, .01),
+    "dissipated_J": (1e-9, .01), "stored_J": (1e-9, .01),
+}
+EVENT_FIELDS = {"time", "temperature_K", "stored_J"}
+READING_FIELDS = LIMITS.keys() - {"start", "end", "time", "stored_J"}
+
+
+def observations(output):
+    values = {}
+    window = None
+    readings = events = 0
+    for line in output.splitlines():
+        row = json.loads(line)
+        if "window" in row:
+            outcome = row.pop("window")
+            if window is not None or outcome not in ("complete", "protection_event"):
+                raise ValueError("invalid or duplicate window")
+            window = outcome
+            key, fields = ("window", outcome), {"start", "end"}
+        elif "event" in row:
+            key, fields = ("event", row.pop("event")), EVENT_FIELDS
+            events += 1
+        else:
+            key, fields = ("reading", row.pop("reading")), READING_FIELDS
+            readings += 1
+        if row.keys() != fields:
+            raise ValueError(f"{key}: unexpected or missing fields {row.keys() ^ fields}")
+        for field, value in row.items():
+            index = (*key, field)
+            optional = key[0] == "reading" and field in ("torque_Nm", "temperature_K")
+            if index in values or not (optional and value is None or
+                    type(value) in (float, int) and math.isfinite(value)):
+                raise ValueError(f"duplicate or invalid {index}: {value}")
+            values[index] = value
+    if window is None or (window == "protection_event") != bool(events):
+        raise ValueError("incomplete window or inconsistent protection events")
+    duration = values["window", window, "end"] - values["window", window, "start"]
+    if duration < 0 or (duration == 0 and not events) or (duration > 0 and not readings):
+        raise ValueError("missing accepted interval or readings")
+    return values
+
+
+def difference(reference, actual):
+    if reference.keys() != actual.keys():
+        key = min(reference.keys() ^ actual.keys())
+        return math.inf, f"{key} missing from {'actual' if key in reference else 'reference'}"
+    worst = (0.0, "identical")
+    for key, expected in reference.items():
+        value = actual[key]
+        if value == expected:
+            continue
+        if expected is None or value is None:
+            return math.inf, f"{key} reference={expected} actual={value}"
+        floor, relative = LIMITS[key[-1]]
+        delta = abs(value - expected)
+        ratio = delta / (floor + relative * abs(expected))
+        if ratio > worst[0]:
+            worst = ratio, f"{key} reference={expected:.10g} actual={value:.10g} abs_error={delta:.6g}"
+    return worst
+
+
+def replay(binary, fixture, env, timeout):
+    output = subprocess.check_output([binary, "--accuracy-result", fixture], env=env, text=True, timeout=timeout)
+    return observations(output)
+
+
+def check(args, fixture, env):
+    previous = None
+    stable = 0
+    for level in range(args.max_level + 1):
+        settings = dict(env, EM_GAME_REFERENCE="1", EM_RADAU="1", EM_REPLAY_REFINEMENT=str(level))
+        reference = replay(args.reference_binary or args.binary, fixture, settings, args.timeout)
+        if previous is not None:
+            ratio, detail = difference(reference, previous)
+            stable = stable + 1 if ratio < .1 else 0
+            print(f"{fixture.name} reference level={level} tolerance_multiple={ratio:.6g} {detail}", flush=True)
+            if stable == 2:
+                break
+        previous = reference
+    else:
+        raise ValueError("reference did not converge")
+    actual = replay(args.binary, fixture, env, args.timeout)
+    ratio, detail = difference(reference, actual)
+    print(f"{fixture.name} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
+    return ratio <= 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: all checked-in .bin and .tick files)")
+    parser.add_argument("--binary", type=Path, default=BINARY, help="candidate benchmark executable")
+    parser.add_argument("--reference-binary", type=Path, help="reference executable (default: candidate in full-transient mode)")
+    parser.add_argument("--max-level", type=int, default=6, help="last reference refinement level")
+    parser.add_argument("--timeout", type=float, default=300, help="maximum seconds per replay")
+    args = parser.parse_args()
+    if args.max_level < 2 or not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("require max-level >= 2 and a finite positive timeout")
+    for name in ("binary", "reference_binary"):
+        path = getattr(args, name)
+        if path is not None:
+            if not path.is_file():
+                parser.error(f"missing executable: {path}")
+            setattr(args, name, path.resolve())
+    fixtures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick"))
+    if not fixtures:
+        parser.error("no benchmark fixtures found")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EM_")}
+    passed = 0
+    for fixture in fixtures:
+        try:
+            passed += check(args, fixture, env)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"{fixture.name} ERROR {error}", file=sys.stderr, flush=True)
+    print(f"{passed}/{len(fixtures)} fixtures passed")
+    return int(passed != len(fixtures))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

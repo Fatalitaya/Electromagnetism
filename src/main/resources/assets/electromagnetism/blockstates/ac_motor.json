@@ -1,28 +1,54 @@
 {
   "variants": {
-    "facing=down": {
+    "facing=down,roll=false": {
       "model": "electroenergetics:block/red_electric_motor",
       "x": 180
     },
-    "facing=east": {
+    "facing=down,roll=true": {
+      "model": "electroenergetics:block/red_electric_motor_roll",
+      "x": 180
+    },
+    "facing=east,roll=false": {
       "model": "electroenergetics:block/red_electric_motor",
       "x": 90,
       "y": 90
     },
-    "facing=north": {
+    "facing=east,roll=true": {
+      "model": "electroenergetics:block/red_electric_motor_roll",
+      "x": 90,
+      "y": 90
+    },
+    "facing=north,roll=false": {
       "model": "electroenergetics:block/red_electric_motor",
       "x": 90
     },
-    "facing=south": {
+    "facing=north,roll=true": {
+      "model": "electroenergetics:block/red_electric_motor_roll",
+      "x": 90
+    },
+    "facing=south,roll=false": {
       "model": "electroenergetics:block/red_electric_motor",
       "x": 90,
       "y": 180
     },
-    "facing=up": {
+    "facing=south,roll=true": {
+      "model": "electroenergetics:block/red_electric_motor_roll",
+      "x": 90,
+      "y": 180
+    },
+    "facing=up,roll=false": {
       "model": "electroenergetics:block/red_electric_motor"
     },
-    "facing=west": {
+    "facing=up,roll=true": {
+      "model": "electroenergetics:block/red_electric_motor_roll"
+    },
+    "facing=west,roll=false": {
       "model": "electroenergetics:block/red_electric_motor",
+      "x": 90,
+      "y": 270
+    },
+    "facing=west,roll=true": {
+      "model": "electroenergetics:block/red_electric_motor_roll",
       "x": 90,
       "y": 270
     }

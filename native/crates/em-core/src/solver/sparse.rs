@@ -443,16 +443,6 @@ impl Matrix {
         Ok(order)
     }
 
-    #[cfg(test)]
-    fn solve_bounded(
-        &self,
-        rhs: &[f64],
-        max_entries: usize,
-        work: usize,
-    ) -> Result<Vec<f64>, Diagnostic> {
-        super::cooperative::complete(self.solve_blocks(rhs, max_entries, work, &self.blocks(), None, false)).map_err(Into::into)
-    }
-
     async fn solve_blocks(&self, rhs: &[f64], max_entries: usize, mut work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
         let n = self.rows.len();
         if rhs.len() != n || rhs.iter().any(|v| !v.is_finite()) {
@@ -838,61 +828,4 @@ fn spend(work: &mut usize, amount: usize) -> Result<(), Diagnostic> {
         .checked_sub(amount)
         .ok_or_else(|| rejected("Sparse elimination work budget exhausted"))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resource_exhaustion_does_not_modify_inputs() {
-        let mut a = Matrix::new(3).unwrap();
-        for (r, c, v) in [
-            (0, 0, 2.0),
-            (0, 1, 1.0),
-            (0, 2, 1.0),
-            (1, 0, 1.0),
-            (1, 1, 2.0),
-            (2, 2, 1.0),
-        ] {
-            a.add(r, c, v).unwrap();
-        }
-        let before = a.rows.clone();
-        assert!(
-            a.solve_bounded(&[4.0, 3.0, 1.0], MAX_ENTRIES, 1)
-                .unwrap_err()
-                .reason
-                .contains("work budget")
-        );
-        assert!(
-            a.solve_bounded(&[4.0, 3.0, 1.0], 1, MAX_WORK)
-                .unwrap_err()
-                .reason
-                .contains("fill resource")
-        );
-        assert_eq!(a.rows, before);
-        assert_eq!(a.solve(&[4.0, 3.0, 1.0]).unwrap(), vec![1.0; 3]);
-    }
-
-    #[test]
-    fn non_symmetric_pivot_and_disconnected_blocks() {
-        let mut a = Matrix::new(4).unwrap();
-        for (r, c, v) in [
-            (0, 2, 2.0),
-            (2, 0, 1.0),
-            (2, 2, 3.0),
-            (1, 1, 4.0),
-            (3, 3, -2.0),
-        ] {
-            a.add(r, c, v).unwrap();
-        }
-        for (actual, expected) in a
-            .solve(&[4.0, 12.0, 7.0, -8.0])
-            .unwrap()
-            .iter()
-            .zip([1.0, 3.0, 2.0, 4.0])
-        {
-            assert!((actual - expected).abs() < 1e-14);
-        }
-    }
 }

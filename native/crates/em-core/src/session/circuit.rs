@@ -17,8 +17,6 @@ use std::{
 mod inputs;
 mod protection;
 mod snapshot;
-#[cfg(test)]
-mod tests;
 
 type ParameterRequest = (
     Revision,

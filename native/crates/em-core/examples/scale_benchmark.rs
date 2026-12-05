@@ -603,10 +603,110 @@ fn main() {
     em_core::solver::with_helper(helper, benchmark)
 }
 
+// Emit only physical observations for the external accuracy benchmark.
+fn accuracy_result(session: &CircuitSession, result: &Accepted) {
+    let observations = session.observations(result.revision).expect("accepted observations");
+    let outcome = interval_outcome(result, observations.events.len());
+    println!(r#"{{"window":"{outcome}","start":{},"end":{}}}"#, result.start, result.end);
+    for r in observations.readings {
+        let [hi, lo] = r.branch.0;
+        let source = r.source;
+        let torque = r.torque_newton_metres.map_or_else(|| "null".into(), |v| v.to_string());
+        let temperature = r.temperature_kelvin.map_or_else(|| "null".into(), |v| v.to_string());
+        println!(concat!(r#"{{"reading":"{}/{}/{}","mean_V":{},"rms_V":{},"peak_V":{},"end_V":{},"#,
+            r#""mean_A":{},"rms_A":{},"peak_A":{},"end_A":{},"power_W":{},"#,
+            r#""absorbed_J":{},"returned_J":{},"dissipated_J":{},"torque_Nm":{},"temperature_K":{}}}"#),
+            hi, lo, match source {
+                em_protocol::contract::ReadingSource::Branch => "branch",
+                em_protocol::contract::ReadingSource::TerminalDifference => "terminal",
+            }, r.mean_voltage, r.rms_voltage, r.peak_voltage, r.end_voltage,
+            r.mean_current, r.rms_current, r.peak_current, r.end_current, r.active_power,
+            r.absorbed_energy, r.returned_energy, r.dissipated_energy, torque, temperature);
+    }
+    for event in observations.events {
+        let [hi, lo] = event.branch.0;
+        println!(r#"{{"event":"{hi}/{lo}/{}","time":{},"temperature_K":{},"stored_J":{}}}"#,
+            event.action, event.time, event.temperature_kelvin, event.stored_joules);
+    }
+}
+
+fn refinement_level() -> u32 {
+    std::env::var("EM_REPLAY_REFINEMENT").map_or(0, |s| s.parse().expect("reference refinement level"))
+}
+
+fn replay_tick_file(path: &std::path::Path, results_only: bool) {
+    let bytes = std::fs::read(path).expect("read tick capture");
+    let (length, payload) = bytes.split_at_checked(8).expect("tick capture header");
+    let (snapshot, request) = payload.split_at_checked(u64::from_le_bytes(length.try_into().unwrap()) as usize)
+        .expect("complete accepted snapshot");
+    let refined;
+    let snapshot = if results_only && refinement_level() > 0 {
+        refined = CircuitSession::replay_snapshot(snapshot, refinement_level()).expect("refined capture").snapshot();
+        &refined[..]
+    } else { snapshot };
+    let initial_residual = CircuitSession::from_snapshot(snapshot).expect("accepted snapshot")
+        .accepted().energy.balance_residual_joules();
+    let clock = Instant::now();
+    let mut tick = electromagnetism_native::bridge::replay_tick(snapshot, request).expect("apply recorded edits");
+    let cancelled = AtomicBool::new(false);
+    for slice in 1.. {
+        let result = em_core::solver::profile_advance(|| tick.poll(&cancelled)).expect("poll captured transaction");
+        if !results_only {
+            let (accepted, pending) = tick.progress();
+            let trial = pending.map_or_else(|| "null".into(), |(a,b)| format!("[{a},{b}]"));
+            let p = &tick.profile;
+            println!(r#"{{"accepted_time":{accepted},"pending_trial":{trial},"resumed_trials":{},"harmonic_trials":{},"slice":{slice},"elapsed_ms":{},"factor_us":{},"assembly_us":{},"substitution_us":{},"newton_iterations":{},"unknowns":{},"factorizations":{},"localization_us":{}}}"#,
+                p.resumed_trials,p.harmonic_trials,clock.elapsed().as_secs_f64()*1000.0,p.factor_us,p.assembly_us,p.substitution_us,
+                p.newton_iterations,p.max_unknowns,p.factorizations,p.localization_us);
+        }
+        if let Some(result) = result {
+            check_replay_result(&result);
+            let session = tick.into_candidate();
+            if results_only {
+                accuracy_result(&session, &result);
+                return;
+            }
+            let outcome = interval_outcome(&result, session.pending_events().len());
+            let residual_change = session.accepted().energy.balance_residual_joules() - initial_residual;
+            println!(r#"{{"outcome":"{outcome}","energy_residual_change_joules":{residual_change},"seconds":{},"accepted_steps":{},"rejected_steps":{},{}}}"#,
+                result.end-result.start,result.work.accepted_steps,result.work.rejected_steps,replay_details(&session));
+            break;
+        }
+    }
+}
+
 fn benchmark() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     let mode_name=mode.as_deref().and_then(|s|s.to_str());
+    if mode_name == Some("--scenario-suite") {
+        em_core::model::catalog::initialize();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/fixtures");
+        for fixture in [
+            "train-power-loss.tick",
+            "three-phase-running-rail-open.tick",
+            "three-phase-running-rail-restore.tick",
+            "three-phase-motor-phase-open.tick",
+            "three-phase-loaded-motor.bin",
+            "three-phase-motor-4hz-steady.bin",
+            "three-phase-shared-feeder.bin",
+            "three-phase-running-rail.bin",
+            "three-phase-bridge-open.bin",
+            "three-phase-bridge-loaded.bin",
+            "three-phase-bridge-pretrip.bin",
+            "plant-560.0s.bin",
+            "plant-560.1s.bin",
+        ] {
+            println!(r#"{{"fixture":"{fixture}"}}"#);
+            let path = fixtures.join(fixture);
+            if fixture.ends_with(".tick") {
+                replay_tick_file(&path, false);
+            } else {
+                replay_snapshots(std::iter::once(path.into_os_string()));
+            }
+        }
+        return;
+    }
     if matches!(mode_name,Some("--broadcast" | "--broadcast-game" | "--broadcast-game-no-scope" | "--broadcast-no-scope")) {
         broadcast::run(args.next().map_or(8000.0, |v| v.to_str().unwrap().parse().unwrap()),
             args.next().map_or(1, |v| v.to_str().unwrap().parse().unwrap()),
@@ -647,41 +747,24 @@ fn benchmark() {
     }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--replay-tick")) {
         em_core::model::catalog::initialize();
-        let bytes = std::fs::read(args.next().expect("capture.tick")).expect("read tick capture");
-        let (length, payload) = bytes.split_at_checked(8).expect("tick capture header");
-        let (snapshot, request) = payload.split_at_checked(u64::from_le_bytes(length.try_into().unwrap()) as usize)
-            .expect("complete accepted snapshot");
-        let initial_residual = CircuitSession::from_snapshot(snapshot).expect("accepted snapshot")
-            .accepted().energy.balance_residual_joules();
-        let clock = Instant::now();
-        let mut tick = electromagnetism_native::bridge::replay_tick(snapshot, request).expect("apply recorded edits");
-        let cancelled = AtomicBool::new(false);
-        for slice in 1.. {
-            let result = em_core::solver::profile_advance(|| tick.poll(&cancelled)).expect("poll captured transaction");
-            let (accepted, pending) = tick.progress();
-            let trial = pending.map_or_else(|| "null".into(), |(a,b)| format!("[{a},{b}]"));
-            let p = &tick.profile;
-            println!(r#"{{"accepted_time":{accepted},"pending_trial":{trial},"resumed_trials":{},"harmonic_trials":{},"slice":{slice},"elapsed_ms":{},"factor_us":{},"assembly_us":{},"substitution_us":{},"newton_iterations":{},"unknowns":{},"factorizations":{},"localization_us":{}}}"#,
-                p.resumed_trials,p.harmonic_trials,clock.elapsed().as_secs_f64()*1000.0,p.factor_us,p.assembly_us,p.substitution_us,
-                p.newton_iterations,p.max_unknowns,p.factorizations,p.localization_us);
-            if let Some(result) = result {
-                check_replay_result(&result);
-                let session = tick.into_candidate();
-                let outcome = interval_outcome(&result, session.pending_events().len());
-                let residual_change = session.accepted().energy.balance_residual_joules() - initial_residual;
-                println!(r#"{{"outcome":"{outcome}","energy_residual_change_joules":{residual_change},"seconds":{},"accepted_steps":{},"rejected_steps":{},{}}}"#,
-                    result.end-result.start,result.work.accepted_steps,result.work.rejected_steps,replay_details(&session));
-                break;
-            }
-        }
+        replay_tick_file(std::path::Path::new(&args.next().expect("capture.tick")), false);
         return;
     }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--replay")) {
+    let results_only = mode_name == Some("--accuracy-result");
+    if results_only || mode_name == Some("--replay") {
         let path = args.next().expect("accepted snapshot");
+        if results_only {
+            em_core::model::catalog::initialize();
+            let fixture = std::path::Path::new(&path);
+            if fixture.extension().is_some_and(|ext| ext == "tick") {
+                replay_tick_file(fixture, true);
+                return;
+            }
+        }
         let ticks = args
             .next()
-            .map_or(4, |s| s.to_str().unwrap().parse::<usize>().unwrap());
-        let level = std::env::var("EM_REPLAY_REFINEMENT").map_or(0, |s| s.parse().expect("reference refinement level"));
+            .map_or(if results_only { 1 } else { 4 }, |s| s.to_str().unwrap().parse::<usize>().unwrap());
+        let level = refinement_level();
         let bytes = std::fs::read(path).expect("accepted snapshot");
         let mut session = if level == 0 { CircuitSession::from_snapshot(&bytes) } else {
             CircuitSession::replay_snapshot(&bytes, level)
@@ -734,6 +817,10 @@ fn benchmark() {
             };
             check_replay_result(&result);
             session = continuation.into_candidate();
+            if results_only {
+                accuracy_result(&session, &result);
+                return;
+            }
             let ms = clock.elapsed().as_secs_f64() * 1000.0;
             let events = session.pending_events();
             if interval_outcome(&result, events.len()) == "protection_event" {

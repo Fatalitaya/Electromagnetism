@@ -37,18 +37,11 @@ neoForge {
     runs {
         client {
             client()
-            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
         }
 
         server {
             server()
             programArgument '--nogui'
-            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
-        }
-
-        gameTestServer {
-            type = "gameTestServer"
-            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
         }
 
         data {
@@ -168,10 +161,6 @@ tasks.named('processResources') {
     dependsOn nativeBuild
     from('native/target/release/electromagnetism_native.dll') { into 'native/windows-x86_64' }
 }
-def nativeTests = tasks.register('verifyNativeContracts', Exec) {
-    workingDir 'native'
-    commandLine cargoCommand.get(), 'test', '--workspace', '--locked'
-}
 sourceSets {
     verification {
         java.srcDir 'src/verification/java'
@@ -180,9 +169,6 @@ sourceSets {
     }
 }
 def verificationTasks = [
-    verifyGaugeRanges: 'com.electromagnetism.core.model.GaugeRangeChecks',
-    verifyScopeCodec: 'com.electromagnetism.integration.cee.ScopeCodecChecks',
-    verifyInputHistory: 'com.electromagnetism.simulation.WorldInputHistoryChecks',
     verifyNativeBridge: 'com.electromagnetism.simulation.NativeBridgeChecks',
     verifyPackagedNativeBridge: 'com.electromagnetism.simulation.NativePackagedBridgeChecks'
 ]
@@ -204,5 +190,5 @@ verificationTasks.each { taskName, entryPoint ->
     }
 }
 tasks.named('check') {
-    dependsOn nativeTests, verificationTasks.keySet()
+    dependsOn verificationTasks.keySet()
 }

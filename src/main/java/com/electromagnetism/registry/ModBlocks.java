@@ -14,6 +14,7 @@ import com.electromagnetism.content.lighting.fixture.LightFixtureBlock;
 import com.electromagnetism.content.thermal.heater.HeatingCoilBlock;
 import com.electromagnetism.content.electrical.switching.ReversingSwitchBlock;
 import com.george_vi.electroenergetics.CEETags;
+import com.george_vi.electroenergetics.content.electric_motor.ElectricMotorBlock;
 import com.george_vi.electroenergetics.foundation.base.DirectionalRolledDeviceBlock;
 import com.simibubi.create.AllTags;
 import com.simibubi.create.content.decoration.encasing.CasingBlock;
@@ -224,7 +225,14 @@ public class ModBlocks {
         return REGISTRATE.block(name, properties -> new AcMotorBlock(properties, threePhase))
                 .initialProperties(SharedProperties::softMetal)
                 .properties(p -> p.mapColor(MapColor.COLOR_RED).noOcclusion())
-                .blockstate((c, p) -> p.directionalBlock(c.getEntry(), p.models().getExistingFile(blockModel)))
+                .blockstate((c, p) -> p.getVariantBuilder(c.getEntry()).forAllStatesExcept(state -> {
+                    Direction facing = state.getValue(AcMotorBlock.FACING);
+                    var model = state.getValue(ElectricMotorBlock.ROLL) ? blockModel.withSuffix("_roll") : blockModel;
+                    return ConfiguredModel.builder().modelFile(p.models().getExistingFile(model))
+                            .rotationX(facing == Direction.UP ? 0 : facing == Direction.DOWN ? 180 : 90)
+                            .rotationY(facing.getAxis().isVertical() ? 0 : ((int) facing.toYRot() + 180) % 360)
+                            .build();
+                }, AcMotorBlock.LOGGED_STATE))
                 .transform(pickaxeOnly())
                 .item()
                 .model((c, p) -> p.withExistingParent(c.getName(), itemModel))

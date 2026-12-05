@@ -4,8 +4,8 @@
 
 - `src/main/java/com/electromagnetism/`: NeoForge mod code, device implementations, client UI, CEE integration, and simulation coordination.
 - `src/main/resources/`: assets, translations, data, and mixin configuration; `src/main/templates/` contains mod metadata templates.
-- `src/verification/java/`: executable Java verification classes, generally named `*Checks`.
-- `native/`: Rust workspace containing `em-core` (models and solvers), `em-protocol` (contracts and wire encoding), and `em-ffi` (JNI/native bridge). Integration tests live in each crate’s `tests/` directory.
+- `src/verification/java/`: long-term JNI bridge, backend and packaged-library checks.
+- `native/`: Rust workspace containing `em-core` (models and solvers), `em-protocol` (contracts and wire encoding), and `em-ffi` (JNI/native bridge).
 - `docs/`: architecture and audit material. Recheck audit claims against current code.
 
 ## Build, Test, and Development Commands
@@ -15,10 +15,9 @@ Run builds only when the user requests a build. Otherwise make the requested sou
 Use JDK 21 and a Rust toolchain supporting edition 2024. Set `JAVA_HOME` as needed; put Cargo on `PATH` or set `CARGO` to its executable path. Native packaging currently targets Windows x86-64 DLLs.
 
 - `./gradlew.bat build`: build the mod and run checks.
-- `./gradlew.bat check`: run Rust contracts and Java verification, including JNI and packaged-library checks.
+- `./gradlew.bat check`: run the JNI bridge and packaged-library checks.
 - `./gradlew.bat runClient` / `runServer`: launch the development client or server.
 - `./gradlew.bat runData`: generate resources under `src/generated/resources/`.
-- From `native/`, run `cargo test --workspace --locked` for all Rust tests, or `cargo test -p em-core --test core_contracts` for model contracts.
 
 ## Coding Style & Naming Conventions
 
@@ -34,7 +33,13 @@ Do not add new tests. Delete existing tests that conflict with these requirement
 
 Keep reusable AutoJS scenes and benchmark inputs in the repository. Keep one-off probes, transcripts, profiles and per-run acceptance records out of the source tree. Clean up temporary scripts and measurement outputs when the task ends. Retain a run report only when the user requests it. Preserve game saves and reusable benchmark fixtures during cleanup.
 
-For the component and machine scenes, run `scripts/cee-basic-autojs.ps1` with `-Script cee-devices-scene.js` or `-Script cee-machines-scene.js`. Start with `-Action observe` for an existing scene. For a new scene, choose an empty loaded site, run `setup`, then `connect` on a later tick and observe after each change. The creative plant benchmark runs through `scripts/cee-creative-power-plant.py`. Standalone Rust scale measurements use `native/crates/em-core/examples/scale_benchmark.rs`.
+For the component and machine scenes, run `scripts/cee-basic-autojs.ps1` with `-Script cee-devices-scene.js` or `-Script cee-machines-scene.js`. Start with `-Action observe` for an existing scene. For a new scene, choose an empty loaded site, run `setup`, then `connect` on a later tick and observe after each change. The creative plant benchmark runs through `scripts/cee-creative-power-plant.py`.
+
+Run multiple game workloads in PowerShell, for example `./scripts/cee-benchmark.ps1 -Scenario plant,half-wave-short,full-wave,machines,radio,train-conventional,train-power-loss -RadioOrigin 200,-59,8 -ConventionalTrainId $plainTrain -ElectricTrainId $electricTrain`. Select only the desired scenarios. Prepare and start the machine fixture first. Choose an empty loaded site or an existing radio fixture for the radio origin. Use assembled trains on level track. Accelerate the conventional train from rest during its sampling window. For power loss, begin with overhead traction and no onboard source, disconnect at rest after the initial powered sample, then accelerate with Create controls. Each scenario emits its measurements and a failure stops the run.
+
+For standalone native measurements, run `cargo run --release --locked -p em-core --example scale_benchmark -- --scenario-suite` from `native/`. The suite replays the checked-in train, rail contact, motor, rectifier and plant captures in order. Each fixture name precedes its measurements. Tick captures replay recorded edits through completion. Snapshot fixtures request one 50 ms window. Use `--replay-tick` or `--replay` for an individual capture.
+
+For result accuracy, use a release `scale_benchmark` executable built with `--accuracy-result` support. Build it when requested with `cargo build --release --locked -p em-core --example scale_benchmark` from `native/`. From the repository root run `python scripts/benchmark-accuracy.py` for all captures, or append paths such as `native/crates/em-core/examples/fixtures/train-power-loss.tick`. Use `--reference-binary PATH` to compare against a separately built benchmark implementing the same output format. The runner replays one accepted window from identical inputs, enables the full transient reference path, and quarters its six numerical tolerances at each refinement. It requires two consecutive changes below 10% of each observable's error allowance. The candidate uses its default solver settings. Physical quantities use absolute floors plus a relative allowance listed in the script. Window boundaries and protection event times use absolute seconds. Missing observations, changed event identities, unconverged references, and out-of-tolerance results fail the run. This benchmark measures numerical agreement between solvers sharing a physical model.
 
 ## Commit & Pull Request Guidelines
 

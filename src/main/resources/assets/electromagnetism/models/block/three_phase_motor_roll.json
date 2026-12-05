@@ -1,0 +1,7 @@
+{
+  "parent": "electromagnetism:block/three_phase_motor",
+  "transform": {
+    "rotation": { "y": 90 },
+    "origin": "center"
+  }
+}
