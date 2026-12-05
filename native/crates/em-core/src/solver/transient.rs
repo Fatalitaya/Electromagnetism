@@ -32,6 +32,7 @@ pub struct TransientCircuit {
     pub(crate) game_interval: bool,
     pub(crate) linear_plan: std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<linear_storage::Plan>>>>,
     pub(crate) newton_plan: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::newton::StepPlan>>>,
+    pub(crate) qualification: harmonic::Qualification,
     pub(crate) harmonic: std::sync::Arc<std::sync::OnceLock<Option<harmonic::Plan>>>,
     pub(crate) plans: std::sync::Arc<std::sync::OnceLock<islands::Plans>>,
 }
@@ -249,11 +250,13 @@ impl TransientCircuit {
             game_interval: false,
             broadcast: Default::default(),
             harmonic: Default::default(),
+            qualification: Default::default(),
             linear_plan: Default::default(),
             newton_plan: Default::default(),
             plans: Default::default(),
             layout,
             accepted: AcceptedState {
+                integration_budget: Default::default(),
                 envelope: None,
                 time_seconds: time,
                 operating_point: point,
@@ -291,11 +294,13 @@ impl TransientCircuit {
             game_interval: self.game_interval,
             broadcast: self.broadcast.clone(),
             harmonic: self.harmonic.clone(),
+            qualification: self.qualification.clone(),
             linear_plan: self.linear_plan.clone(),
             newton_plan: self.newton_plan.clone(),
             plans: self.plans.clone(),
             layout: self.layout.clone(),
             accepted: AcceptedState {
+                integration_budget: seed.integration_budget.clone(),
                 envelope: seed.envelope.clone(),
                 time_seconds: seed.time_seconds,
                 operating_point: seed.operating_point.clone(),
@@ -552,13 +557,40 @@ impl TransientCircuit {
         if !candidate.accepted.energy.is_finite() {
             return Err(rejected("Non-finite circuit edit energy ledger"));
         }
+        // Rotor speed feeds back into the speed EMFs on the tick after startup.
+        // Keep measuring successive zero crossings across this mechanical update.
+        // A wiring or source change still starts a new observation history.
+        let mut resistance_changed = false;
+        let continuous_inputs = override_charge.is_none()
+            && self.branches.len() == candidate.branches.len()
+            && candidate.branches.iter().all(|next| {
+                self.layout.branch_indices.get(&next.id).is_some_and(|&index| {
+                    let old = &self.branches[index];
+                    if !old.ports().eq(next.ports()) { return false; }
+                    if matches!((&old.element, &next.element),
+                        (Element::Resistor { .. }, Element::Resistor { .. })) {
+                        resistance_changed |= old.element != next.element;
+                        return true;
+                    }
+                    old.element == next.element
+                        || matches!((&old.element, &next.element),
+                            (Element::FieldShaft { k: a, .. }, Element::FieldShaft { k: b, .. }) if a == b)
+                })
+            });
         for (i, branch) in candidate.branches.iter().enumerate() {
             if let Some(old) = self.layout.branch_indices.get(&branch.id).copied() {
                 candidate.accepted.measurements.branches[i] =
                     self.accepted.measurements.branches[old].clone();
                 // A boundary edit can change waveform and phase even when branch identity is
                 // retained.
-                candidate.accepted.measurements.branches[i].periodicity = Default::default();
+                // Axle position can change rail resistance on every tick. Retain measured
+                // zero crossings where the accepted terminal waveform remains continuous.
+                let previous = self.accepted.operating_point.branches[old].voltage;
+                let next = candidate.accepted.operating_point.branches[i].voltage;
+                if !continuous_inputs || resistance_changed
+                    && (next - previous).abs() > 1e-6 + 0.01 * next.abs().max(previous.abs()) {
+                    candidate.accepted.measurements.branches[i].periodicity = Default::default();
+                }
             }
         }
         candidate
@@ -751,7 +783,7 @@ impl TransientCircuit {
             self.prepare_sampled_relaxation().await?;
             if self.exact_relaxation_plan() { return self.island_or_coupled_trial(end, accuracy,world_tick).await; }
         }
-        if let Some(trial) = self.harmonic_trial(end, accuracy).await? { return Ok(trial); }
+        if let Some(trial) = self.harmonic_trial(end, accuracy, world_tick).await? { return Ok(trial); }
         let start = self.accepted.time_seconds;
         // Keep the tick's integration policy after protection rebuilds the circuit. At large
         // absolute times, account for clock resolution when enforcing the minimum step.
@@ -960,7 +992,7 @@ impl TransientCircuit {
             path.push(fine);
             left = right;
         }
-        Err(super::permanent("Accuracy cannot be met within bounded minimum-step refinement"))
+        Err(super::permanent(&super::progress::accuracy_failure("Accuracy cannot be met within bounded minimum-step refinement")))
     }
 
     // Compare the contribution of this interval even when both trajectories inherit
@@ -1592,6 +1624,7 @@ impl TransientCircuit {
         let mut sampler = accepted.sampler.candidate();
         if !dense { sampler.integrate_step(physical_seconds, sample, old, &point)?; }
         Ok(AcceptedState {
+            integration_budget: accepted.integration_budget.clone(),
             envelope: None,
             time_seconds: end,
             operating_point: point,
@@ -1610,6 +1643,7 @@ impl TransientCircuit {
     }
 
     pub(crate) fn commit_owned_candidate(&mut self, mut candidate: AcceptedState) {
+        self.qualify_harmonic_step(&candidate);
         candidate.sampler.aligned_time = None;
         candidate.sampler.commit_samples(&mut self.accepted.sampler);
         self.accepted = candidate;
@@ -1663,4 +1697,20 @@ pub(crate) fn evaluate_at_phase(
     } else {
         branch.element.evaluate(values, time)
     }
+}
+
+/// Compare representable endpoints when deciding whether another reduction is possible. Near t=1,
+/// adding 1e−12 can produce a step slightly larger than the floor.
+pub(crate) fn reduced_step(start: f64, end: f64, proposed: f64, minimum: f64) -> Option<f64> {
+    let next = proposed.max(minimum);
+    let next_end = start + next;
+    if next_end > start && next_end < end {
+        return Some(next);
+    }
+    // If a shorter duration rounds to the same rejected endpoint, try the preceding representable
+    // time and check the step floor.
+    let previous = end.next_down();
+    let previous_step = (previous - start).max(minimum);
+    (next.is_finite() && next_end == end && previous > start && start + previous_step < end)
+        .then_some(previous_step)
 }

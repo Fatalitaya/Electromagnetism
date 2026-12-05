@@ -28,6 +28,7 @@ final class WorldDeviceIndex {
     private final Set<SimulationProtocol.DeviceId> ambiguous = new HashSet<>();
     private final Set<BlockPos> kineticPositions = new LinkedHashSet<>();
     private List<SimulatedDevice> fixed = List.of(), sampled = List.of();
+    private List<SimulatedDevice> railDevices = List.of();
     private boolean autonomous;
 
     void synchronize(InfrastructureSavedData sd, CircuitChanges.Changes changes) {
@@ -51,6 +52,7 @@ final class WorldDeviceIndex {
             var id = identity.electromagnetism$nativeIdentity();
             if (owners.putIfAbsent(id,device)!=null) ambiguous.add(id);
         }
+        railDevices = registered.stream().filter(NativeRunningRails::usesTrack).toList();
         lights = registered.stream().filter(d -> d instanceof FactoryLightDevice).toList();
         collectors = loaded.stream().filter(d -> d instanceof PantographDevice
                 || d instanceof RailContactShoeDevice).toList();
@@ -103,6 +105,7 @@ final class WorldDeviceIndex {
     Map<SimulationProtocol.DeviceId,SimulatedDevice> owners() { return Collections.unmodifiableMap(owners); }
     List<SimulatedDevice> loaded() { return loaded; }
     List<SimulatedDevice> lights() { return lights; }
+    List<SimulatedDevice> railDevices() { return railDevices; }
     List<SimulatedDevice> collectors() { return collectors; }
     List<SimulatedDevice> commands() { return commands; }
     List<SimulatedDevice> microphones() { return microphones; }

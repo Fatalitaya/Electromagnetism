@@ -1,11 +1,13 @@
 //! Advance independent units to a common delivery or protection boundary.
 use super::*;
+use crate::solver::transient::reduced_step;
 
 impl TransientCircuit {
     pub(crate) fn multirate_ready(&self) -> bool {
         self.plans
             .get()
-            .is_some_and(|p| p.islands.len() > 1 && !p.islands.iter().all(|i| i.rc.is_some()))
+            .is_some_and(|p| !p.joint_trajectory && p.islands.len() > 1
+                && !p.islands.iter().all(|i| i.rc.is_some()))
     }
 
     pub(in crate::solver::transient) async fn prepare_game_units(&self) -> Result<(), SolveError> {
@@ -49,6 +51,9 @@ impl TransientCircuit {
                 next = next.min(seed.accepted.sampler.next_time());
             }
             let step = next - start;
+            // Adding the minimum duration to a nonzero world clock can round up.
+            // Compare endpoints so retrying at the floor cannot repeat the same trial.
+            let at_floor = next <= (start + accuracy.minimum_step).max(start.next_up());
             if step <= 0.0 {
                 return Err(crate::solver::permanent(
                     "Unrepresentable fault-domain unit step",
@@ -60,27 +65,22 @@ impl TransientCircuit {
                 seed.constant_trial(next).await
             } else if let Some(hz) = envelope {
                 seed.envelope_window(next, hz, accuracy).await
-            } else if step <= accuracy.minimum_step && next <= seed.accepted.sampler.next_time() {
+            } else if at_floor && next <= seed.accepted.sampler.next_time() {
                 seed.refine_step_floor(next, accuracy).await
             } else {
                 seed.refine_local(next, accuracy, false, true).await
             };
             let trial = match trial {
                 Ok(t) if t.error <= 1.0 => t,
-                Ok(_) | Err(SolveError::Subdivide(_)) if step > accuracy.minimum_step => {
-                    suggested = (0.5 * step).max(accuracy.minimum_step);
-                    continue;
+                Err(error) if !error.retryable() => return Err(error),
+                Ok(_) | Err(_) => {
+                    if !at_floor && let Some(shorter) = reduced_step(start, next, step * 0.5, accuracy.minimum_step) {
+                        suggested = shorter;
+                        continue;
+                    }
+                    let reason = crate::solver::progress::accuracy_failure("Unit cannot reduce the failed trial endpoint");
+                    return Err(crate::solver::permanent(&reason));
                 }
-                Err(e) if e.retryable() && step > accuracy.minimum_step => {
-                    suggested = (0.5 * step).max(accuracy.minimum_step);
-                    continue;
-                }
-                Ok(_) => {
-                    return Err(SolveError::Subdivide(crate::model::element::rejected(
-                        "Unit accuracy floor",
-                    )));
-                }
-                Err(e) => return Err(e),
             };
             let growth = if trial.error == 0.0 {
                 2.0

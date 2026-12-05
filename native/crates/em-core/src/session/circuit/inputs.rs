@@ -66,6 +66,7 @@ impl CircuitSession {
             // variable in the Newton plan. Materialized islands hold their own branch data.
             self.kernel.update_island_inputs(&updates);
             self.kernel.harmonic = Default::default();
+            self.kernel.qualification = Default::default();
             let branches = std::sync::Arc::make_mut(&mut self.kernel.branches);
             for (i, element) in updates { branches[i].element = element; }
         }

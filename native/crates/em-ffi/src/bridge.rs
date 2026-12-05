@@ -372,6 +372,8 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
                             return Err("Tick transaction overlaps committed physics".into());
                         }
                         let mut slot = entry.continuation.lock().map_err(|_| "Tick continuation quarantined")?;
+                        let first_slice = slot.is_none();
+                        let clock = std::time::Instant::now();
                         let mut continuation = if let Some((key, base, _)) = slot.as_ref() {
                             if key != bytes || *base != session.revision() {
                                 return Err("Tick continuation belongs to different inputs or revision".into());
@@ -382,28 +384,29 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
                                 && base==Some(previous_base) && revision.sequence<=previous_candidate.sequence {
                                 return Err("Expired candidate revision".into());
                             }
-                            let mut candidate=session.tick_candidate(start).map_err(|d| d.reason)?;
-                            for mut edit in edits {
-                                match &mut edit {
-                                    Command::ApplyTopology { accepted_time,.. } | Command::SetParameters { accepted_time,.. } => *accepted_time=start,
-                                    Command::SetInterval(input) => {
-                                        input.start=start;
-                                        input.end=start+seconds;
-                                        for value in &mut input.inputs {
-                                            if let em_protocol::contract::IntervalValue::Audio { start: audio_start,.. }=&mut value.value {
-                                                *audio_start=start-offset;
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                session_command(edit,&entry,&mut candidate)?;
+                            if revision.topology != session.revision().topology ||
+                                revision.parameters != session.revision().parameters {
+                                capture_tick(&session, bytes, "edit");
                             }
-                            let advance=em_protocol::contract::Advance {revision,accepted_start:start,
-                                requested_end:start+seconds,max_steps:i32::MAX as u32,budget_nanos:10_000_000};
-                            TickContinuation::new(candidate, advance)
+                            prepare_tick(&session, revision, start, offset, seconds, edits, &entry.cancelled)?
                         };
-                        let Some(result) = continuation.poll(&entry.cancelled).map_err(|d| d.reason)? else {
+                        static TICK_LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+                        let log = TICK_LOG.get_or_init(|| {
+                            let path = std::env::var_os("EM_NATIVE_TICK_LOG")?;
+                            std::fs::OpenOptions::new().create(true).append(true).open(path)
+                                .map(Mutex::new).map_err(|e| eprintln!("Opening native tick log: {e}")).ok()
+                        });
+                        let result = if log.is_some() {
+                            em_core::solver::profile_advance(|| continuation.poll(&entry.cancelled))
+                        } else { continuation.poll(&entry.cancelled) };
+                        if first_slice && (clock.elapsed().as_millis() >= 10 || result.is_err()) {
+                            capture_tick(&session, bytes, "slow");
+                        }
+                        if continuation.profile.slices == 100 {
+                            // The accepted session is still intact while its candidate is pending.
+                            capture_tick(&session, bytes, &format!("stalled-{world_tick}-{}", revision.sequence));
+                        }
+                        let Some(result) = result.map_err(|d| d.reason)? else {
                             *slot = Some((bytes.to_vec(), session.revision(), continuation));
                             w.u32(0);
                             return Ok(w.0);
@@ -413,8 +416,16 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
                             w.string("Tick cancelled");
                             return Ok(w.0);
                         }
+                        if let Some(log) = log {
+                            use std::io::Write;
+                            let record = format!("tick={world_tick} revision={revision:?} profile={:?} work={:?} status={:?}\n",
+                                continuation.profile, result.work, result.diagnostic.status);
+                            if let Ok(mut file) = log.lock() {
+                                let _ = file.write_all(record.as_bytes());
+                            }
+                        }
                         let candidate = continuation.into_candidate();
-                        if result.diagnostic.status!=Status::Ready && candidate.pending_events().is_empty() {
+                        if result.diagnostic.status == Status::Rejected || result.diagnostic.status!=Status::Ready && candidate.pending_events().is_empty() {
                             w.u32(if result.diagnostic.status==Status::Partial {3} else {2});
                             w.string(&result.diagnostic.reason);
                             return Ok(w.0);
@@ -436,7 +447,7 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
                         }
                         entry.continuation.lock().map_err(|_| "Tick continuation quarantined")?.take();
                     }
-                    return session_command(command,&entry,&mut session);
+                    return session_command(command,&entry.cancelled,&mut session);
                 }
                 _ => unreachable!("handled creation/info"),
             }
@@ -445,10 +456,63 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(w.0)
 }
 
-fn session_command(command: Command, entry: &Entry, session: &mut CircuitSession) -> Result<Vec<u8>,String> {
+// Each capture contains only the accepted electrical snapshot and one tick request.
+fn capture_tick(session: &CircuitSession, request: &[u8], kind: &str) {
+    use std::io::Write;
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("EM_TICK_CAPTURE_DIR").map(Into::into)) else { return; };
+    let id = session.revision().session.0;
+    let path = dir.join(format!("{:016x}-{:016x}-{kind}.tick", id[0], id[1]));
+    if path.exists() { return; }
+    let save = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create_new(&path)?;
+        let snapshot = session.snapshot();
+        file.write_all(&(snapshot.len() as u64).to_le_bytes())?;
+        file.write_all(&snapshot)?;
+        file.write_all(request)
+    };
+    if let Err(error) = save() { eprintln!("Tick capture {path:?}: {error}"); }
+}
+
+fn prepare_tick(session: &CircuitSession, revision: em_protocol::contract::Revision,
+    start: f64, offset: f64, seconds: f64, edits: Vec<Command>, cancelled: &AtomicBool,
+) -> Result<TickContinuation, String> {
+    let mut candidate=session.tick_candidate(start).map_err(|d| d.reason)?;
+    for mut edit in edits {
+        match &mut edit {
+            Command::ApplyTopology { accepted_time,.. } | Command::SetParameters { accepted_time,.. } => *accepted_time=start,
+            Command::SetInterval(input) => {
+                input.start=start;
+                input.end=start+seconds;
+                for value in &mut input.inputs {
+                    if let em_protocol::contract::IntervalValue::Audio { start: audio_start,.. }=&mut value.value {
+                        *audio_start=start-offset;
+                    }
+                }
+            }
+            _ => {}
+        }
+        session_command(edit,cancelled,&mut candidate)?;
+    }
+    let advance=em_protocol::contract::Advance {revision,accepted_start:start,
+        requested_end:start+seconds,max_steps:i32::MAX as u32,budget_nanos:10_000_000};
+    Ok(TickContinuation::new(candidate, advance))
+}
+
+/// Reconstruct the same candidate and ordered edits as the JNI tick dispatcher.
+pub fn replay_tick(snapshot: &[u8], request: &[u8]) -> Result<TickContinuation, String> {
+    let session = CircuitSession::from_snapshot(snapshot).map_err(|d| d.reason)?;
+    let Command::Tick { base, revision, world_tick, offset, seconds, edits, .. } =
+        wire::decode(request)?.command else { return Err("Expected a tick request".into()); };
+    if base.is_some_and(|r| r != session.revision()) { return Err("Replay base mismatch".into()); }
+    prepare_tick(&session, revision, world_tick as f64 * 0.05 + offset, offset, seconds,
+        edits, &AtomicBool::new(false))
+}
+
+fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut CircuitSession) -> Result<Vec<u8>,String> {
     let mut w=Writer::default();
     if let Command::SetInterval(input) = command {
-        if entry.cancelled.load(Ordering::Acquire) { return Err("Cancelled session".into()); }
+        if cancelled_flag.load(Ordering::Acquire) { return Err("Cancelled session".into()); }
         session.set_interval(input).map_err(|d| d.reason)?;
         return Ok(w.0);
     }
@@ -460,7 +524,7 @@ fn session_command(command: Command, entry: &Entry, session: &mut CircuitSession
         commit,
     } = command
     {
-        if entry.cancelled.load(Ordering::Acquire) {
+        if cancelled_flag.load(Ordering::Acquire) {
             return Err("Cancelled session".into());
         }
         w.u32(u32::from(
@@ -498,7 +562,7 @@ fn session_command(command: Command, entry: &Entry, session: &mut CircuitSession
         return Ok(w.0);
     }
     if let Command::SubscribeWaveforms(subscription) = command {
-        if entry.cancelled.load(Ordering::Acquire) {
+        if cancelled_flag.load(Ordering::Acquire) {
             return Err("Cancelled session cannot change subscriptions".into());
         }
         session
@@ -514,7 +578,7 @@ fn session_command(command: Command, entry: &Entry, session: &mut CircuitSession
         parameter_edit,
     } = command
     {
-        if entry.cancelled.load(Ordering::Acquire) {
+        if cancelled_flag.load(Ordering::Acquire) {
             return Err("Cancelled session cannot accept topology edits".into());
         }
         let branches = branches
@@ -558,7 +622,7 @@ fn session_command(command: Command, entry: &Entry, session: &mut CircuitSession
         changes,
     } = command
     {
-        if entry.cancelled.load(Ordering::Acquire) {
+        if cancelled_flag.load(Ordering::Acquire) {
             return Err("Cancelled session cannot accept parameter edits".into());
         }
         let changes = changes
@@ -600,7 +664,7 @@ fn session_command(command: Command, entry: &Entry, session: &mut CircuitSession
     if matches!(command, Command::Snapshot) {
         let snapshot = session.snapshot();
         w.u32((snapshot.len() + 8) as u32);
-        w.u32(u32::from(entry.cancelled.load(Ordering::Acquire)));
+        w.u32(u32::from(cancelled_flag.load(Ordering::Acquire)));
         w.u32(snapshot.len() as u32);
         w.0.extend(snapshot);
         return Ok(w.0);
@@ -618,12 +682,12 @@ fn session_command(command: Command, entry: &Entry, session: &mut CircuitSession
         session.restore(&snapshot).map_err(|d| d.reason)?;
         session.retain_adaptive_step_limit(runtime_step_limit);
         // Preserve concurrent cancellation across snapshot restoration.
-        entry.cancelled.fetch_or(cancelled, Ordering::AcqRel);
+        cancelled_flag.fetch_or(cancelled, Ordering::AcqRel);
         return Ok(w.0);
     }
     if let Command::Advance(advance) = command {
         let result = session
-            .advance(advance, &entry.cancelled)
+            .advance(advance, cancelled_flag)
             .map_err(|d| d.reason)?;
         write_accepted(&mut w, &result);
     }

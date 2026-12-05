@@ -12,6 +12,7 @@ import net.minecraft.world.level.block.state.BlockState;
 public class AcMotorBlockEntity extends GeneratingKineticBlockEntity implements CeeMechanicalSource {
     private float generatedRpm;
     private float stressCapacity;
+    private boolean reconcileLoadedRotation;
 
     public AcMotorBlockEntity(BlockEntityType<?> type, BlockPos pos, BlockState state) {
         super(type, pos, state);
@@ -40,12 +41,13 @@ public class AcMotorBlockEntity extends GeneratingKineticBlockEntity implements 
         float nextCapacity = (float) Math.max(0, torqueNewtonMetres * Math.signum(rpm)
                 / ModConfigs.server().nativeTorquePerBaseStress.getF());
         float nextRpm = (float) rpm;
-        boolean speedChanged = nextRpm != generatedRpm;
+        boolean speedChanged = nextRpm != generatedRpm || reconcileLoadedRotation;
         var metrics=com.electromagnetism.integration.cee.nativebridge.CircuitMetrics.of(level);
         metrics.torque(torqueNewtonMetres);
         if (!speedChanged && stressCapacity == nextCapacity) return;
         stressCapacity = nextCapacity;
         generatedRpm = nextRpm;
+        reconcileLoadedRotation = false;
         if (speedChanged) {updateGeneratedRotation();metrics.rotationUpdated();}
         if (hasNetwork()) {notifyStressCapacityChange(calculateAddedStressCapacity());metrics.capacityUpdated();}
         sendData();
@@ -65,6 +67,8 @@ public class AcMotorBlockEntity extends GeneratingKineticBlockEntity implements 
         super.read(tag, registries, clientPacket);
         generatedRpm = clientPacket ? tag.getFloat("GeneratedRpm") : 0;
         stressCapacity = clientPacket ? tag.getFloat("MotorCapacity") : 0;
-        if (!clientPacket) reActivateSource = true;
+        // Create restores the shaft and its neighbours together. Reconcile the restored
+        // mechanical network when the server delivers or revokes electrical drive.
+        if (!clientPacket) reconcileLoadedRotation = true;
     }
 }

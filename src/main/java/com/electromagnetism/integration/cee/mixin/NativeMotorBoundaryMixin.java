@@ -32,9 +32,14 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
     @Inject(method="getGeneratedSpeed",at=@At("HEAD"),cancellable=true)
     private void electromagnetism$speed(CallbackInfoReturnable<Float> cir){
         float rpm=0;
-        if(electromagnetism$available && Math.abs(electromagnetism$volts)>1e-6 && generatedSpeed!=null) {
+        // An open spinning winding still has back EMF. It can only drive Create while
+        // accepting electrical power and developing torque in the requested direction.
+        if(electromagnetism$available && electromagnetism$watts > 1e-9
+                && electromagnetism$torque * Math.signum(electromagnetism$volts) > 0 && generatedSpeed!=null) {
             double free=electromagnetism$volts/ModConfigs.server().nativeMotorTorqueConstant.getF()*60/(2*Math.PI);
-            rpm=(float)Math.copySign(Math.min(Math.abs(generatedSpeed.getValue()),Math.abs(free)),free);
+            // Leave up to 1/16 rpm below ideal no-load speed for motoring current.
+            double driveLimit = Math.max(0, Math.abs(free) - Math.min(1.0 / 16, Math.abs(free) * 0.01));
+            rpm=(float)Math.copySign(Math.min(Math.abs(generatedSpeed.getValue()),driveLimit),free);
         }
         cir.setReturnValue(rpm);
     }

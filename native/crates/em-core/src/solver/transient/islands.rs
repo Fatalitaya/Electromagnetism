@@ -41,7 +41,8 @@ impl Island {
         self.indices.iter().zip(&other.indices).all(|(&a, &b)| {
             let left = &state.operating_point.branches[a];
             let right = &state.operating_point.branches[b];
-            left.local_values == right.local_values
+            state.integration_budget.credits().get(a) == state.integration_budget.credits().get(b)
+                && left.local_values == right.local_values
                 && left.voltage == right.voltage && left.current == right.current
                 && left.absorbed_watts == right.absorbed_watts && left.observed_watts == right.observed_watts
                 && left.stored_joules == right.stored_joules && left.dissipated_watts == right.dissipated_watts
@@ -49,6 +50,14 @@ impl Island {
         }) && self.ports.iter().zip(&other.ports).all(|(p, q)|
             state.operating_point.voltages[p] == state.operating_point.voltages[q])
             && self.clocks.iter().zip(&other.clocks).all(|(a, b)| state.source_phases.get(a) == state.source_phases.get(b))
+    }
+
+    fn copy_budget(&self, state: &AcceptedState, candidate: &mut AcceptedState) {
+        if state.integration_budget.credits().is_empty() { return; }
+        let credits = candidate.integration_budget.branch_credits(candidate.operating_point.branches.len());
+        for (&target, &credit) in self.indices.iter().zip(state.integration_budget.credits().iter()) {
+            credits[target] = credit;
+        }
     }
 
     fn copy_trajectory(&self, source: &Self, state: &AcceptedState, candidate: &mut AcceptedState) {
@@ -273,10 +282,12 @@ impl TransientCircuit {
             game_interval: false,
             broadcast: Default::default(),
             harmonic: Default::default(),
+            qualification: Default::default(),
             linear_plan: island.linear_plan.clone(),
             newton_plan: island.newton_plan.clone(),
             plans: Default::default(),
             accepted: AcceptedState {
+                integration_budget: before.integration_budget.subset(&island.indices),
                 envelope: None,
                 time_seconds: before.time_seconds,
                 operating_point: point,
@@ -404,8 +415,10 @@ impl TransientCircuit {
             }) {
                 checkpoint().await;
                 other.copy_trajectory(island, &state, &mut candidate);
+                other.copy_budget(&state, &mut candidate);
                 accumulate(&mut candidate, &state);
             }
+            island.copy_budget(&state, &mut candidate);
             candidate
                 .operating_point
                 .voltages

@@ -16,8 +16,13 @@ public abstract class NativeTrainBoundaryMixin implements NativeTrainBoundary {
         var server=net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
         if(server!=null)electromagnetism$impulse.expire(server.getTickCount());
     }
-    @Unique private boolean electromagnetism$isElectric(){
+    @Unique private boolean electromagnetism$usingElectricTraction(){
         var train=(Train)(Object)this;
+        electromagnetism$expire();
+        double direction=train.targetSpeed==0?train.speed:train.targetSpeed;
+        // CEE supplements Create propulsion when powered. A fitted but unpowered
+        // motor must leave the ordinary train's fuel, acceleration and controls usable.
+        if(!electromagnetism$impulse.drives(direction))return false;
         return com.simibubi.create.Create.RAILWAYS.trains.get(train.id)==train
                 && train.carriages.stream().anyMatch(c->((com.george_vi.electroenergetics.mixin_interfaces.IPantographList)c).electroEnergetics$hasElectricMotor());
     }
@@ -25,8 +30,7 @@ public abstract class NativeTrainBoundaryMixin implements NativeTrainBoundary {
     @Inject(method="acceleration",at=@At("RETURN"),cancellable=true)
     private void electromagnetism$acceleration(CallbackInfoReturnable<Float> cir){
         var train=(Train)(Object)this;
-        if(!electromagnetism$isElectric())return;
-        electromagnetism$expire();
+        if(!electromagnetism$usingElectricTraction())return;
         // Let Create apply brakes and drag when traction is unavailable.
         if(train.speed!=0 && (train.targetSpeed*train.speed<=0 || Math.abs(train.targetSpeed)<=Math.abs(train.speed)))return;
         double direction=Math.signum(train.targetSpeed==0?train.speed:train.targetSpeed);
@@ -39,8 +43,7 @@ public abstract class NativeTrainBoundaryMixin implements NativeTrainBoundary {
     private void electromagnetism$consume(float modifier,Operation<Void> original){
         var train=(Train)(Object)this;
         double before=train.speed;
-        boolean electric=electromagnetism$isElectric();
-        if(electric)electromagnetism$expire();
+        boolean electric=electromagnetism$usingElectricTraction();
         original.call(modifier);
         if(!electric)return;
         double direction=Math.signum(train.speed);

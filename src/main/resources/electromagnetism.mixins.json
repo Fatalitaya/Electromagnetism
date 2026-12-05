@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "NativeSimulationTickerMixin",
+    "ServerTickTimingMixin",
     "NativePanelPartMixin",
     "NativeTrainBoundaryMixin",
     "TrackTerminalMixin",

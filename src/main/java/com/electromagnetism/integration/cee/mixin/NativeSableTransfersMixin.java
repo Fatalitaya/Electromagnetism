@@ -32,7 +32,13 @@ public abstract class NativeSableTransfersMixin implements NativeSableTransfers 
         catch(IllegalArgumentException | IllegalStateException invalid) {
             electromagnetism$problem=invalid.getMessage();
             // Preserve the initialization queue while skipping CEE's device-copy loop.
-            while(!devicesToInitialize.isEmpty())devicesToInitialize.pop().initialize();
+            var destinations = new HashSet<BlockPos>();
+            for (var transfer : devicesToAddSable) destinations.add(transfer.getFirst());
+            for (int remaining = devicesToInitialize.size(); remaining > 0; remaining--) {
+                var device = devicesToInitialize.removeFirst();
+                if (destinations.contains(device.pos)) devicesToInitialize.addLast(device);
+                else device.initialize();
+            }
             ci.cancel();
         }
     }
@@ -53,7 +59,11 @@ public abstract class NativeSableTransfersMixin implements NativeSableTransfers 
             if(!identity.electromagnetism$identityProblem().isBlank() || !identities.add(identity.electromagnetism$nativeIdentity()))throw new IllegalArgumentException("Invalid Sable source identity");
             if(!level.getChunkSource().hasChunk(destination.getX()>>4,destination.getZ()>>4))throw new IllegalStateException("Sable destination owner is unloaded: "+destination);
             var existing=self.getDevice(destination);
-            if(existing!=null && !moving.contains(existing)
+            // Sable places the destination block before CEE transfers the original device.
+            // Retire its still-uninitialized placement instance when installing the successor.
+            boolean pendingPlacement = existing != null && existing.type == source.type
+                    && devicesToInitialize.contains(existing);
+            if(existing!=null && !moving.contains(existing) && !pendingPlacement
                     && (existing.type!=source.type || !(existing instanceof CeeDeviceIdentity occupant)
                     || !occupant.electromagnetism$nativeIdentity().equals(identity.electromagnetism$nativeIdentity())))
                 throw new IllegalArgumentException("Sable destination is owned by a different device instance: "+destination);

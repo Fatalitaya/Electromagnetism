@@ -39,3 +39,10 @@ license="${mod_license}"
     versionRange="[0,)"
     ordering="AFTER"
     side="BOTH"
+
+[[dependencies.${mod_id}]]
+    modId="simurail"
+    type="optional"
+    versionRange="[0.1.4,)"
+    ordering="NONE"
+    side="BOTH"

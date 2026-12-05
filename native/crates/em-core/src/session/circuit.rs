@@ -2,7 +2,7 @@
 //! boundaries.
 use crate::{
     model::element::rejected,
-    solver::{SolveError, cooperative, transient::{Accuracy, TransientCircuit, Trial}},
+    solver::{SolveError, cooperative, transient::{Accuracy, TransientCircuit, Trial, reduced_step}},
     state::AcceptedState,
 };
 use em_protocol::contract::{Accepted, Advance, Diagnostic, Revision, Status};
@@ -106,6 +106,7 @@ enum TrialPurpose {
 struct TrialResume {
     interval: Option<(f64, f64)>,
     preserve_window: bool,
+    reduced_anchor: Option<f64>,
 }
 
 #[derive(Default)]
@@ -146,9 +147,26 @@ impl TrialCursor {
     }
 }
 
+#[derive(Default, Debug)]
+pub struct TickProfile {
+    pub slices: u64,
+    pub resumed_trials: u64,
+    pub harmonic_trials: u64,
+    pub game_stages: u64,
+    pub newton_iterations: u64,
+    pub factorizations: u64,
+    pub max_unknowns: usize,
+    pub max_nonzeros: usize,
+    pub assembly_us: u128,
+    pub factor_us: u128,
+    pub substitution_us: u128,
+    pub localization_us: u128,
+}
+
 /// Solve against one immutable input and publish the finished prefix under the original request
 /// revision.
 pub struct TickContinuation {
+    pub profile: TickProfile,
     candidate: CircuitSession,
     request: Advance,
     work: em_protocol::contract::AdvanceWork,
@@ -156,14 +174,28 @@ pub struct TickContinuation {
 
 impl TickContinuation {
     pub fn new(candidate: CircuitSession, request: Advance) -> Self {
-        Self { candidate, request, work: Default::default() }
+        Self { candidate, request, work: Default::default(), profile: Default::default() }
     }
 
     pub fn poll(&mut self, cancelled: &AtomicBool) -> Result<Option<Accepted>, Diagnostic> {
         let start = self.candidate.accepted().time_seconds;
         let base = self.candidate.revision;
         let slice = Advance { accepted_start: start, ..self.request };
+        let profile = &mut self.profile;
+        profile.slices += 1;
+        profile.resumed_trials += u64::from(self.candidate.trial.pending.is_some());
         let mut result = self.candidate.advance_request(slice, cancelled, true, start > self.request.accepted_start)?;
+        let counters = crate::solver::last_advance_profile();
+        profile.harmonic_trials += counters.harmonic_trials;
+        profile.game_stages += counters.game_stages;
+        profile.newton_iterations += counters.newton_iterations;
+        profile.factorizations += counters.factorizations;
+        profile.max_unknowns = profile.max_unknowns.max(counters.max_unknowns);
+        profile.max_nonzeros = profile.max_nonzeros.max(counters.max_nonzeros);
+        profile.assembly_us += counters.assembly_us;
+        profile.factor_us += counters.factor_us;
+        profile.substitution_us += counters.substitution_us;
+        profile.localization_us += counters.localization_validation_us + counters.localization_probe_us;
         let total = &mut self.work;
         let work = result.work;
         total.accepted_steps = total.accepted_steps.saturating_add(work.accepted_steps);
@@ -191,12 +223,17 @@ impl TickContinuation {
         Ok(Some(result))
     }
 
+    pub fn progress(&self) -> (f64, Option<(f64, f64)>) {
+        (self.candidate.accepted().time_seconds, self.candidate.trial.pending.as_ref().map(|p| (p.0, p.1)))
+    }
+
     pub fn into_candidate(self) -> CircuitSession { self.candidate }
 }
 
 pub struct CircuitSession {
     localization: Option<ProtectionBracket>,
     trial: TrialCursor,
+    reduced_anchor: Option<f64>,
     interval: Option<em_protocol::contract::IntervalInputs>,
     external_cached: Option<(Revision, f64, em_protocol::contract::Id, f64, f64)>,
     pending_events: Vec<em_protocol::contract::ProtectionEvent>,
@@ -342,14 +379,19 @@ impl CircuitSession {
         mut kernel: TransientCircuit,
         max_step_seconds: f64,
     ) -> Result<Self, Diagnostic> {
+        kernel.harmonic = Default::default();
+        kernel.qualification = Default::default();
+        Self::from_kernel(revision, kernel, max_step_seconds)
+    }
+
+    fn from_kernel(revision: Revision, kernel: TransientCircuit, max_step_seconds: f64) -> Result<Self, Diagnostic> {
         if !max_step_seconds.is_finite() || max_step_seconds <= 0.0 {
             return Err(rejected("Maximum step must be positive and finite"));
         }
-        // A newly owned session starts its own harmonic admission and retry history.
-        kernel.harmonic = Default::default();
         Ok(Self {
             localization: None,
             trial: TrialCursor::default(),
+            reduced_anchor: None,
             interval: None,
             external_cached: None,
             pending_events: Vec::new(),
@@ -618,6 +660,7 @@ impl CircuitSession {
         }
         self.kernel.accepted.sampler = candidate;
         self.kernel.harmonic = Default::default();
+        self.kernel.qualification = Default::default();
         self.event_cached = None;
         self.revision = r;
         self.cached = None;
@@ -821,7 +864,8 @@ impl CircuitSession {
     fn advance_request(&mut self, request: Advance, cancelled: &AtomicBool, world_tick: bool, preserve_window: bool) -> Result<Accepted, Diagnostic> {
         let mut trial = std::mem::take(&mut self.trial);
         let continuation = trial.pending.as_ref().map(|(anchor, end, _, _)| (*anchor, *end));
-        let result = self.advance_with_trial(request, cancelled, Some(TrialResume { interval: continuation, preserve_window }), world_tick, |kernel, seed, end, accuracy, purpose, started, budget| {
+        let reduced_anchor = self.reduced_anchor.take();
+        let result = self.advance_with_trial(request, cancelled, Some(TrialResume { interval: continuation, preserve_window, reduced_anchor }), world_tick, |kernel, seed, end, accuracy, purpose, started, budget| {
             trial.poll(kernel, seed, end, accuracy, purpose, world_tick, started, budget, cancelled)
         });
         if cancelled.load(Ordering::Acquire) {
@@ -840,6 +884,7 @@ impl CircuitSession {
         // observation windows. No work accrues across the gap.
         if (old-start).abs() > 1e-9 {
             kernel.harmonic = Default::default();
+            kernel.qualification = Default::default();
             let mut seen = std::collections::HashSet::new();
             for branch in kernel.branches.iter() {
                 if let Some((hz, _)) = branch.element.source_clock()
@@ -856,7 +901,7 @@ impl CircuitSession {
         for channel in &mut kernel.accepted.sampler.channels {channel.square_volt_seconds=0.0;}
         kernel.accepted.time_seconds=start;
         kernel.accepted.measurements.reset_window(start);
-        let mut candidate=Self::new(self.revision,kernel,self.max_step_seconds)?;
+        let mut candidate=Self::from_kernel(self.revision,kernel,self.max_step_seconds)?;
         candidate.next_event=self.next_event;
         candidate.accuracy=self.accuracy;
         candidate.suggested_step=self.suggested_step;
@@ -915,15 +960,19 @@ impl CircuitSession {
         let budget = (!unlimited).then(|| Duration::from_nanos(request.budget_nanos));
         let out_of_time = || budget.is_some_and(|budget| start.elapsed() >= budget);
         let out_of_steps = |steps| !unlimited && steps >= request.max_steps;
-        let TrialResume { interval: mut continuation, preserve_window } = continuation.unwrap_or_default();
+        let TrialResume { interval: mut continuation, preserve_window, reduced_anchor } = continuation.unwrap_or_default();
         let mut advancing = if preserve_window { self.kernel.clone() } else { self.kernel.trial_seed(None) };
+        if world_tick && self.accuracy.is_some_and(Accuracy::gameplay)
+            && advancing.accepted.integration_budget.end_seconds != request.requested_end {
+            advancing.accepted.integration_budget = crate::state::IntegrationBudget::new(request.requested_end);
+        }
         let mut steps = 0_u32;
         let mut work = em_protocol::contract::AdvanceWork::default();
         let mut diagnostic = Diagnostic {
             status: Status::Ready,
             reason: "Requested interval accepted".into(),
         };
-        let mut allow_exact_interval = true;
+        let mut allow_exact_interval = reduced_anchor != Some(request.accepted_start);
         'advance: while advancing.accepted().time_seconds < request.requested_end {
             if !self.pending_events.is_empty() {
                 diagnostic = Diagnostic {
@@ -1055,19 +1104,27 @@ impl CircuitSession {
                     } else {
                         (0.9 / trial.error.sqrt()).clamp(0.2, 2.0)
                     };
-                    let next = (actual_step * factor)
-                        .max(accuracy.minimum_step)
-                        .min(self.max_step_seconds);
+                    let proposed = (actual_step * factor).min(self.max_step_seconds);
+                    // Binary intervals have exactly repeatable stage coefficients even at
+                    // large world times. The sampler and event bracket still clip the end.
+                    let next = if world_tick && accuracy.gameplay() && !advancing.has_radio()
+                        && proposed < self.max_step_seconds
+                    {
+                        2.0_f64.powi(proposed.log2().floor() as i32)
+                    } else {
+                        proposed
+                    }.max(accuracy.minimum_step);
                     if trial.error > 1.0 {
                         crate::solver::progress::failure("Adaptive error exceeds tolerance");
                         work.rejected_steps = work.rejected_steps.saturating_add(1);
                         let Some(next) = reduced_step(anchor, end, next, accuracy.minimum_step) else {
                             diagnostic = Diagnostic {
                                 status: Status::Rejected,
-                                reason: "Accuracy cannot be met at minimum step or floating-point time resolution".into(),
+                                reason: crate::solver::progress::accuracy_failure("Accuracy cannot be met at minimum step or floating-point time resolution"),
                             };
                             break;
                         };
+                        allow_exact_interval = false;
                         self.suggested_step = next;
                         continue;
                     }
@@ -1222,6 +1279,7 @@ impl CircuitSession {
                     break;
                 }
                 work.accepted_steps = work.accepted_steps.saturating_add(1);
+                high.integration_budget = Default::default();
                 advancing.commit_owned_candidate(high);
                 self.kernel = advancing.clone();
                 self.register_events(&triggers)?;
@@ -1238,8 +1296,12 @@ impl CircuitSession {
                 break;
             }
             work.accepted_steps = work.accepted_steps.saturating_add(1);
+            if candidate.time_seconds >= request.requested_end { candidate.integration_budget = Default::default(); }
             advancing.commit_owned_candidate(candidate);
+            allow_exact_interval = true;
         }
+        self.reduced_anchor = (!allow_exact_interval && diagnostic.status == Status::Partial)
+            .then_some(advancing.accepted().time_seconds);
         if advancing.accepted().time_seconds > request.accepted_start {
             self.kernel = advancing;
         }
@@ -1269,19 +1331,4 @@ impl CircuitSession {
         self.cached = Some((request, result.clone()));
         Ok(result)
     }
-}
-
-/// Compare representable endpoints when deciding whether another reduction is possible. Near t=1,
-/// adding 1e−12 can produce a step slightly larger than the floor.
-fn reduced_step(start: f64, end: f64, proposed: f64, minimum: f64) -> Option<f64> {
-    let next = proposed.max(minimum);
-    let next_end = start + next;
-    if next_end > start && next_end < end {
-        return Some(next);
-    }
-    // If a shorter duration rounds to the same rejected endpoint, try the preceding representable
-    // time and check the step floor.
-    let previous = end.next_down();
-    (next.is_finite() && next_end == end && previous > start
-        && previous >= start + minimum).then_some((previous - start).max(minimum))
 }

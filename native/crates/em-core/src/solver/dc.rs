@@ -196,9 +196,19 @@ pub(super) async fn point(
     let mut power_balance_watts = 0.0;
     for (i, branch) in branches.iter().enumerate() {
         super::cooperative::checkpoint().await;
-        let local_values = layout.local(i, x);
+        let mut local_values = layout.local(i, x);
         let va = local_values[0];
         let vb = local_values[1];
+        // An unpowered thermal node at ambient can acquire a negative roundoff
+        // residue in the coupled solve. Round to ambient only if the absolute
+        // temperature is identical and the storage correction is below 1 fJ.
+        if let Some((thermal, row)) = branch.element.thermal_node() {
+            let rise = local_values[row];
+            if rise < 0.0 && thermal.ambient_kelvin + rise == thermal.ambient_kelvin
+                && -rise * thermal.heat_capacity_joules_per_kelvin < 1e-15 {
+                local_values[row] = 0.0;
+            }
+        }
         if let Some(state) = branch.element.negative_internal_state(&local_values) {
             return Err(match state.unit {
                 crate::model::UnknownUnit::Kelvin => rejected(&format!(

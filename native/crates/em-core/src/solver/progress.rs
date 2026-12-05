@@ -11,6 +11,7 @@ thread_local! {
 /// EM_NATIVE_PROGRESS_LOG enables additional timing.
 #[derive(Clone, Copy, Default)]
 pub struct AdvanceProfile {
+    pub harmonic_trials: u64,
     pub game_stages: u64,
     pub symbolic_rebuilds: u64,
     pub sample_points: u64,
@@ -272,6 +273,17 @@ pub(crate) fn mixed_interval() { update(|p| p.mixed_intervals += 1); }
 pub(crate) fn periodic_fallback() { update(|p| p.periodic_fallbacks += 1); }
 pub(crate) fn fast_trial() { update(|p| p.fast_trials += 1); }
 pub(crate) fn newton_trial() { update(|p| p.newton_trials += 1); }
+pub(crate) fn accuracy_failure(reason: &str) -> String {
+    ACTIVE.with(|slot| {
+        let state = slot.borrow();
+        match state.as_ref().filter(|p| p.largest_error > 0.0) {
+            Some(p) => format!("{reason}; limiting branch={:?}, quantity={}, normalized error={}",
+                p.error_branch, p.error_quantity, p.largest_error),
+            None => reason.to_owned(),
+        }
+    })
+}
+
 pub(crate) fn error(branch: Option<Id>, quantity: &'static str, error: f64) {
     update(|p| {
         if p.profile && error > 0.0 { *p.limiting_components.entry((branch, quantity)).or_default() += 1; }
@@ -301,6 +313,7 @@ pub(crate) fn complete(time: f64, work: AdvanceWork, diagnostic: &Diagnostic) {
     update(|p| {
         p.time = time; p.work = work; p.phase = "complete";
         LAST.set(AdvanceProfile {
+            harmonic_trials: p.harmonic_trials,
             sampling_us:p.sampling.as_micros(),envelope_validation_us:p.envelope_validation.as_micros(),
             fixed_assembly_us:p.fixed_assembly.as_micros(),fixed_cache_hits:p.fixed_cache_hits,
             game_stages:p.game_stages,symbolic_rebuilds:p.symbolic_rebuilds,sample_points:p.sample_points,carrier_steps:p.carrier_steps,
@@ -315,9 +328,7 @@ pub(crate) fn complete(time: f64, work: AdvanceWork, diagnostic: &Diagnostic) {
             localization_probe_us: p.localization[0].as_micros(), localization_validation_us: p.localization[1].as_micros(),
             localization_newton_iterations: p.localization_counts[2], localization_factorizations: p.localization_counts[3],
         });
-        if p.profile || p.started.elapsed() >= Duration::from_secs(1)
-            || (diagnostic.status != em_protocol::contract::Status::Ready
-                && std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some()) {
+        if std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some() || p.started.elapsed() >= Duration::from_secs(1) {
             p.report(true);
             let _ = writeln!(std::io::stderr().lock(), "[em-native-progress] result={diagnostic:?}");
         }
@@ -382,6 +393,12 @@ pub(super) fn on_worker<T>(request: Option<(Advance, bool)>, work: impl FnOnce()
 pub(super) fn merge_worker(worker: Option<Progress>) {
     if let Some(w) = worker {
         update(|p| {
+            p.harmonic_trials += w.harmonic_trials;
+            if w.largest_error > p.largest_error {
+                p.largest_error = w.largest_error;
+                p.error_quantity = w.error_quantity;
+                p.error_branch = w.error_branch;
+            }
             p.game_stages+=w.game_stages;
             p.symbolic_rebuilds+=w.symbolic_rebuilds;
             p.sampling+=w.sampling; p.envelope_validation+=w.envelope_validation;

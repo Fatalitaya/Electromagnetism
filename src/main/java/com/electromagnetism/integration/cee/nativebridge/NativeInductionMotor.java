@@ -16,6 +16,7 @@ import static com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld.b
 /** One pole pair, shorted rotor windings, all currents referred to the stationary stator axes. */
 final class NativeInductionMotor {
     private static final double RUN_CAPACITANCE_FARADS = 0.0047;
+    private static final double CORE_LOSS_OHMS = 10_000;
     private static final double COUPLING_FACTOR = 0.9;
     private static final double OPERATING_SLIP = 0.1;
     private final NativeCaptureContext context;
@@ -62,9 +63,9 @@ final class NativeInductionMotor {
             rotorStart[i] = node();
             rotor[i] = rotorStart[i];
             if (axes == 3 || i == 0) {
-                // The phase-to-star probes also define the floating star potential at
-                // initialization, when all winding currents are constrained to zero.
-                add("supply/" + i, leads[i], common, "resistor", Map.of("resistanceOhms", 1e9));
+                // The phase-to-star core-loss path also carries the decaying winding
+                // current when a live wheel contact opens. Measure voltage across it.
+                add("supply/" + i, leads[i], common, "resistor", Map.of("resistanceOhms", CORE_LOSS_OHMS));
             }
             add("copper/" + i, leads[i], stator[i], "thermal_fuse",
                     NativeModelParameters.thermal(resistance, 100, 1, 393.15));

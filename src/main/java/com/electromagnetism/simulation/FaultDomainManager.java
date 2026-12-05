@@ -287,6 +287,8 @@ public final class FaultDomainManager implements AutoCloseable {
             var round=retryRound;
             var members=participants.stream().map(Domain::members).toList();
             var inputs=slicesFor(round.captured,members);
+            SimulationCoordinator.Frame groupedFrame = null;
+            List<Set<DeviceId>> currentGroups = List.of();
             try {
                 if(!round.classified) {
                     boolean shortened;
@@ -323,8 +325,11 @@ public final class FaultDomainManager implements AutoCloseable {
                     round.deliveryIndex++;
                 }
                 var deferred=List.copyOf(round.deferred);
-                var currentGroups=FaultDomainGraph.groups(live,List.of());
                 while(round.deferredIndex<deferred.size()) {
+                    if (groupedFrame != live) {
+                        currentGroups = FaultDomainGraph.groups(live, List.of());
+                        groupedFrame = live;
+                    }
                     var domain=deferred.get(round.deferredIndex);
                     var coordinator=domain.coordinator();
                     var current=slice(live,domain.members());
@@ -356,7 +361,7 @@ public final class FaultDomainManager implements AutoCloseable {
             for(var domain:domains)
                 if(!round.carried.contains(domain) && (!participants.contains(domain) || !domain.coordinator().canRepartition()
                         || domain.coordinator().acceptedTime()!=round.boundary))blocked.addAll(domain.members());
-            var groups=FaultDomainGraph.groups(live,List.of());
+            var groups = groupedFrame == live ? currentGroups : FaultDomainGraph.groups(live, List.of());
             boolean expanded;
             do {
                 int size=blocked.size();

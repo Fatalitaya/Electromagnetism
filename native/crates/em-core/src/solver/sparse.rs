@@ -139,7 +139,7 @@ pub(crate) struct Symbolic {
     pivots: Vec<(usize, usize)>,
     contacts: Vec<usize>,
     affine_stages: std::sync::Mutex<Vec<(u64, Matrix, std::sync::Arc<PreparedMatrix>)>>,
-    stage_reductions: std::sync::Mutex<Vec<(Matrix, Vec<usize>, u64, Option<std::sync::Arc<reduction::Reduced>>)>>,
+    stage_reductions: std::sync::Mutex<Vec<(std::sync::Arc<Matrix>, Vec<usize>, u64, Option<std::sync::Arc<reduction::Reduced>>)>>,
     matrices: std::sync::Mutex<Vec<CachedMatrix>>,
     order: Vec<usize>, inverse: Vec<usize>, blocks: Vec<Vec<usize>>, work: usize,
 }
@@ -685,7 +685,7 @@ impl Symbolic {
 
     pub(super) async fn stage_reduction(
         &self,
-        fixed: &Matrix,
+        fixed: &std::sync::Arc<Matrix>,
         changing: &[usize],
         step: f64,
     ) -> Result<Option<std::sync::Arc<reduction::Reduced>>, super::SolveError> {
@@ -698,7 +698,7 @@ impl Symbolic {
             .lock()
             .unwrap()
             .iter()
-            .find(|(m, rows, h, _)| *h == key && rows == changing && m == fixed)
+            .find(|(m, rows, h, _)| *h == key && rows == changing && (std::sync::Arc::ptr_eq(m, fixed) || m == fixed))
         {
             if plan.is_some() {
                 super::progress::stage_cache_hit();

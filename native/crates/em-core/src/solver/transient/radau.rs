@@ -301,32 +301,28 @@ impl TransientCircuit {
         let anchor = x.clone();
         // Only these branches have phase-independent fixed Jacobians. All other linear
         // stamps may depend on time or phase and require a fresh assembly.
-        let mut coefficients=Vec::new();
-        let reusable=!reference_replay() && self.branches.iter().all(|branch| {
-            let parameter=match &branch.element {
-                Element::DcVoltageSource {..} | Element::SineVoltageSource {..} | Element::ShaftBoundary {..}
-                    | Element::AcShaft {..} => 0.0,
-                Element::Resistor {ohms} | Element::Meter {ohms} => *ohms,
-                Element::Capacitor {farads} => *farads,
-                Element::Inductor {henries} => *henries,
-                e if e.fixed_resistance_thermal_row().is_some() => return false,
-                e if e.is_nonlinear() => 0.0,
-                _ => return false,
-            };
-            coefficients.push(parameter.to_bits());
-            true
+        let reusable = !reference_replay() && self.branches.iter().all(|branch| {
+            branch.element.is_nonlinear() || matches!(branch.element,
+                Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
+                | Element::ShaftBoundary { .. } | Element::AcShaft { .. } | Element::FieldShaft { .. }
+                | Element::FieldAcShaft { .. } | Element::Resistor { .. } | Element::Meter { .. }
+                | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Windings(_) | Element::Relay { .. })
         });
-        let cached=if reusable { self.layout.fixed_stage.lock().unwrap().as_ref()
-            .filter(|(step,key,_)| *step==h.to_bits() && key==&coefficients)
-            .map(|(_,_,m)|m.clone()) } else { None };
+        // The Arc keeps these exact coefficients immutable across parameter edits.
+        let cached = if reusable {
+            self.layout.fixed_stage.lock().unwrap().iter().find(|(step, branches, _)|
+                *step == h.to_bits() && std::sync::Arc::ptr_eq(branches, &self.branches)
+            ).map(|(_, _, matrix)| matrix.clone())
+        } else { None };
         let mut assembly_matrix=if cached.is_none(){Some(Matrix::new(2*n)?)}else{None};
         let mut base_residual = vec![0.0; 2 * n];
         let mut base_tolerance = vec![1e-12; 2 * n];
         let mut nonlinear = Vec::new();
         let mut junctions = Vec::new();
         let mut changing = vec![false; n];
-        let variable=|b:&DcBranch|b.element.is_nonlinear()
-            && (reference_replay() || b.element.fixed_resistance_thermal_row().is_none());
+        let variable = |b: &DcBranch| (b.element.is_nonlinear()
+            && (reference_replay() || b.element.fixed_resistance_thermal_row().is_none()))
+            || (!reference_replay() && matches!(b.element, Element::FieldAcShaft { .. }));
         for (i, branch) in self.branches.iter().enumerate() {
             checkpoint().await;
             if variable(branch) {
@@ -344,13 +340,15 @@ impl TransientCircuit {
         let fixed=cached.unwrap_or_else(|| {
             let matrix=std::sync::Arc::new(assembly_matrix.unwrap());
             if reusable {
-                *self.layout.fixed_stage.lock().unwrap()=Some((h.to_bits(),coefficients,matrix.clone()));
+                let mut cache = self.layout.fixed_stage.lock().unwrap();
+                if cache.len() == 4 { cache.remove(0); }
+                cache.push((h.to_bits(), self.branches.clone(), matrix.clone()));
             }
             matrix
         });
-        let fixed=fixed.as_ref();
         let changing: Vec<_> = (0..2 * n).filter(|&r| changing[r % n]).collect();
         let reduction = if reference_replay() { None } else { symbolic.stage_reduction(&fixed, &changing, h).await? };
+        let fixed = fixed.as_ref();
         let affine=if nonlinear.is_empty() && !reference_replay() {
             Some(symbolic.affine_stage(&fixed,h).await?)
         } else {None};

@@ -12,7 +12,7 @@ pub(crate) mod series;
 
 pub(crate) struct Layout {
     pub series: Option<series::SeriesPorts>,
-    pub(crate) fixed_stage: std::sync::Mutex<Option<(u64,Vec<u64>,std::sync::Arc<crate::solver::sparse::Matrix>)>>,
+    pub(crate) fixed_stage: std::sync::Mutex<Vec<(u64, std::sync::Arc<Vec<DcBranch>>, std::sync::Arc<crate::solver::sparse::Matrix>)>>,
     stage_pattern: std::sync::OnceLock<crate::solver::sparse::Symbolic>,
 
     pub branch_indices: HashMap<em_protocol::contract::Id, usize>,

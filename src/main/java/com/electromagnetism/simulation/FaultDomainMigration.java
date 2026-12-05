@@ -28,9 +28,18 @@ final class FaultDomainMigration {
     void configure(List<Set<DeviceId>> groups) {
         barrierMembers.clear();
         boundaryFailure=null;
-        var sources=new ArrayList<>(domains);
-        var targets=new ArrayList<>(groups);
-        for(var domain:domains)if(targets.remove(domain.members()))sources.remove(domain);
+        if (domains.size() == groups.size()) {
+            int index = 0;
+            while (index < domains.size() && domains.get(index).members().equals(groups.get(index))) index++;
+            if (index == domains.size()) {
+                faults.recovered();
+                return;
+            }
+        }
+        var unmatched = new LinkedHashSet<>(groups);
+        var sources = new ArrayList<Domain>();
+        for (var domain : domains) if (!unmatched.remove(domain.members())) sources.add(domain);
+        var targets = new ArrayList<>(unmatched);
 
         // Group migrations by overlap between old and new owners. Complete retirements and merges
         // before allocating independent sessions.

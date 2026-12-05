@@ -63,19 +63,22 @@ impl TransientCircuit {
         let start = self.accepted.time_seconds;
         let h = end - start;
         let [a, b] = points;
+        let mut budget = self.accepted.integration_budget.clone();
+        let credits = budget.branch_credits(self.branches.len());
         let mut peaks = Vec::with_capacity(self.branches.len());
         let mut error = 0.0_f64;
         // Compare collocation quadrature with the embedded endpoint trapezoid.
-        let mut compare = |low: f64, high: f64, floor: f64, relative: f64| {
-            let score = (low - high).abs() / (floor + relative * high.abs());
-            error = if score.is_finite() {
-                error.max(score)
-            } else {
-                f64::INFINITY
-            };
-        };
+        let mut limiter = (None, "none");
         for (i, branch) in self.branches.iter().enumerate() {
             checkpoint().await;
+            let mut compare = |quantity, low: f64, high: f64, floor: f64, relative: f64| {
+                let ratio = (low - high).abs() / (floor + relative * high.abs());
+                let score = if ratio.is_finite() { ratio } else { f64::INFINITY };
+                if score > error {
+                    error = score;
+                    limiter = (Some(branch.id), quantity);
+                }
+            };
             let old = &self.accepted.operating_point.branches[i];
             let first = &a.branches[i];
             let last = &b.branches[i];
@@ -87,20 +90,32 @@ impl TransientCircuit {
                 peak(old.voltage, first.voltage, last.voltage),
                 peak(old.current, first.current, last.current),
             ));
-            for (v, u, w, floor) in [
-                (old.voltage, first.voltage, last.voltage, 0.01),
-                (old.current, first.current, last.current, 1e-6),
+            for (quantity, v, u, w, floor) in [
+                ("voltage", old.voltage, first.voltage, last.voltage, 0.01),
+                ("current", old.current, first.current, last.current, 1e-6),
             ] {
-                compare((v + w) * 0.5, (3.0 * u + w) * 0.25, floor, 0.01);
-                compare(
+                compare(quantity, (v + w) * 0.5, (3.0 * u + w) * 0.25, floor, 0.03);
+                compare(quantity,
                     ((v * v + v * w + w * w) / 3.0).sqrt(),
                     (0.25 * (3.0 * u * u + w * w)).sqrt(),
                     floor,
-                    0.01,
+                    0.03,
                 );
-                compare(v.abs().max(w.abs()), peak(v, u, w), floor, 0.05);
+                compare(quantity, v.abs().max(w.abs()), peak(v, u, w), floor, 0.05);
             }
-            for (v, u, w) in [
+            // Spend only previously earned allowance. Candidate-local credits follow the
+            // accepted trajectory through rejection, cooperative retries and event bisection.
+            let mut integral = |slot: usize, quantity, samples: [f64; 3], absolute_floor: f64| {
+                let [v, u, w] = samples;
+                let defect = h * (0.5 * (v + w) - 0.25 * (3.0 * u + w)).abs();
+                let magnitude = h * 0.25 * (3.0 * u.abs() + w.abs());
+                // Allocate the absolute tolerance once per 50 ms. Dropping unused
+                // credit at a snapshot or topology boundary is conservative.
+                let allowance = credits[i][slot] + 0.03 * magnitude + h / 0.05 * absolute_floor;
+                compare(quantity, defect, 0.0, allowance.max(f64::MIN_POSITIVE), 0.0);
+                credits[i][slot] = (allowance - defect).max(0.0);
+            };
+            for (slot, (v, u, w)) in [
                 (
                     old.observed_watts.max(0.0),
                     first.observed_watts.max(0.0),
@@ -116,13 +131,8 @@ impl TransientCircuit {
                     first.dissipated_watts,
                     last.dissipated_watts,
                 ),
-            ] {
-                compare(
-                    0.5 * h * (v + w),
-                    0.25 * h * (3.0 * u + w),
-                    accuracy.energy,
-                    0.01,
-                );
+            ].into_iter().enumerate() {
+                integral(slot, "work", [v, u, w], accuracy.energy);
             }
             let torque = |p: &dc::BranchOperatingPoint, phase: &Phases| match branch.element {
                 Element::AcShaft {
@@ -148,16 +158,11 @@ impl TransientCircuit {
                 torque(first, &phases[0]),
                 torque(last, &phases[1]),
             ];
-            compare(
-                0.5 * (torques[0] + torques[2]),
-                0.25 * (3.0 * torques[1] + torques[2]),
-                (1e-6*torque_scale).max(f64::MIN_POSITIVE),
-                0.01,
-            );
+            integral(3, "torque", torques, 0.05 * 1e-6 * torque_scale);
             // A straight voltage/current ramp can carry quadratic stored energy.
             // Estimate curvature of the underlying charge/flux instead.
             if let Some(farads) = branch.element.capacitance() {
-                compare(
+                compare("charge",
                     farads * (old.voltage + (last.voltage - old.voltage) / 3.0),
                     farads * first.voltage,
                     accuracy.charge,
@@ -165,7 +170,7 @@ impl TransientCircuit {
                 );
             }
             if let Element::Inductor { henries } = branch.element {
-                compare(
+                compare("flux",
                     henries * (old.current + (last.current - old.current) / 3.0),
                     henries * first.current,
                     accuracy.flux,
@@ -177,29 +182,29 @@ impl TransientCircuit {
                 let (x, y) = flux(old);
                 let (u, v) = flux(first);
                 let (a, b) = flux(last);
-                compare(x + (a - x) / 3.0, u, accuracy.flux, 0.01);
-                compare(y + (b - y) / 3.0, v, accuracy.flux, 0.01);
+                compare("primary flux", x + (a - x) / 3.0, u, accuracy.flux, 0.01);
+                compare("secondary flux", y + (b - y) / 3.0, v, accuracy.flux, 0.01);
             }
             if let Some((m, row)) = branch.element.thermal_node() {
                 let rise = last.local_values[row] - old.local_values[row];
-                compare(0.0, m.coefficient_per_kelvin * rise, 0.01, 0.0);
+                compare("thermal resistance", 0.0, m.coefficient_per_kelvin * rise, 0.01, 0.0);
                 if let Some(trip)=m.trip_kelvin {
                     let limit=trip-m.ambient_kelvin;
                     let closest=[old,first,last].iter().map(|p|(limit-p.local_values[row]).abs()).fold(f64::INFINITY,f64::min);
                     let curvature=(first.local_values[row]-old.local_values[row])-rise/3.0;
-                    compare(0.0,curvature,accuracy.energy/m.heat_capacity_joules_per_kelvin + 0.01*closest,0.0);
+                    compare("temperature", 0.0,curvature,accuracy.energy/m.heat_capacity_joules_per_kelvin + 0.01*closest,0.0);
                 }
             }
             if let Some((control,output))=branch.element.control_capacitances() {
                 for (r,c) in [(1,control),(0,output)] {
                     let q=|p:&dc::BranchOperatingPoint|c*(p.local_values[3]-p.local_values[r]);
-                    compare(q(old)+(q(last)-q(old))/3.0,q(first),accuracy.charge,0.01);
+                    compare("charge", q(old)+(q(last)-q(old))/3.0,q(first),accuracy.charge,0.01);
                 }
             }
             if let Element::Regulator(m)=branch.element {
                 let row=branch.element.detector_row().unwrap();
                 let predicted=old.local_values[row]+(last.local_values[row]-old.local_values[row])/3.0;
-                compare(m.gain(predicted).0,m.gain(first.local_values[row]).0,accuracy.relative,0.01);
+                compare("gain", m.gain(predicted).0,m.gain(first.local_values[row]).0,accuracy.relative,0.01);
             }
             if let Element::Arc(gap) = branch.element
                 && !gap.closed
@@ -220,7 +225,7 @@ impl TransientCircuit {
                 let low = gap.ignition_criterion(min_abs, tmin);
                 let high = gap.ignition_criterion(vmin.abs().max(vmax.abs()), tmax);
                 if high > 0.9 && low < 1.1 {
-                    compare(0.0, high - low, 0.02, 0.0);
+                    compare("arc criterion", 0.0, high - low, 0.02, 0.0);
                 }
             }
             // A quadratic extremum between collocation points may arm and release a contact.
@@ -294,12 +299,12 @@ impl TransientCircuit {
             m.peak_voltage = m.peak_voltage.max(volts);
             m.peak_current = m.peak_current.max(amperes);
         }
+        point.integration_budget = if end >= budget.end_seconds { Default::default() } else { budget };
         point.sampler = sampler;
-        Ok(Trial::single(
-            point,
-            error
-                .max(wave_error)
-                .max(defect / (accuracy.energy + 0.01 * work)),
-        ))
+        let energy_error = defect / (accuracy.energy + 0.01 * work);
+        if wave_error > error { error = wave_error; limiter = (None, "waveform"); }
+        if energy_error > error { error = energy_error; limiter = (None, "energy"); }
+        super::super::progress::error(limiter.0, limiter.1, error);
+        Ok(Trial::single(point, error))
     }
 }

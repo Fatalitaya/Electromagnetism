@@ -1,6 +1,20 @@
 //! Run in release mode for timings and physical reference values.
 //! `--broadcast [carrier-hz] [receivers] [steps-per-cycle]` measures a wired AM front end and antenna loads.
 //! `--replay <snapshot> [ticks] [rad/s]` advances consecutive 50 ms windows, using captured shaft speeds unless overridden.
+//! `--replay-tick <capture.tick>` restores the pre-edit snapshot and replays the recorded JNI tick in 10 ms slices.
+//! The loaded-motor fixture is a 20 V peak, 20 Hz star supply at -256 RPM with three 2:1 reductions
+//! and an encased fan. Identifiers are anonymized. Set EM_GAME_REFERENCE=1 for full transients;
+//! EM_REPLAY_REFINEMENT=N tightens tolerances by 4^N in snapshot replays. Cap the reference
+//! step with EM_REPLAY_MAX_STEP_SECONDS to check convergence of small net winding work.
+//! The 4 Hz steady fixture uses a prescribed -22.60929 rad/s shaft speed.
+//! The shared-feeder fixture retains all four loaded motors in one electrical domain.
+//! The running-rail fixture feeds phase A through a SimuRail axle and the intervening rail segments.
+//! Set EM_TICK_CAPTURE_DIR to an existing directory before starting the client to capture the
+//! first slow and first edited transaction per domain. Move the corresponding capture aside
+//! before triggering a later contact change. A transaction reaching 100 slices also gets a
+//! separate capture identified by world tick and revision. EM_NATIVE_TICK_LOG selects a file
+//! for cumulative per-domain profiles. The phase-open fixture removes a live motor lead.
+//! The train-power-loss fixture records the thermal roundoff case after disconnecting the line.
 //! The three-phase-bridge fixtures model a 256 RPM alternator feeding six rated rectifiers.
 //! `open` and `loaded` (1 kΩ) start at 0.05 s. `pretrip` starts at 0.55 s after the
 //! load changed to 10 mΩ at 0.05 s. Replay one window to observe the first protection event.
@@ -245,6 +259,15 @@ fn reference_error(name: &str, s: &CircuitSession) -> f64 {
         _ => unreachable!(),
     }
 }
+fn check_replay_result(result: &Accepted) {
+    if result.diagnostic.status == Status::Rejected {
+        println!(r#"{{"outcome":"rejected","candidate_end":{},"requested_end":{},"rejected_steps":{}}}"#,
+            result.end, result.requested_end, result.work.rejected_steps);
+        eprintln!("Session {:?}: {}", result.revision.session, result.diagnostic.reason);
+        std::process::exit(1);
+    }
+}
+
 fn interval_outcome(result: &Accepted, pending_events: usize) -> &'static str {
     match result.diagnostic.status {
         Status::Ready if result.end == result.requested_end && pending_events == 0 => "complete",
@@ -622,17 +645,56 @@ fn benchmark() {
         plant_window(args);
         return;
     }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--replay-tick")) {
+        em_core::model::catalog::initialize();
+        let bytes = std::fs::read(args.next().expect("capture.tick")).expect("read tick capture");
+        let (length, payload) = bytes.split_at_checked(8).expect("tick capture header");
+        let (snapshot, request) = payload.split_at_checked(u64::from_le_bytes(length.try_into().unwrap()) as usize)
+            .expect("complete accepted snapshot");
+        let initial_residual = CircuitSession::from_snapshot(snapshot).expect("accepted snapshot")
+            .accepted().energy.balance_residual_joules();
+        let clock = Instant::now();
+        let mut tick = electromagnetism_native::bridge::replay_tick(snapshot, request).expect("apply recorded edits");
+        let cancelled = AtomicBool::new(false);
+        for slice in 1.. {
+            let result = em_core::solver::profile_advance(|| tick.poll(&cancelled)).expect("poll captured transaction");
+            let (accepted, pending) = tick.progress();
+            let trial = pending.map_or_else(|| "null".into(), |(a,b)| format!("[{a},{b}]"));
+            let p = &tick.profile;
+            println!(r#"{{"accepted_time":{accepted},"pending_trial":{trial},"resumed_trials":{},"harmonic_trials":{},"slice":{slice},"elapsed_ms":{},"factor_us":{},"assembly_us":{},"substitution_us":{},"newton_iterations":{},"unknowns":{},"factorizations":{},"localization_us":{}}}"#,
+                p.resumed_trials,p.harmonic_trials,clock.elapsed().as_secs_f64()*1000.0,p.factor_us,p.assembly_us,p.substitution_us,
+                p.newton_iterations,p.max_unknowns,p.factorizations,p.localization_us);
+            if let Some(result) = result {
+                check_replay_result(&result);
+                let session = tick.into_candidate();
+                let outcome = interval_outcome(&result, session.pending_events().len());
+                let residual_change = session.accepted().energy.balance_residual_joules() - initial_residual;
+                println!(r#"{{"outcome":"{outcome}","energy_residual_change_joules":{residual_change},"seconds":{},"accepted_steps":{},"rejected_steps":{},{}}}"#,
+                    result.end-result.start,result.work.accepted_steps,result.work.rejected_steps,replay_details(&session));
+                break;
+            }
+        }
+        return;
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--replay")) {
         let path = args.next().expect("accepted snapshot");
         let ticks = args
             .next()
             .map_or(4, |s| s.to_str().unwrap().parse::<usize>().unwrap());
-        let mut session = CircuitSession::from_snapshot(&std::fs::read(path).unwrap()).unwrap();
+        let level = std::env::var("EM_REPLAY_REFINEMENT").map_or(0, |s| s.parse().expect("reference refinement level"));
+        let bytes = std::fs::read(path).expect("accepted snapshot");
+        let mut session = if level == 0 { CircuitSession::from_snapshot(&bytes) } else {
+            CircuitSession::replay_snapshot(&bytes, level)
+        }.unwrap();
+        if let Ok(value) = std::env::var("EM_REPLAY_MAX_STEP_SECONDS") {
+            let seconds: f64 = value.parse().expect("maximum reference step in seconds");
+            assert!(seconds.is_finite() && seconds > 0.0, "expected a positive finite step");
+            let limit = session.adaptive_step_limit().expect("expected an adaptive snapshot");
+            session.retain_adaptive_step_limit(Some(seconds.min(limit)));
+        }
         let mut inputs = session
             .interval_inputs()
-            .expect("checkpoint with prescribed boundaries")
-            .inputs
-            .clone();
+            .map(|input| input.inputs.clone()).unwrap_or_default();
         if let Some(speed) = args.next() {
             let speed: f64 = speed.to_str().unwrap().parse().expect("shaft speed in rad/s");
             for input in &mut inputs {
@@ -645,6 +707,7 @@ fn benchmark() {
         for tick in 0..ticks {
             let start = session.accepted().time_seconds;
             let end = start + 0.05;
+            session = session.tick_candidate(start).expect("stage next world tick");
             let mut revision = session.revision();
             revision.sequence += 1;
             session
@@ -657,18 +720,20 @@ fn benchmark() {
                 .unwrap();
             revision.sequence += 1;
             let clock = Instant::now();
-            let result = session
-                .advance(
-                    Advance {
-                        revision,
-                        accepted_start: start,
-                        requested_end: end,
-                        max_steps: i32::MAX as u32,
-                        budget_nanos: i64::MAX as u64,
-                    },
-                    &AtomicBool::new(false),
-                )
-                .unwrap();
+            let mut continuation = em_core::session::circuit::TickContinuation::new(session, Advance {
+                revision, accepted_start: start, requested_end: end,
+                max_steps: i32::MAX as u32, budget_nanos: 10_000_000,
+            });
+            let mut slices = 0;
+            let mut harmonic = 0;
+            let result = loop {
+                slices += 1;
+                let result = em_core::solver::profile_advance(|| continuation.poll(&AtomicBool::new(false))).unwrap();
+                harmonic += em_core::solver::last_advance_profile().harmonic_trials;
+                if let Some(result) = result { break result; }
+            };
+            check_replay_result(&result);
+            session = continuation.into_candidate();
             let ms = clock.elapsed().as_secs_f64() * 1000.0;
             let events = session.pending_events();
             if interval_outcome(&result, events.len()) == "protection_event" {
@@ -690,12 +755,14 @@ fn benchmark() {
                 .iter()
                 .map(|m| (m.current_squared_seconds / 0.05).sqrt())
                 .collect();
+            let torque: Vec<_> = m.iter().map(|m| m.torque_seconds / 0.05).collect();
+            let watts: Vec<_> = m.iter().map(|m| (m.absorbed_joules-m.returned_joules)/0.05).collect();
             let work: Vec<_> = m
                 .iter()
                 .map(|m| m.total_absorbed_joules - m.total_returned_joules)
                 .collect();
             println!(
-                "{{\"tick\":{tick},\"ms\":{ms},\"steps\":{},\"volts\":{rms:?},\"amps\":{amps:?},\"work\":{work:?}}}",
+                "{{\"tick\":{tick},\"ms\":{ms},\"slices\":{slices},\"harmonic\":{harmonic},\"watts\":{watts:?},\"torque\":{torque:?},\"steps\":{},\"volts\":{rms:?},\"amps\":{amps:?},\"work\":{work:?}}}",
                 result.work.accepted_steps
             );
         }

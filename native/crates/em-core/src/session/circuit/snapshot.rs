@@ -567,6 +567,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     };
     r.finish()?;
     let accepted = AcceptedState {
+        integration_budget: Default::default(),
         envelope: None,
         time_seconds,
         energy,
@@ -582,6 +583,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         })),
         broadcast: Default::default(),
         harmonic: Default::default(),
+        qualification: Default::default(),
         linear_plan: Default::default(),
         newton_plan: Default::default(),
         plans: Default::default(),
@@ -602,6 +604,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         .map_err(|d| d.reason)?;
     Ok(CircuitSession {
         localization: None,
+        reduced_anchor: None,
         trial: TrialCursor::default(),
         interval,
         external_cached: None,

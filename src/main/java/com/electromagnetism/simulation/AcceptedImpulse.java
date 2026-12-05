@@ -11,6 +11,7 @@ public final class AcceptedImpulse {
     private UUID session;
     private double through=-1, impulse;
     private long issuedTick=Long.MIN_VALUE;
+    private double driveDirection;
 
     public void accept(UUID session,double start,double end,double meanForce,long tick) {
         Objects.requireNonNull(session);
@@ -26,6 +27,7 @@ public final class AcceptedImpulse {
         double next=impulse+meanForce*(end-start);
         if(!Double.isFinite(next))throw new IllegalArgumentException("Nonfinite accepted impulse");
         impulse=next;through=end;issuedTick=tick;
+        if (end > start && meanForce != 0) driveDirection = Math.signum(meanForce);
     }
 
     public void expire(long tick) {
@@ -34,6 +36,9 @@ public final class AcceptedImpulse {
 
     public double available(double direction) {return Math.max(0,Math.signum(direction)*impulse);}
 
+    // Keep the cap active after the last newton-second is spent in this tick.
+    public boolean drives(double direction) {return driveDirection != 0 && driveDirection == Math.signum(direction);}
+
     /** Return the signed impulse actually spent. */
     public double consume(double requested) {
         if(!Double.isFinite(requested))throw new IllegalArgumentException("Nonfinite impulse request");
@@ -41,5 +46,5 @@ public final class AcceptedImpulse {
         impulse-=spent;return spent;
     }
 
-    public void clear(){impulse=0;issuedTick=Long.MIN_VALUE;}
+    public void clear(){impulse=0;driveDirection=0;issuedTick=Long.MIN_VALUE;}
 }

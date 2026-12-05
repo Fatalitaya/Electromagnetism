@@ -1,7 +1,6 @@
-//! Cache the prescribed AC shaft's large-signal periodic response for a fixed set of branch
-//! coefficients.
+//! Periodic response of prescribed-speed machines and their coupled, same-frequency supplies.
 use super::*;
-use crate::solver::{SolveError, ac::Phasor, cooperative::checkpoint, sparse::Matrix};
+use crate::solver::{SolveError, ac::Phasor, cooperative::checkpoint, sparse::{Matrix, PreparedMatrix, Symbolic}};
 use std::f64::consts::{PI, TAU};
 
 mod mixed;
@@ -16,6 +15,15 @@ struct BranchWave {
     gain: Option<f64>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Qualification {
+    cycles: u8,
+    seconds: f64,
+    // Integral of squared current (A² s), net electrical work (J), and torque impulse (N m s).
+    moments: std::sync::Arc<Vec<[f64; 3]>>,
+    phase: f64,
+}
+
 pub(crate) struct Plan {
     first_time: f64,
     retry_after: std::sync::Mutex<f64>,
@@ -24,7 +32,15 @@ pub(crate) struct Plan {
     admissible: std::sync::OnceLock<bool>,
 }
 
+struct HarmonicMatrix {
+    symbolic: Symbolic,
+    factors: PreparedMatrix,
+}
+
 struct Response {
+    // Retain the numerical factors while this circuit uses the response.
+    _matrix: std::sync::Arc<HarmonicMatrix>,
+    requires_cycle_validation: bool,
     source: usize,
     omega: f64,
     direction: f64,
@@ -77,33 +93,37 @@ impl Response {
         (floor > 0.).then_some(floor)
     }
     async fn compile(circuit: &TransientCircuit) -> Result<Option<std::sync::Arc<Self>>, SolveError> {
+        let mut requires_cycle_validation = false;
         let mut source = None;
         for (i, branch) in circuit.branches.iter().enumerate() {
             match branch.element {
-                Element::AcShaft {
-                    omega, pole_pairs, ..
-                } if source.is_none() && omega * pole_pairs != 0. => {
-                    source = Some((i, omega * pole_pairs));
+                Element::AcShaft { .. } | Element::SineVoltageSource { offset: 0.0, .. } => {
+                    let hz = branch.element.source_clock().unwrap().0;
+                    if hz == 0.0 || source.is_some_and(|(_, previous)| hz != previous) {
+                        return Ok(None);
+                    }
+                    requires_cycle_validation |= source.is_some();
+                    source.get_or_insert((i, hz));
                 }
-                Element::Resistor { .. }
-                | Element::Meter { .. }
-                | Element::Capacitor { .. }
-                | Element::Inductor { .. }
-                | Element::Windings(_)
-                | Element::Regulator(_) => {}
-                Element::ThermalResistor(_) | Element::TappedWire(_) => {}
+                Element::FieldShaft { .. } => requires_cycle_validation = true,
+                Element::Resistor { .. } | Element::Meter { .. }
+                | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Windings(_)
+                | Element::Regulator(_) | Element::ThermalResistor(_) | Element::TappedWire(_) => {}
                 _ => return Ok(None),
             }
         }
-        let Some((source, signed_omega)) = source else {
+        let Some((source, hz)) = source else { return Ok(None); };
+        if !requires_cycle_validation && (!circuit.game_interval
+            || !matches!(circuit.branches[source].element, Element::AcShaft { .. })) {
             return Ok(None);
-        };
-        let direction = signed_omega.signum();
-        let omega = signed_omega.abs();
+        }
+        let direction = hz.signum();
+        let omega = TAU * hz.abs();
+        let phase_zero = circuit.accepted.source_phases[&circuit.branches[source].clock_id()];
         let n = circuit.layout.size;
         // Symbolic ordering runs synchronously. Send larger systems to the budget-aware general
         // solver.
-        if n > 256 {
+        if n > if requires_cycle_validation { 1024 } else { 256 } {
             return Ok(None);
         }
         use crate::solver::coefficients::{Cache, Key};
@@ -125,10 +145,16 @@ impl Response {
                 }
             }
         }
+        let matrix_key = key.clone();
+        for branch in circuit.branches.iter().filter(|b| b.element.source_clock().is_some()) {
+            key.bias(circuit.accepted.source_phases[&branch.clock_id()] - phase_zero);
+        }
         if let Some(response) = CACHE.get(&key) {
             return Ok(Some(response));
         }
-        let mut matrix = Matrix::new(2 * n)?;
+        static MATRICES: Cache<HarmonicMatrix> = Cache::new();
+        let prepared = MATRICES.get(&matrix_key);
+        let mut matrix = if prepared.is_none() { Some(Matrix::new(2 * n)?) } else { None };
         let mut rhs = vec![0.; 2 * n];
         let mut gains = Vec::new();
         for (i, branch) in circuit.branches.iter().enumerate() {
@@ -145,32 +171,40 @@ impl Response {
                 bias[row] = circuit.accepted.operating_point.branches[i].local_values[row];
             }
             gains.push(gain);
-            let e = branch.element.evaluate(&bias, 0.)?;
-            for (lr, row) in map.iter().enumerate() {
-                let Some(r) = *row else { continue };
-                for (lc, col) in map.iter().enumerate() {
-                    let Some(c) = *col else { continue };
-                    let j = lr * map.len() + lc;
-                    let f = e.residual_jacobian[j];
-                    let q = omega * e.charge_jacobian[j];
-                    if f != 0. {
-                        matrix.add(r, c, f)?;
-                        matrix.add(r + n, c + n, f)?;
-                    }
-                    if q != 0. {
-                        matrix.add(r, c + n, -q)?;
-                        matrix.add(r + n, c, q)?;
+            if let Some(matrix) = &mut matrix {
+                let e = branch.element.evaluate(&bias, 0.)?;
+                for (lr, row) in map.iter().enumerate() {
+                    let Some(r) = *row else { continue };
+                    for (lc, col) in map.iter().enumerate() {
+                        let Some(c) = *col else { continue };
+                        let j = lr * map.len() + lc;
+                        let f = e.residual_jacobian[j];
+                        let q = omega * e.charge_jacobian[j];
+                        if f != 0. {
+                            matrix.add(r, c, f)?;
+                            matrix.add(r + n, c + n, f)?;
+                        }
+                        if q != 0. {
+                            matrix.add(r, c + n, -q)?;
+                            matrix.add(r + n, c, q)?;
+                        }
                     }
                 }
             }
-            if i == source {
+            if branch.element.source_clock().is_some() {
+                let offset = circuit.accepted.source_phases[&branch.clock_id()] - phase_zero;
                 let r = map[2].expect("shaft voltage equation");
-                rhs[r] = branch.element.source_voltage(0.).unwrap();
-                rhs[r + n] = -branch.element.source_voltage(direction * PI / 2.).unwrap();
+                rhs[r] = branch.element.source_voltage(offset).unwrap();
+                rhs[r + n] = -branch.element.source_voltage(offset + direction * PI / 2.).unwrap();
             }
         }
-        let symbolic = matrix.analyze()?;
-        let x = matrix.solve_symbolic_async(&rhs, &symbolic).await?;
+        let prepared = if let Some(prepared) = prepared { prepared } else {
+            let matrix = matrix.expect("uncached harmonic matrix");
+            let symbolic = matrix.analyze()?;
+            let factors = PreparedMatrix::new(matrix, &symbolic).await?;
+            MATRICES.publish(matrix_key, HarmonicMatrix { symbolic, factors })
+        };
+        let x = prepared.factors.solve(&rhs, &prepared.symbolic).await?;
         let values: Vec<_> = (0..n)
             .map(|i| Phasor {
                 real: x[i],
@@ -215,6 +249,8 @@ impl Response {
         let shaft_power_bound = Self::series_resistance(circuit, source)
             .map(|ohms| waves[source].voltage.peak().powi(2) / ohms);
         Ok(Some(CACHE.publish(key, Self {
+            _matrix: prepared,
+            requires_cycle_validation,
             source,
             omega,
             direction,
@@ -224,8 +260,7 @@ impl Response {
         })))
     }
 
-    fn ready(&self, circuit: &TransientCircuit) -> bool {
-        let state = &circuit.accepted;
+    fn ready(&self, circuit: &TransientCircuit, state: &AcceptedState) -> bool {
 
         let phase = (self.direction * state.source_phases[&circuit.branches[self.source].clock_id()]).sin_cos();
         self.waves
@@ -250,6 +285,7 @@ impl Response {
         c: &TransientCircuit,
         end: f64,
         accuracy: Accuracy,
+        initial_residual_joules: f64,
     ) -> Result<Option<Trial>, SolveError> {
         let old = &c.accepted;
         let dt = end - old.time_seconds;
@@ -340,8 +376,14 @@ impl Response {
                 m.periodicity.integrate(previous, next, slice_seconds)?;
                 previous = next;
             }
-            if let Element::AcShaft { omega, .. } = branch.element {
-                m.torque_seconds += (absorbed - returned) / omega;
+            match branch.element {
+                Element::FieldShaft { k, .. } => {
+                    m.torque_seconds += k * Power::product(w.local[4], current).integral(&window, self.omega);
+                }
+                Element::AcShaft { omega, .. } => m.torque_seconds += (absorbed - returned) / omega,
+                _ => {}
+            }
+            if matches!(branch.element, Element::FieldShaft { .. } | Element::AcShaft { .. } | Element::SineVoltageSource { .. }) {
                 candidate.energy.source_supplied_joules += returned;
                 candidate.energy.source_absorbed_joules += absorbed;
             }
@@ -372,9 +414,14 @@ impl Response {
         {
             return Ok(None);
         }
-        // Book energy released by projecting out a decaying mode as numerical damping. Reject a
-        // projection that would require extra energy input.
-        if drift < -1e-12 {
+        // For a qualified circuit the transient integrator and exact periodic response
+        // can differ by a few ulps of flux or a small truncation error. Keep a
+        // signed discrepancy visible in the ledger and bound it across the run.
+        let tolerance = if self.requires_cycle_validation { accuracy.energy + accuracy.relative * storage } else { 1e-12 };
+        // A domain can inherit a residual from an earlier accepted topology.
+        // Bound the discrepancy accumulated under this plan without erasing that history.
+        let accumulated = candidate.energy.balance_residual_joules() - initial_residual_joules;
+        if drift < -tolerance || self.requires_cycle_validation && accumulated.abs() > tolerance {
             return Ok(None);
         }
         candidate.energy.numerical_damping_joules += drift.max(0.);
@@ -392,9 +439,7 @@ impl Response {
             candidate.sampler.harmonic_interval(old.time_seconds,end,a,self.omega,&signals).await?;
         }
         candidate.time_seconds = end;
-        candidate
-            .source_phases
-            .insert(c.branches[self.source].clock_id(), (self.direction * b).rem_euclid(TAU));
+        candidate.source_phases = c.phases_after(old, dt).await?;
         Ok(Some(Trial::single(candidate, 0.)))
     }
 }
@@ -402,6 +447,10 @@ impl Response {
 impl Plan {
     fn due(&self, c: &TransientCircuit) -> bool {
         let now = c.accepted.time_seconds;
+        if self.reference.requires_cycle_validation {
+            return c.qualification.cycles >= 3
+                && now >= *self.retry_after.lock().unwrap();
+        }
         now - self.first_time >= TAU / self.reference.omega
             && *self.admissible.get_or_init(|| {
                 // Keep the transient trajectory if removing backward Euler damping would
@@ -424,18 +473,56 @@ impl Plan {
         end: f64,
         accuracy: Accuracy,
     ) -> Result<Option<Trial>, SolveError> {
-        if !self.reference.ready(c) {
+        if !self.reference.ready(c, &c.accepted) {
             return Ok(None);
         }
-        self.reference.trial(c, end, accuracy).await
+        self.reference.trial(c, end, accuracy, self.initial_energy.balance_residual_joules()).await
     }
 }
 
 impl TransientCircuit {
-    pub(crate) fn harmonic_ready(&self) -> bool {
-        if !self.game_interval {
-            return false;
+    pub(super) fn qualify_harmonic_step(&mut self, next: &AcceptedState) {
+        let Some(Some(plan)) = self.harmonic.get() else { return; };
+        let response = &plan.reference;
+        if !response.requires_cycle_validation { return; }
+        if !response.ready(self, next) || !response.ready(self, &self.accepted) {
+            self.qualification = Default::default();
+            return;
         }
+        let q = &mut self.qualification;
+        if q.cycles == 3 { return; }
+        if q.seconds == 0.0 {
+            q.phase = response.direction * self.accepted.source_phases[&self.branches[response.source].clock_id()];
+        }
+        let sums = std::sync::Arc::make_mut(&mut q.moments);
+        sums.resize(response.waves.len(), [0.0; 3]);
+        for ((sum, before), after) in sums.iter_mut().zip(&self.accepted.measurements.branches)
+            .zip(&next.measurements.branches) {
+            sum[0] += after.current_squared_seconds - before.current_squared_seconds;
+            sum[1] += (after.absorbed_joules - before.absorbed_joules) - (after.returned_joules - before.returned_joules);
+            sum[2] += after.torque_seconds - before.torque_seconds;
+        }
+        q.seconds += next.time_seconds - self.accepted.time_seconds;
+        if q.seconds * response.omega < TAU { return; }
+        let window = PhaseWindow::new(q.phase, q.phase + response.omega * q.seconds);
+        let agrees = |a: f64, b: f64, floor: f64| (a - b).abs() <= floor + 0.02 * a.abs();
+        let passed = self.branches.iter().zip(&response.waves).zip(sums.iter()).all(|((b, w), m)| {
+            let rms = (Power::product(w.local[2], w.local[2]).integral(&window, response.omega) / q.seconds).sqrt();
+            if !agrees((m[0] / q.seconds).sqrt(), rms, 1e-9) { return false; }
+            let power = if matches!(b.element, Element::Meter { .. }) {Power::product(w.voltage,w.local[2])} else {w.power};
+            if !agrees(m[1], power.integral(&window, response.omega), 1e-9) { return false; }
+            if let Element::FieldShaft { k, .. } = b.element {
+                let torque = k * Power::product(w.local[4], w.local[2]).integral(&window, response.omega);
+                if !agrees(m[2], torque, 1e-9 * q.seconds) { return false; }
+            }
+            true
+        });
+        q.cycles = if passed { q.cycles + 1 } else { 0 };
+        q.seconds = 0.0;
+        sums.fill([0.0; 3]);
+    }
+
+    pub(crate) fn harmonic_ready(&self) -> bool {
         self.harmonic
             .get()
             .and_then(Option::as_ref)
@@ -446,10 +533,11 @@ impl TransientCircuit {
         &self,
         end: f64,
         accuracy: Accuracy,
+        world_tick: bool,
     ) -> Result<Option<Trial>, SolveError> {
-        let disabled = if !self.game_interval { Some("outside-game-interval") }
+        let disabled = if !self.game_interval && !world_tick { Some("outside-game-interval") }
             else if !accuracy.gameplay() { Some("accuracy") }
-            else if self.layout.size > 256 { Some("dimension") }
+            else if self.layout.size > 1024 { Some("dimension") }
             else { None };
         if let Some(reason) = disabled {
             super::super::progress::harmonic_plan(reason);
@@ -477,7 +565,7 @@ impl TransientCircuit {
                     super::super::progress::harmonic_trial();
                     return Ok(Some(trial));
                 }
-                if self.accepted.sampler.channels.is_empty() && let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await {
+                if !plan.reference.requires_cycle_validation && self.accepted.sampler.channels.is_empty() && let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await {
                     super::super::progress::mixed_interval();
                     return Ok(Some(trial));
                 }

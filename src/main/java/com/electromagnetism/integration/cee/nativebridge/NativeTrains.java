@@ -2,6 +2,7 @@ package com.electromagnetism.integration.cee.nativebridge;
 
 import com.electromagnetism.simulation.SimulationProtocol.*;
 import com.george_vi.electroenergetics.mixin_interfaces.*;
+import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.*;
 import com.george_vi.electroenergetics.simulation.infrastructure.*;
 import com.simibubi.create.Create;
@@ -17,6 +18,7 @@ import java.util.*;
  * delivers the accepted traction impulse.
  */
 public final class NativeTrains {
+    private final NativeRunningRails.Cache railCache = new NativeRunningRails.Cache();
     private record Contact(Train train,InWorldNodeConnection wire,WireSimulationState.WireCutHandle handle,AttachedNode node,float fraction){}
     private final Map<UUID,Contact> contacts=new HashMap<>();
     private final Map<DeviceId,List<String>> missingInputs = new HashMap<>();
@@ -95,7 +97,13 @@ public final class NativeTrains {
         var stable=new HashMap<Node,UUID>();contacts.forEach((id,value)->stable.put(value.node(),id));return stable;
     }
     public void capture(InfrastructureSavedData sd,NativeConductors.Capture conductors,Map<InWorldNode,PortId> ports,List<DeviceInput> devices,List<Branch> branches,Set<DeviceId> identities){
-        var rails = new NativeRunningRails(sd, ports, devices, branches, identities);
+        capture(sd, conductors, ports, devices, branches, identities, sd.deviceSD.getDevices());
+    }
+
+    void capture(InfrastructureSavedData sd, NativeConductors.Capture conductors, Map<InWorldNode,PortId> ports,
+                 List<DeviceInput> devices, List<Branch> branches, Set<DeviceId> identities,
+                 Iterable<? extends SimulatedDevice> trackDevices) {
+        var rails = new NativeRunningRails(sd, ports, devices, branches, identities, railCache, trackDevices);
         for(var train:active) {
             if(missingInputs.containsKey(new DeviceId(branch(train.id,"motor-owner"),0)))continue;
             var id=new DeviceId(branch(train.id,"motor-owner"),0);if(!identities.add(id))throw new IllegalArgumentException("Duplicate train motor owner");
@@ -137,6 +145,11 @@ public final class NativeTrains {
     private static void rectifierLeg(UUID owner, String role, PortId ac, List<PortId> motor, List<Branch> branches) {
         new NativeDcLink(motor.get(0), motor.get(2)).addLeg(branches, ac, branch(owner, role + "/positive"),
                 branch(owner, role + "/negative"));
+        // Off supply, the moving motor still generates a back EMF. Include the
+        // bridge's reverse leakage so both blocked junctions have a defined DC bias.
+        var leakage = Map.of("resistanceOhms", 1_000_000.0);
+        branches.add(new Branch(branch(owner, role + "/positive-leakage"), ac, motor.get(0), "resistor", leakage));
+        branches.add(new Branch(branch(owner, role + "/negative-leakage"), motor.get(2), ac, "resistor", leakage));
     }
 
     private static void sync(InfrastructureSavedData sd,Train train){
@@ -161,14 +174,15 @@ public final class NativeTrains {
             boolean valid=copper!=null&&flux!=null&&shaft.torqueNewtonMetres().isPresent();
             double direction=Math.signum(train.targetSpeed==0?train.speed:train.targetSpeed);if(direction==0)direction=1;
             double force=valid?direction*shaft.torqueNewtonMetres().getAsDouble():0;
+            boolean motoring=force*direction>1;
             tractionOwners.put(train,sd.level.dimension());
             var boundary=(NativeTrainBoundary)train;
-            if(valid)boundary.electromagnetism$traction(accepted.revision().session(),accepted.start(),accepted.end(),force,sd.level.getServer().getTickCount());
+            if(valid)boundary.electromagnetism$traction(accepted.revision().session(),accepted.start(),accepted.end(),motoring?force:0,sd.level.getServer().getTickCount());
             else boundary.electromagnetism$tractionUnavailable();
             var display=((ICEETrainExtension)train).getElectricTrainData();display.lastVoltage=valid?shaft.meanVoltage()+copper.meanVoltage()+flux.meanVoltage():Double.NaN;display.displayCurrent=valid?shaft.rmsCurrent():Double.NaN;
             var charge=readings.get(branch(train.id,"battery-charge"));display.accumulatorCharge=display.accumulators==0?0:charge==null?Double.NaN:charge.endVoltage()/3000*display.accumulators;
             sync(sd,train);
-            if(valid&&force*direction>1&&train.fuelTicks<2)train.fuelTicks=2;
+            if(motoring&&train.fuelTicks<2)train.fuelTicks=2;
         }
         lastActive.addAll(active);
     }

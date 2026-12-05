@@ -1,18 +1,39 @@
 param(
     [Parameter(Mandatory=$true)][string]$Script,
-    [ValidateSet('layout','benchmark','observe','setup','connect','wired','wireless','forward','reverse','amplify','bias-off','rc-long','rc-normal','rx-off','rx-on','mute','open','close','discharge','charge','start','start-three-phase','stop','input-low','input-high','input-normal','load-light','load-heavy','load-normal','wiper-low','wiper-high','meter-reset','signal-low','signal-high','core-down','core-up','core-unity','transformer-unity','transformer-rated','verify-machines')][string]$Action = 'observe',
-    [ValidateSet('components','loads','bench')][string]$Fixture = 'components',
+    [ValidateSet('layout','benchmark','observe','setup','connect','secure','wired','wireless','forward','reverse','amplify','bias-off','rc-long','rc-normal','rx-off','rx-on','mute','open','close','discharge','charge','start','start-three-phase','stop','input-low','input-high','input-normal','load-light','load-heavy','load-normal','wiper-low','wiper-high','meter-reset','signal-low','signal-high','core-down','core-up','core-unity','transformer-unity','transformer-rated','verify-machines','verify-connected','verify-open','verify-partial')][string]$Action = 'observe',
+    [ValidateSet('components','loads','bench','simurail-coupler','simurail-bogey','simurail-studs','loconautics-bogey')][string]$Fixture = 'components',
     [ValidateCount(3,3)][int[]]$Origin,
     [ValidateRange(1,65535)][int]$Port = 25585,
-    [string]$TranscriptPath
+    [string]$TranscriptPath,
+    [ValidateSet('resistor','dc','single-phase','three-phase')][string]$Drive = 'resistor',
+    [ValidateCount(3,3)][int[]]$SupplyOrigin,
+    [ValidateCount(3,3)][int[]]$ContactOrigin,
+    [ValidateCount(3,3)][int[]]$ReturnOrigin,
+    [guid]$TrainId
 )
 $ErrorActionPreference = 'Stop'
 if (-not [System.IO.Path]::IsPathRooted($Script) -and -not (Test-Path -LiteralPath $Script)) {
     $Script = Join-Path $PSScriptRoot $Script
 }
 $code = [string](Get-Content -Raw -Encoding UTF8 -LiteralPath $Script)
+if ($PSBoundParameters.ContainsKey('SupplyOrigin')) {
+    $code = 'var ceeSupplyOrigin = ' + (ConvertTo-Json -InputObject $SupplyOrigin -Compress) + ";`n" + $code
+}
+else {
+    $code = "var ceeSupplyOrigin = undefined;`n" + $code
+}
+foreach ($name in 'ContactOrigin','ReturnOrigin') {
+    $value = if ($PSBoundParameters.ContainsKey($name)) { ConvertTo-Json -InputObject $PSBoundParameters[$name] -Compress } else { 'undefined' }
+    $code = "var cee$name = $value;`n" + $code
+}
+if ($PSBoundParameters.ContainsKey('TrainId')) {
+    $code = 'var ceeTrainId = ' + ($TrainId.ToString() | ConvertTo-Json -Compress) + ";`n" + $code
+}
+$code = 'var ceeDrive = ' + ($Drive | ConvertTo-Json -Compress) + ";`n" + $code
 if ($PSBoundParameters.ContainsKey('Origin')) {
     $code = 'var ceeSceneOrigin = ' + (ConvertTo-Json -InputObject $Origin -Compress) + ";`n" + $code
+} else {
+    $code = "var ceeSceneOrigin = undefined;`n" + $code
 }
 $code = 'var ceeSceneAction = ' + ($Action | ConvertTo-Json -Compress) + ";`n" +
     'var ceeSceneFixture = ' + ($Fixture | ConvertTo-Json -Compress) + ";`n" + $code

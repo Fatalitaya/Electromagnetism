@@ -3,6 +3,7 @@ package com.electromagnetism.integration.cee.nativebridge;
 import com.electromagnetism.simulation.SimulationProtocol.*;
 import com.electromagnetism.registry.ModDeviceTypes;
 import com.george_vi.electroenergetics.content.connector.InsulatorDevice;
+import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.InWorldNode;
 import com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData;
 import com.simibubi.create.content.trains.entity.Train;
@@ -21,21 +22,51 @@ public final class NativeRunningRails {
     private record Tap(double metres, String key, PortId terminal) {}
     private final Map<TrackEdge,List<Tap>> taps = new IdentityHashMap<>();
     private final Set<TrackGraph> fedGraphs = new HashSet<>();
-    private final List<BlockPos> unloadedInsulators = new ArrayList<>();
+    // Each NativeTrains belongs to one level. Only live canonical edges survive a capture.
+    static final class Cache {
+        private Map<TrackEdge, EdgeCircuit> edges = new IdentityHashMap<>();
+        private Set<BlockPos> unloadedInsulators = Set.of();
+        private final NavigableMap<Integer, NavigableMap<Integer, List<BlockPos>>> byChunk = new TreeMap<>();
+
+        void indexGaps(Set<BlockPos> positions) {
+            if (unloadedInsulators.equals(positions)) return;
+            byChunk.clear();
+            for (var pos : positions) byChunk.computeIfAbsent(pos.getX() >> 4, unused -> new TreeMap<>())
+                    .computeIfAbsent(pos.getZ() >> 4, unused -> new ArrayList<>()).add(pos);
+            unloadedInsulators = Set.copyOf(positions);
+        }
+    }
+
+    private record EdgeCircuit(String first, String last, double length, List<Tap> taps,
+                               List<DeviceInput> devices, List<Branch> branches) {}
+    private final Cache cache;
+    private final Set<BlockPos> unloadedInsulators = new HashSet<>();
     private final InfrastructureSavedData sd;
     private final List<DeviceInput> devices;
     private final List<Branch> branches;
     private final Set<DeviceId> identities;
 
+    private static boolean isSimurailBogey(SimulatedDevice device) {
+        var id = device.type.id();
+        return id.getNamespace().equals("simurail") && id.getPath().equals("physics_bogey");
+    }
+
+    static boolean usesTrack(SimulatedDevice device) {
+        return device instanceof InsulatorDevice || device.type == ModDeviceTypes.RAIL_TERMINAL.get()
+                || device.type == ModDeviceTypes.BOGEY_TERMINAL.get() || isSimurailBogey(device);
+    }
+
     NativeRunningRails(InfrastructureSavedData sd, Map<InWorldNode,PortId> ports,
-            List<DeviceInput> devices, List<Branch> branches, Set<DeviceId> identities) {
+            List<DeviceInput> devices, List<Branch> branches, Set<DeviceId> identities, Cache cache,
+            Iterable<? extends SimulatedDevice> trackDevices) {
+        this.cache = cache;
         this.sd = sd;
         this.devices = devices;
         this.branches = branches;
         this.identities = identities;
         var bogeys = new HashMap<BlockPos, List<PortId>>();
-        for (var device : sd.deviceSD.getDevices()) {
-            if (device.type.id().getNamespace().equals("simurail") && device.type.id().getPath().equals("physics_bogey")) {
+        for (var device : trackDevices) {
+            if (isSimurailBogey(device)) {
                 var pin = ports.get(new InWorldNode(0, device.pos));
                 if (pin != null && sd.level.isLoaded(device.pos))
                     SimurailContacts.captureWheels(this, sd, device, new PortId(pin.device(), 3));
@@ -57,7 +88,7 @@ public final class NativeRunningRails {
             if (feeder && port == null) continue;
             var pos = feeder ? device.pos : device.pos.above();
             if (!sd.level.isLoaded(pos)) {
-                if (!feeder) unloadedInsulators.add(pos);
+                if (!feeder) unloadedInsulators.add(pos.immutable());
                 continue;
             }
             var state = sd.level.getBlockState(pos);
@@ -105,7 +136,7 @@ public final class NativeRunningRails {
         if (terminals.size() > 1) {
             var wheel = port("tap/" + key);
             for (var terminal : terminals.subList(1, terminals.size()))
-                resistor("contact/" + key + "/" + terminal.terminal(), wheel, terminal, 0.01);
+                resistor(branches, "contact/" + key + "/" + terminal.terminal(), wheel, terminal, 0.01);
         }
     }
 
@@ -159,19 +190,31 @@ public final class NativeRunningRails {
         return loc.dimension.location() + "/" + loc.getX() + "/" + loc.getY() + "/" + loc.getZ() + "/" + loc.yOffsetPixels;
     }
 
-    private void resistor(String key, PortId a, PortId b, double ohms) {
+    private static void resistor(List<Branch> branches, String key, PortId a, PortId b, double ohms) {
         branches.add(new Branch(id(key), a, b, "resistor", Map.of("resistanceOhms", ohms)));
     }
 
     // Locate insulating gaps on straight track from the device inventory and track graph after
     // chunk unload, without loading the chunk during capture.
     private void addUnloadedGaps(TrackGraph graph, TrackEdge edge) {
-        if (unloadedInsulators.isEmpty() || edge.isTurn()) return;
+        if (cache.byChunk.isEmpty() || edge.isTurn()) return;
         var start = edge.node1.getLocation().getLocation();
         var delta = edge.node2.getLocation().getLocation().subtract(start);
         double horizontalLengthSqr = delta.horizontalDistanceSqr();
         if (horizontalLengthSqr == 0) return;
-        for (var pos : unloadedInsulators) {
+        var end = edge.node2.getLocation().getLocation();
+        int minX = (int) Math.floor(Math.min(start.x, end.x) - 0.001) >> 4;
+        int maxX = (int) Math.floor(Math.max(start.x, end.x) + 0.001) >> 4;
+        int minZ = (int) Math.floor(Math.min(start.z, end.z) - 0.001) >> 4;
+        int maxZ = (int) Math.floor(Math.max(start.z, end.z) + 0.001) >> 4;
+        for (var column : cache.byChunk.subMap(minX, true, maxX, true).values())
+            for (var positions : column.subMap(minZ, true, maxZ, true).values())
+                addGaps(graph, edge, start, delta, horizontalLengthSqr, positions);
+    }
+
+    private void addGaps(TrackGraph graph, TrackEdge edge, Vec3 start, Vec3 delta,
+                         double horizontalLengthSqr, List<BlockPos> positions) {
+        for (var pos : positions) {
             var centre = Vec3.atBottomCenterOf(pos);
             var offset = centre.subtract(start);
             double fraction = (offset.x * delta.x + offset.z * delta.z) / horizontalLengthSqr;
@@ -183,6 +226,8 @@ public final class NativeRunningRails {
     }
 
     void finish() {
+        cache.indexGaps(unloadedInsulators);
+        Map<TrackEdge, EdgeCircuit> live = new IdentityHashMap<>();
         for (var graph : fedGraphs) {
             for (var location : graph.getNodes()) {
                 var from = graph.locateNode(location);
@@ -192,29 +237,56 @@ public final class NativeRunningRails {
                     addUnloadedGaps(graph, edge);
                     var points = taps.getOrDefault(edge, List.of());
                     if (!points.isEmpty()) points.sort(Comparator.comparingDouble(Tap::metres).thenComparing(Tap::key));
-                    PortId previous = port(first);
-                    double distance = 0;
-                    for (var point : points) {
-                        if (point.terminal() == null) {
-                            previous = null; // An insulator under the track breaks the running rail here.
-                        } else {
-                            var contact = port("tap/" + point.key());
-                            resistor("contact/" + point.key(), contact, point.terminal(), 0.01);
-                            if (previous != null) segment(previous, contact, point.metres() - distance);
-                            previous = contact;
-                        }
-                        distance = point.metres();
+                    double length = edge.getLength();
+                    var circuit = cache.edges.get(edge);
+                    if (circuit == null || !circuit.first().equals(first) || !circuit.last().equals(last)
+                            || circuit.length() != length || !circuit.taps().equals(points)) {
+                        circuit = bake(first, last, length, points);
                     }
-                    if (previous != null) segment(previous, port(last), edge.getLength() - distance);
+                    live.put(edge, circuit);
+                    for (var device : circuit.devices()) if (identities.add(device.id())) devices.add(device);
+                    branches.addAll(circuit.branches());
                 }
             }
         }
+        cache.edges = live;
     }
 
-    private void segment(PortId a, PortId b, double metres) {
+    private static EdgeCircuit bake(String first, String last, double length, List<Tap> points) {
+        var edgeDevices = new ArrayList<DeviceInput>();
+        var edgeBranches = new ArrayList<Branch>();
+        PortId previous = edgePort(first, edgeDevices);
+        double distance = 0;
+        for (var point : points) {
+            if (point.terminal() == null) {
+                previous = null; // An insulator under the track breaks the running rail here.
+            } else {
+                var contact = edgePort("tap/" + point.key(), edgeDevices);
+                resistor(edgeBranches, "contact/" + point.key(), contact, point.terminal(), 0.01);
+                if (previous != null) segment(edgeBranches, previous, contact, point.metres() - distance);
+                previous = contact;
+            }
+            distance = point.metres();
+        }
+        if (previous != null) segment(edgeBranches, previous, edgePort(last, edgeDevices), length - distance);
+        return new EdgeCircuit(first, last, length, List.copyOf(points), List.copyOf(edgeDevices), List.copyOf(edgeBranches));
+    }
+
+    private static PortId edgePort(String key, List<DeviceInput> devices) {
+        var owner = new DeviceId(id(key), 0);
+        var port = new PortId(owner, 0);
+        devices.add(new DeviceInput(owner, "ports", List.of(port), Map.of()));
+        return port;
+    }
+
+    private static void segment(List<Branch> branches, PortId a, PortId b, double metres) {
         var left = a.device().instance();
         var right = b.device().instance();
         String key = left.compareTo(right) < 0 ? left + "/" + right : right + "/" + left;
-        resistor(key, a, b, Math.max(0.00001, metres * RAIL_OHMS_PER_METRE));
+        // Standstill axle jitter is sub-millimetre. Round only the electrical length,
+        // after sorting contacts and cutting gaps. The maximum change is 25 nΩ
+        // per segment, or 0.25% of the 10 µΩ minimum segment resistance.
+        double electricalMetres = Math.rint(metres * 1000.0) / 1000.0;
+        resistor(branches, key, a, b, Math.max(0.00001, electricalMetres * RAIL_OHMS_PER_METRE));
     }
 }

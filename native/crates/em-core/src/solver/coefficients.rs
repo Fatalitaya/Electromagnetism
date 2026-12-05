@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
 };
 
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Clone, Hash, Eq, PartialEq)]
 pub(super) struct Key(Vec<u64>);
 
 impl Key {
