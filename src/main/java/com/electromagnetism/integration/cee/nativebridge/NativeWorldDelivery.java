@@ -27,6 +27,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
     private final Map<UUID,Reading> readings=new HashMap<>();
     private final Map<WaveformChannel,Reading> meterReadings=new HashMap<>();
     Optional<Reading> meterReading(WaveformChannel channel) { return Optional.ofNullable(meterReadings.get(channel)); }
+    final List<CeeSimulationAccess.ProtectionDelivery> tickEvents = new ArrayList<>();
     private record EventKey(UUID session,UUID event) {}
     private record Confirmation(Revision revision,double time,EffectOutcome outcome) {}
     private final Map<EventKey,Confirmation> confirmedEvents=new HashMap<>();
@@ -324,6 +325,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                 var result=deliverEffect(key.session(),event,historical,currentBranches,wiresByBranch,devicesByBranch);
                 receipt=new Confirmation(boundary.revision(),boundary.end(),result);
                 confirmedEvents.put(key,receipt);
+                tickEvents.add(new CeeSimulationAccess.ProtectionDelivery(key.session(),event,boundary.end(),result));
                 infrastructure.setDirty();
             } else if (receipt.revision()!=null && (!receipt.revision().equals(boundary.revision()) || receipt.time()!=boundary.end())) {
                 throw new IllegalStateException("Saved world effect belongs to a different accepted boundary");

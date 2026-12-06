@@ -204,6 +204,7 @@ impl TransientCircuit {
         end: f64,
         carrier: f64,
         accuracy: Accuracy,
+        policy: &mut GameStepPolicy,
     ) -> Result<Trial, SolveError> {
         const PHASES: usize = 64;
         let start = self.accepted.time_seconds;
@@ -300,6 +301,7 @@ impl TransientCircuit {
                 batch_end=index+1;
                 batch_error=1.0;
             }
+            let solved_stages = reconstructed.is_none();
             let attempt = async {
                 let points = match reconstructed {
                     Some(points) => points,
@@ -309,12 +311,14 @@ impl TransientCircuit {
                     }
                 };
                 let values = points.each_ref().map(|p| self.coordinates_of(p));
-                let trial = self
-                    .finish_game_stage(next, accuracy, points, phases)
+                let mut trial = self
+                    .finish_game_stage(next, accuracy, points, phases, true)
                     .await?;
+                trial.game_stage = solved_stages;
                 Ok::<_, SolveError>((values, trial))
             }
             .await;
+            let restart = policy.retry_end(t, next, attempt.as_ref().map(|(_, trial)| trial));
             match attempt {
                 Ok((values, trial)) if trial.error <= 1.0 => {
                     if history.len() == weights.len() {
@@ -330,16 +334,31 @@ impl TransientCircuit {
                     history.clear();
                     batch_end=index+1;
                     batch_error=1.0;
-                    let mut limit = h * 0.5;
-                    while self.accepted.time_seconds < next {
+                    let mut limit = restart.map_or(h * 0.5, |retry| retry - t);
+                    loop {
+                        let boundary = next;
+                        if self.accepted.time_seconds >= boundary { break; }
                         checkpoint().await;
                         let origin = self.accepted.time_seconds;
-                        let target = (origin + limit).min(next);
+                        let target = if policy.backward_euler() {
+                            (origin + limit.min(step)).min(boundary).min(self.accepted.sampler.next_time())
+                        } else {
+                            (origin + limit).min(boundary)
+                        };
                         if target <= origin {
                             return Err(rejected("Unrepresentable carrier recovery").into());
                         }
                         let seed = self.trial_seed(None);
-                        match seed.game_stage(target, accuracy).await {
+                        let trial = if policy.backward_euler() {
+                            seed.backward_euler_trial(target, accuracy, false).await
+                        } else {
+                            seed.game_stage(target, accuracy).await
+                        };
+                        if let Some(retry) = policy.retry_end(origin, target, trial.as_ref()) {
+                            limit = retry - origin;
+                            continue;
+                        }
+                        match trial {
                             Ok(mut trial) if trial.error <= 1.0 => {
                                 trial
                                     .end
@@ -347,7 +366,7 @@ impl TransientCircuit {
                                     .prepend_window(&self.accepted.measurements)?;
                                 worst = worst.max(trial.error);
                                 self.commit_owned_candidate(trial.end);
-                                limit *= 1.5;
+                                limit = (target - origin) * 1.5;
                             }
                             Err(e) if !e.retryable() => return Err(e),
                             _ if target - origin > accuracy.minimum_step => {
@@ -365,7 +384,7 @@ impl TransientCircuit {
             index += 1;
         }
         let grid_end=start+index as f64*step;
-        if grid_end.to_bits().abs_diff(end.to_bits())<=2 {
+        if !policy.backward_euler() && grid_end.to_bits().abs_diff(end.to_bits())<=2 {
             self.accepted.envelope=Some(std::sync::Arc::new(EnvelopeHistory {
                 carrier,modulation,end,next_slot:(first_slot+index)%PHASES,phases:histories,
             }));

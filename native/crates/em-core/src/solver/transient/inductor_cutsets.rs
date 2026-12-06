@@ -1,4 +1,4 @@
-use super::{DcBranch, Diagnostic, Element, InitialConditions, OpenWindings, rejected};
+use super::{DcBranch, Diagnostic, Element, InitialConditions, rejected};
 use crate::{solver::newton::InitialVoltageRow, state::InitialStorage, topology::Layout};
 use em_protocol::contract::{Id, PortId};
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ struct Region {
 #[derive(Default)]
 pub(super) struct CutsetInitialization {
     pub voltage_rows: Vec<InitialVoltageRow>,
-    pub transferred_fluxes: Vec<(Id, f64)>,
+    pub transferred_fluxes: Vec<(Id, InitialStorage)>,
     pub opening_loss_joules: f64,
 }
 
@@ -25,12 +25,10 @@ pub(super) fn prepare(
     branches: &[DcBranch],
     layout: &Layout,
     initial: &InitialConditions,
-    open: &OpenWindings,
     topology_changed: bool,
 ) -> Result<CutsetInitialization, Diagnostic> {
     let mut result = CutsetInitialization::default();
-    let held =
-        |b: &DcBranch| matches!(b.element, Element::Inductor { .. }) && !open.contains_key(&b.id);
+    let held = |b: &DcBranch| matches!(b.element, Element::Inductor { .. } | Element::Windings(_));
     if !branches.iter().any(held) {
         return Ok(result);
     }
@@ -74,95 +72,159 @@ pub(super) fn prepare(
         });
     }
 
-    let mut crossings = Vec::new();
+    // Each magnetic block has one or two independently oriented electrical ports.
+    // Retain both columns even when one winding lies entirely inside a region.
+    let mut blocks = Vec::new();
     for branch in branches.iter().filter(|b| held(b)) {
-        let positive = membership[&branch.positive];
-        let negative = membership[&branch.negative];
-        if positive == negative {
+        let ports: Vec<_> = branch.ports().collect();
+        let edges = branch.element.electrical_edges();
+        let ends: Vec<_> = edges.iter().map(|&(a, b)| (ports[a], ports[b])).collect();
+        if ends.iter().all(|(a, b)| membership[a] == membership[b]) {
             continue;
         }
-        let Element::Inductor { henries } = branch.element else {
-            unreachable!()
+        let (currents, inverse, resistance) = match (&branch.element, initial.get(&branch.id)) {
+            (Element::Inductor { henries }, Some(InitialStorage::FluxWebers(flux))) => (
+                [flux / henries, 0.0],
+                [[1.0 / henries, 0.0], [0.0, 0.0]],
+                [0.0, 0.0],
+            ),
+            (Element::Windings(m), Some(InitialStorage::WindingFluxes { primary, secondary })) => {
+                let (ip, is) = m.currents(*primary, *secondary);
+                let (pp, sp) = m.currents(1.0, 0.0);
+                let (ps, ss) = m.currents(0.0, 1.0);
+                (
+                    [ip, is],
+                    [[pp, ps], [sp, ss]],
+                    [m.primary_ohms, m.secondary_ohms],
+                )
+            }
+            _ => return Err(rejected("Missing magnetic cutset storage")),
         };
-        let Some(InitialStorage::FluxWebers(flux)) = initial.get(&branch.id) else {
-            return Err(rejected("Missing inductor flux"));
-        };
-        let current = flux / henries;
-        crossings.push((branch.id, positive, negative, henries, *flux));
-        for (region, sign) in [(positive, 1.0), (negative, -1.0)] {
-            let r = &mut regions[region];
-            r.net_current += sign * current;
-            r.absolute_current += current.abs();
-            r.inverse_inductance += 1.0 / henries;
-            for (port, weight) in [(branch.positive, sign), (branch.negative, -sign)] {
-                if let Some(column) = layout.rows[&port] {
-                    r.coefficients.push((column, weight / henries));
+        for (i, &(a, b)) in ends.iter().enumerate() {
+            if membership[&a] == membership[&b] {
+                continue;
+            }
+            for (port, sign) in [(a, 1.0), (b, -1.0)] {
+                let region = &mut regions[membership[&port]];
+                region.net_current += sign * currents[i];
+                region.absolute_current += currents[i].abs();
+                region.inverse_inductance += inverse[i][i];
+                // Differentiated KCL: A L^-1 (v - R i) = 0.
+                for (j, &(dot, ret)) in ends.iter().enumerate() {
+                    let weight = sign * inverse[i][j];
+                    for (column, coeff) in [
+                        (layout.rows[&dot], weight),
+                        (layout.rows[&ret], -weight),
+                        (
+                            layout.mappings[layout.branch_indices[&branch.id]][2 + 2 * j],
+                            -weight * resistance[j],
+                        ),
+                    ] {
+                        if let Some(col) = column {
+                            region.coefficients.push((col, coeff));
+                        }
+                    }
                 }
             }
         }
+        blocks.push((branch, ends, inverse));
     }
-
-    if regions
-        .iter()
-        .any(|r| !r.net_current.is_finite() || !r.inverse_inductance.is_finite())
-    {
-        return Err(rejected("Non-finite inductor cutset"));
-    }
-    if regions
-        .iter()
-        .any(|r| r.net_current.abs() > 1e-12 + 1e-9 * r.absolute_current)
-    {
+    let inconsistent = |r: &Region| {
+        !r.net_current.is_finite()
+            || !r.inverse_inductance.is_finite()
+            || r.net_current.abs() > 1e-12 + 1e-9 * r.absolute_current
+    };
+    if regions.iter().any(inconsistent) {
         if !topology_changed {
             return Err(rejected(
-                "Initial inductor currents violate Kirchhoff's current law across a cutset",
+                "Initial winding currents violate Kirchhoff's current law across a cutset",
             ));
         }
-        // Opening a current-carrying neutral imposes a new KCL condition. Nodal voltage impulses
-        // adjust cut fluxes by potential differences while conserving loop flux.
+        // One region per galvanic component already contains its reference node.
+        // Removing that row gives independent incidence rows and an SPD impulse system.
         let mut rhs = Vec::new();
         let rows: Vec<_> = regions
             .iter()
             .map(|r| {
                 r.row.filter(|_| r.inverse_inductance > 0.0).map(|_| {
-                    let row = rhs.len();
                     rhs.push(r.net_current);
-                    row
+                    rhs.len() - 1
                 })
             })
             .collect();
         let mut matrix = crate::solver::sparse::Matrix::new(rhs.len())?;
-        for &(_, positive, negative, henries, _) in &crossings {
-            for (a, b) in [(positive, negative), (negative, positive)] {
-                if let Some(row) = rows[a] {
-                    matrix.add(row, row, 1.0 / henries)?;
-                    if let Some(col) = rows[b] {
-                        matrix.add(row, col, -1.0 / henries)?;
+        for (_, ends, inverse) in &blocks {
+            for (i, &(a, b)) in ends.iter().enumerate() {
+                if membership[&a] == membership[&b] {
+                    continue;
+                }
+                for (port, sign) in [(a, 1.0), (b, -1.0)] {
+                    let Some(row) = rows[membership[&port]] else {
+                        continue;
+                    };
+                    for (j, &(dot, ret)) in ends.iter().enumerate() {
+                        if membership[&dot] == membership[&ret] {
+                            continue;
+                        }
+                        for (other, orientation) in [(dot, 1.0), (ret, -1.0)] {
+                            if let Some(col) = rows[membership[&other]] {
+                                matrix.add(row, col, sign * inverse[i][j] * orientation)?;
+                            }
+                        }
                     }
                 }
             }
         }
         let impulse = matrix.solve(&rhs)?;
-        for region in &mut regions {
-            region.net_current = 0.0;
-            region.absolute_current = 0.0;
+        let potential = |p: PortId| rows[membership[&p]].map_or(0.0, |i| impulse[i]);
+        for r in &mut regions {
+            r.net_current = 0.0;
+            r.absolute_current = 0.0;
         }
-        for (id, positive, negative, henries, flux) in crossings {
-            let change = rows[negative].map_or(0.0, |i| impulse[i])
-                - rows[positive].map_or(0.0, |i| impulse[i]);
-            let retained = flux + change;
-            let current = retained / henries;
-            for (region, sign) in [(positive, 1.0), (negative, -1.0)] {
-                regions[region].net_current += sign * current;
-                regions[region].absolute_current += current.abs();
+        for (branch, ends, inverse) in blocks {
+            let mut delta_flux = [0.0; 2];
+            for (j, &(a, b)) in ends.iter().enumerate() {
+                delta_flux[j] = potential(b) - potential(a);
             }
-            result.transferred_fluxes.push((id, retained));
-            result.opening_loss_joules += 0.5 * change * (change / henries);
+            let storage = match initial[&branch.id] {
+                InitialStorage::FluxWebers(flux) => {
+                    InitialStorage::FluxWebers(flux + delta_flux[0])
+                }
+                InitialStorage::WindingFluxes { primary, secondary } => {
+                    InitialStorage::WindingFluxes {
+                        primary: primary + delta_flux[0],
+                        secondary: secondary + delta_flux[1],
+                    }
+                }
+                _ => unreachable!(),
+            };
+            // Validate currents reconstructed from the flux values that the integrator receives.
+            let retained = match (&branch.element, &storage) {
+                (Element::Inductor { henries }, InitialStorage::FluxWebers(flux)) => {
+                    [flux / henries, 0.0]
+                }
+                (Element::Windings(m), InitialStorage::WindingFluxes { primary, secondary }) => {
+                    let (ip, is) = m.currents(*primary, *secondary);
+                    [ip, is]
+                }
+                _ => unreachable!(),
+            };
+            for (i, &(a, b)) in ends.iter().enumerate() {
+                let change = inverse[i][0] * delta_flux[0] + inverse[i][1] * delta_flux[1];
+                if membership[&a] != membership[&b] {
+                    for (port, sign) in [(a, 1.0), (b, -1.0)] {
+                        let r = &mut regions[membership[&port]];
+                        r.net_current += sign * retained[i];
+                        r.absolute_current += retained[i].abs();
+                    }
+                }
+                result.opening_loss_joules += 0.5 * delta_flux[i] * change;
+            }
+            result.transferred_fluxes.push((branch.id, storage));
         }
-        if regions.iter().any(|r| {
-            !r.net_current.is_finite() || r.net_current.abs() > 1e-12 + 1e-9 * r.absolute_current
-        }) {
+        if regions.iter().any(inconsistent) {
             return Err(rejected(
-                "Inconsistent inductor currents after topology transfer",
+                "Inconsistent winding currents after topology transfer",
             ));
         }
     }

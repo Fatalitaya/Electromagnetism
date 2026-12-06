@@ -335,7 +335,7 @@ impl Binding {
         crate::solver::progress::newton_trial();
         for _ in 0..48 {
             crate::solver::cooperative::checkpoint().await;
-            crate::solver::progress::newton_iteration();
+            let _iteration = crate::solver::progress::newton_iteration();
             let mut total = [[0.0; 6]; 2];
             let mut slope = [[[0.0; 6]; 2]; 2];
             let mut impedance = fixed;

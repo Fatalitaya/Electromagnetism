@@ -10,6 +10,13 @@ pub struct ThermalResistor {
     pub ambient_kelvin: f64,
     pub trip_kelvin: Option<f64>,
 }
+pub(crate) struct ThermalBalance {
+    pub residual: [f64; 4],
+    pub jacobian: [f64; 16],
+    pub heat_joules: f64,
+    pub cooling_watts: f64,
+}
+
 impl ThermalResistor {
     fn base_parameters(self) -> [f64; 5] {
         [
@@ -44,7 +51,7 @@ impl ThermalResistor {
         }
         Ok(())
     }
-    pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
+    pub(crate) fn balance(self, x: &[f64]) -> Result<ThermalBalance, Diagnostic> {
         self.validate()?;
         if x.len() != 4
             || x.iter().any(|v| !v.is_finite())
@@ -65,13 +72,13 @@ impl ThermalResistor {
         let current = x[2];
         let cooling = self.conductance_watts_per_kelvin * x[3];
         let heat = self.heat_capacity_joules_per_kelvin * x[3];
-        let residual = vec![
+        let residual = [
             current,
             -current,
             x[0] - x[1] - resistance * current,
             cooling - resistance * current * current,
         ];
-        let jac = vec![
+        let jacobian = [
             0.0,
             0.0,
             1.0,
@@ -89,15 +96,20 @@ impl ThermalResistor {
             -2.0 * resistance * current,
             self.conductance_watts_per_kelvin - dr * current * current,
         ];
-        let mut qjac = vec![0.0; 16];
-        qjac[15] = self.heat_capacity_joules_per_kelvin;
-        if residual.iter().chain(&jac).any(|v| !v.is_finite()) || !heat.is_finite() {
+        if residual.iter().chain(&jacobian).any(|v| !v.is_finite()) || !heat.is_finite() {
             return Err(rejected("Non-finite electrothermal candidate"));
         }
+        Ok(ThermalBalance { residual, jacobian, heat_joules: heat, cooling_watts: cooling })
+    }
+
+    pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
+        let balance = self.balance(x)?;
+        let mut qjac = super::zero_jacobian(16);
+        qjac[15] = self.heat_capacity_joules_per_kelvin;
         Ok(Evaluation {
-            residual,
-            charge: vec![0.0, 0.0, 0.0, heat],
-            residual_jacobian: jac,
+            residual: balance.residual.to_vec(),
+            charge: vec![0.0, 0.0, 0.0, balance.heat_joules],
+            residual_jacobian: super::jacobian_values(&balance.jacobian),
             charge_jacobian: qjac,
             residual_units: vec![
                 ResidualUnit::Ampere,
@@ -105,8 +117,8 @@ impl ThermalResistor {
                 ResidualUnit::Volt,
                 ResidualUnit::Watt,
             ],
-            stored_joules: heat,
-            dissipated_watts: cooling,
+            stored_joules: balance.heat_joules,
+            dissipated_watts: balance.cooling_watts,
         })
     }
 }

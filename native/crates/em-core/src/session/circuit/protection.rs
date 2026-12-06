@@ -116,7 +116,7 @@ impl CircuitSession {
             .collect::<std::collections::HashSet<_>>();
         let mut explicit = std::collections::HashSet::new();
         for id in &destroyed {
-            if !explicit.insert(*id) || !self.kernel.branches.iter().any(|b| b.id == *id) {
+            if !explicit.insert(*id) || !self.kernel.layout.branch_indices.contains_key(id) {
                 return Err(rejected("Duplicate or unknown destroyed physical branch"));
             }
             removed.insert(*id);
@@ -129,21 +129,10 @@ impl CircuitSession {
             .filter(|b| removed.contains(&b.id))
             .map(|b| b.stored_joules)
             .sum::<f64>();
-        let branches = self
-            .kernel
-            .branches
-            .iter()
-            .filter(|b| !removed.contains(&b.id))
-            .cloned()
-            .collect::<Vec<_>>();
-        let layout = crate::topology::Layout::compile(&branches)?;
         let mut original = self.kernel.clone();
         for event in &self.pending_events {
             if event.action != 0 {
-                let index = original
-                    .branches
-                    .iter()
-                    .position(|b| b.id == event.branch)
+                let &index = original.layout.branch_indices.get(&event.branch)
                     .ok_or_else(|| rejected("Missing relay event target"))?;
                 let Element::Relay { ref mut active, .. } = std::sync::Arc::make_mut(&mut original.branches)[index].element
                 else {
@@ -152,22 +141,16 @@ impl CircuitSession {
                 *active = event.action == 2;
             }
         }
-        let branches = branches
-            .into_iter()
-            .map(|mut b| {
-                if let Some(old) = original.branches.iter().find(|o| o.id == b.id) {
-                    b.element = old.element.clone();
-                }
-                b
-            })
-            .collect::<Vec<_>>();
-        // Stop a probe at the event boundary when its endpoint is destroyed, avoiding spurious
-        // zero samples afterwards.
-        original.accepted.sampler.channels.retain(|channel| {
-            let a = layout.components.get(&channel.channel.positive);
-            let b = layout.components.get(&channel.channel.negative);
-            a.is_some() && a == b
-        });
+        let branches = original.branches.iter().filter(|b| !removed.contains(&b.id)).cloned().collect::<Vec<_>>();
+        // Scope channels on a disconnected component must stop at this boundary.
+        if !original.accepted.sampler.channels.is_empty() {
+            let layout = crate::topology::Layout::compile(&branches)?;
+            original.accepted.sampler.channels.retain(|channel| {
+                let a = layout.components.get(&channel.channel.positive);
+                let b = layout.components.get(&channel.channel.negative);
+                a.is_some() && a == b
+            });
+        }
         let mut candidate = original.with_topology(branches, true)?;
         candidate.accepted.energy.removed_joules = self.accepted().energy.removed_joules;
         candidate.accepted.energy.dissipated_joules += released;
@@ -177,12 +160,12 @@ impl CircuitSession {
         self.kernel = candidate;
         self.revision = revision;
         self.pending_events.clear();
-        self.cached = None; self.localization = None; self.trial.pending = None;
+        self.cached = None; self.localization = None; self.trial = Default::default();
         self.parameter_cached = None;
         self.topology_cached = None;
         self.subscription_cached = None;
         self.event_cached = Some((include_damage_targets, revision, accepted_time, ids, destroyed));
-        self.suggested_step = self.max_step_seconds;
+        self.reset_step_after_edit();
         Ok(())
     }
 }

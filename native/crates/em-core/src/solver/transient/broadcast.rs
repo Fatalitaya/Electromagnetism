@@ -469,7 +469,11 @@ impl TransientCircuit {
                 state.energy.source_absorbed_joules += h * external.max(0.0);
                 state.energy.dissipated_joules += h * p.dissipated_watts;
                 state.energy.stored_joules += p.stored_joules;
-                state.measurements.branches[i].integrate(old, p, h)?;
+                let work = match b.element {
+                    Element::Capacitor { farads } => Some(storage_work(farads, old.voltage, None, p.voltage)?),
+                    _ => None,
+                };
+                state.measurements.branches[i].integrate_stage(old, p, h, h, work)?;
             }
             state
                 .sampler

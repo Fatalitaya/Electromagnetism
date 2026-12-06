@@ -53,6 +53,50 @@ pub struct Evaluation {
     pub dissipated_watts: f64,
 }
 
+// A two-stage residual evaluation holds four Jacobians concurrently. Workers
+// own their buffers even when a cooperative solve suspends on another thread.
+thread_local! {
+    static JACOBIANS: std::cell::RefCell<Vec<Vec<f64>>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+fn jacobian_buffer() -> Vec<f64> {
+    JACOBIANS.with_borrow_mut(|buffers| buffers.pop().unwrap_or_default())
+}
+
+fn zero_jacobian(entries: usize) -> Vec<f64> {
+    let mut values = jacobian_buffer();
+    values.resize(entries, 0.0);
+    values
+}
+
+fn jacobian_values(entries: &[f64]) -> Vec<f64> {
+    let mut values = jacobian_buffer();
+    values.extend_from_slice(entries);
+    values
+}
+
+impl Evaluation {
+    pub(crate) fn into_charge(mut self) -> Vec<f64> {
+        std::mem::take(&mut self.charge)
+    }
+}
+
+impl Drop for Evaluation {
+    fn drop(&mut self) {
+        let _ = JACOBIANS.try_with(|buffers| {
+            let mut buffers = buffers.borrow_mut();
+            for matrix in [&mut self.residual_jacobian, &mut self.charge_jacobian] {
+                if buffers.len() < 4 && matrix.capacity() != 0 {
+                    matrix.clear();
+                    buffers.push(std::mem::take(matrix));
+                }
+            }
+        });
+    }
+}
+
 pub trait DeviceModel {
     fn unknown_count(&self) -> usize;
     /// Candidate evaluation reads history. Energy is committed when the candidate is accepted.

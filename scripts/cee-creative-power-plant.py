@@ -1,6 +1,7 @@
 """Run the creative plant benchmark against the local AutoJS server."""
 import argparse
 import json
+import math
 import sys
 import time
 from functools import partial
@@ -13,11 +14,22 @@ SCENE = r"""
 // Run setup in an empty, loaded area including the support layer, then connect on a later game
 // tick. The origin is the northwest corner at device height in the overworld. Each consecutive
 // pair of terminals defines one copper run.
+var ceeWiringSamples, ceeLiftedWires;
 (function () {
     var action = typeof ceeSceneAction === 'undefined' ? 'observe' : String(ceeSceneAction);
+    if(action==='next-sample') {
+        if(!ceeWiringSamples)throw new Error('No wiring sample window');
+        return JSON.stringify(ceeWiringSamples.rows.shift() || null);
+    }
+    var windowFault=ceeWireFault;
     var scenario = typeof ceeScenario === 'undefined' ? 'plant' : String(ceeScenario);
-    var shorted = scenario === 'half-wave-short', rectifier = shorted || scenario === 'full-wave';
-    if (!rectifier && scenario !== 'plant') throw new Error('Unknown scenario '+scenario);
+    var shorted = scenario === 'half-wave-short';
+    // Both open faults reuse the intact six-pulse bridge. Lift one real copper run under load.
+    var openWire = scenario === 'full-wave-phase-open' ? ['txA.2','lowA.0'] :
+        scenario === 'full-wave-load-open' ? ['highC.0','load.0'] : null;
+    var rectifier = shorted || !!openWire || scenario === 'full-wave';
+    var dc = scenario === 'dc-fault-bench';
+    if (!rectifier && !dc && scenario !== 'plant') throw new Error('Unknown scenario '+scenario);
     var origin = typeof ceeSceneOrigin === 'undefined' ? [shorted ? 144 : rectifier ? 160 : 112, -59, 8] : ceeSceneOrigin;
     if (origin.length !== 3 || origin.some(function(v){return typeof v !== 'number' || !isFinite(v) || v !== Math.floor(v);}))
         throw new Error('Origin requires three integer block coordinates');
@@ -153,9 +165,23 @@ SCENE = r"""
         if (shorted) wires.push(['lowA.1','lowC.1']);
         else net('positive','highA.0 highB.0 highC.0 load.0');
     }
-    if (rectifier) rectifierLayout(); else plantLayout();
+    function dcLayout() {
+        part('exciter','creative_battery',1,1,2,{ac:'false'});
+        part('aux','creative_battery',1,5,2,{ac:'false'});
+        ballast('feed',3,1,100); ballast('auxFeed',3,5,100);
+        ballast('load',5,1,120); ballast('charge',7,1,100); ballast('coilFeed',9,1,100);
+        part('cap','capacitor',7,5,2); part('coil','inductor',9,5,2);
+        part('diode','diode',11,1,2); ballast('diodeLoad',11,5,120);
+        net('main source','exciter.0 feed.0'); net('auxiliary source','aux.0 auxFeed.0');
+        net('standby','auxFeed.1');
+        net('positive','feed.1 load.0 charge.0 coilFeed.0 diode.1');
+        net('return','exciter.1 load.1 cap.1 coil.1 diodeLoad.1 aux.1');
+        net('RC','charge.1 cap.0'); net('RL','coilFeed.1 coil.0');
+        net('diode load','diode.0 diodeLoad.0');
+    }
+    if (rectifier) rectifierLayout(); else if (dc) dcLayout(); else plantLayout();
 
-    var width = rectifier ? 5 : 27, depth = rectifier ? 12 : 19, control = [22,0,5];
+    var width = rectifier ? 5 : dc ? 13 : 27, depth = rectifier ? 12 : dc ? 7 : 19, control = [22,0,5];
     var kinds = {}, occupied = {}, supports = {};
     function key(x,y,z) { return [x,y,z].join(','); }
     items.forEach(function (i) {
@@ -170,9 +196,9 @@ SCENE = r"""
     });
     var summary = {action:action,scenario:scenario,origin:origin,dimensions:[width,rectifier ? 4 : 3,depth],blocks:items.length,
         blockTypes:Object.keys(kinds).length,wires:wires.length};
-    if (shorted) summary.liveFaultWire=faultWire;
+    if (shorted || openWire) summary.liveFaultWire=openWire || faultWire;
     if (action==='layout') {summary.devices=items; summary.nets=nets; summary.connections=wires; return JSON.stringify(summary);}
-    if (['inspect','setup','connect','observe','benchmark','start','stop','signal-high','signal-low'].indexOf(action)<0 && !(shorted && action==='fault'))
+    if (['inspect','setup','connect','observe','benchmark','sample-window','start','stop','signal-high','signal-low'].indexOf(action)<0 && !((shorted || openWire) && action==='fault') && !(openWire && action==='repair') && !(ceeWireFault && (action==='apply-wiring' || action==='restore-wiring')))
         throw new Error('Unknown action '+action);
     if (rectifier && action.indexOf('signal-')===0) throw new Error('No control signal on '+scenario);
     var Pos=Java.loadClass('net.minecraft.core.BlockPos'), Registry=Java.loadClass('net.minecraft.core.registries.BuiltInRegistries');
@@ -191,17 +217,47 @@ SCENE = r"""
     function entity(i){return level.getBlockEntity(at(i));}
     function block(id){if(!Registry.BLOCK.containsKey(Id.parse(id)))throw new Error('Missing block '+id);return Registry.BLOCK.get(Id.parse(id));}
     function setting(i,value){var be=entity(i);be.getBehaviour(Scroll.TYPE).setValue(value);be.setChanged();be.sendData();}
-    function voltage(v){var i=byName.exciter;setting(i,v*1000);device(i).voltage=v;device(i).acFrequency=0;device(i).phaseOffset=0;}
+    function voltage(v,i){i=i || byName.exciter;setting(i,v*1000);device(i).voltage=v;device(i).acFrequency=0;device(i).phaseOffset=0;}
     function speed(v){var be=entity(byName.drive);be.generatedSpeed.setValue(v);be.setChanged();be.sendData();}
+    if(windowFault && windowFault.captureEvent){
+        var folder=Java.loadClass('java.lang.System').getenv('EM_TICK_CAPTURE_DIR');
+        if(folder){
+            var eventName=String(windowFault.captureEvent);
+            if(!/^[a-z0-9-]+$/.test(eventName))throw new Error('Invalid capture event name');
+            var marker=Java.loadClass('java.nio.file.Paths').get(folder).resolve('event');
+            Java.loadClass('java.nio.file.Files').writeString(marker,eventName+'-'+level.getGameTime());
+        }
+    }
     var switchPos=pos(control[0],control[1],control[2]), red=block('minecraft:redstone_block');
     // Allow the remaining sources to be isolated after partial removal or damage.
+    function stopSampling(){
+        if(ceeWiringSamples && ceeWiringSamples.active){
+            Java.loadClass('net.neoforged.neoforge.common.NeoForge').EVENT_BUS.unregister(ceeWiringSamples.listener);
+            ceeWiringSamples.active=false;
+        }
+    }
     if(action==='stop'){
+        stopSampling();
         summary.stopped=[];summary.unavailable=[];
-        (rectifier ? ['drive'] : ['drive','exciter']).forEach(function(name){
+        (rectifier ? ['drive'] : dc ? ['exciter','aux'] : ['drive','exciter']).forEach(function(name){
             var i=byName[name];
             if(!level.isLoaded(at(i)) || !level.getBlockState(at(i)).is(block(i.kind)) || !entity(i) || (i.pins && !device(i))) summary.unavailable.push(name);
-            else {if(name==='drive')speed(0);else voltage(0);summary.stopped.push(name);}
+            else {if(name==='drive')speed(0);else voltage(0,i);summary.stopped.push(name);}
         });
+        if(ceeWireFault && ceeWireFault.add){
+            var Connection=Java.loadClass('com.george_vi.electroenergetics.foundation.nodes.InWorldNodeConnection');
+            var endpoint=function(key){
+                var parts=key.split('.'), item=byName[parts[0]], pin=Number(parts[1]);
+                if(!item || parts.length!==2 || pin<0 || pin>=item.pins)throw new Error('Invalid fixture terminal '+key);
+                return new Node(pin,at(item));
+            };
+            ceeWireFault.add.forEach(function(w){
+                if(wires.some(function(base){return sameWire(w,base);}))throw new Error('Refusing to remove normal wire '+w);
+                var a=endpoint(w[0]), b=endpoint(w[1]);
+                if(data.isConnected(a,b))data.removeConnection(new Connection(a,b));
+                if(data.isConnected(a,b))throw new Error('Could not remove temporary wire '+w);
+            });
+        }
         if(shorted){
             var a=new Node(1,at(byName.lowC)), b=new Node(0,at(byName.brush));
             if(data.isConnected(a,b)){
@@ -245,12 +301,13 @@ SCENE = r"""
             b.setPlacedBy(level,p,i.state,placer,new Stack(b.asItem()));
             if(i.pins && !device(i))throw new Error('Device registration failed '+i.name);
             if(i.name==='drive')speed(0);
-            if(i.name==='exciter')voltage(0);
+            if(i.name==='exciter' || i.name==='aux')voltage(0,i);
             if(i.ohms){entity(i).setResistance(i.ohms);entity(i).setChanged();entity(i).sendData();}
             if(i.name==='divider'){setting(i,1000000);device(i).resistance=1000;}
             if(i.kind===cee+'transformer'){setting(i,42);device(i).ratio=1;}
             if(i.name==='fixture')device(i).setInstalledBulb(Registry.ITEM.get(bulbId),null);
         });
+        summary.tick=level.getGameTime();
         return JSON.stringify(summary);
     }
     var nodes={};
@@ -276,11 +333,67 @@ SCENE = r"""
         summary.faultClosed=data.isConnected(nodes[faultWire[0]],nodes[faultWire[1]]);
         if(summary.faultClosed)faultWire.forEach(function(e){counts[e]=(counts[e]||0)+1;});
     }
+    function connected(w){return data.isConnected(nodes[w[0]],nodes[w[1]]);}
+    function sameWire(a,b){return (a[0]===b[0] && a[1]===b[1]) || (a[0]===b[1] && a[1]===b[0]);}
+    if(ceeWireFault){
+        ceeWireFault.remove.concat(ceeWireFault.add).forEach(function(w,index){
+            if(!nodes[w[0]] || !nodes[w[1]] || w[0].split('.')[0]===w[1].split('.')[0] ||
+                wires.some(function(base){return sameWire(w,base);}) !== (index<ceeWireFault.remove.length))
+                throw new Error('Invalid fault wire '+w);
+        });
+        summary.addedFaultWires=ceeWireFault.add.filter(connected);
+        summary.addedFaultWires.forEach(function(w){w.forEach(function(e){counts[e]=(counts[e]||0)+1;});});
+    }
     Object.keys(nodes).forEach(function(e){
         if(data.getConnections(nodes[e]).size()!==(counts[e]||0))throw new Error('Unexpected external wire at '+e);
     });
+    var beforeStorage=null;
+    if(action==='apply-wiring' || action==='restore-wiring'){
+        if(missing.some(function(w){return !ceeWireFault.remove.some(function(f){return sameWire(w,f);});}))
+            throw new Error('Unrelated missing wire; cannot switch this fixture');
+        var applying=action==='apply-wiring';
+        beforeStorage=storageReadings();
+        var remove=applying ? ceeWireFault.remove : ceeWireFault.add;
+        var add=applying ? ceeWireFault.add : ceeWireFault.remove;
+        var Connection=Java.loadClass('com.george_vi.electroenergetics.foundation.nodes.InWorldNodeConnection');
+        var key=scenario+'/'+origin.join(',')+'/'+JSON.stringify(ceeWireFault.remove);
+        if(typeof ceeLiftedWires==='undefined')ceeLiftedWires={};
+        if(applying && !ceeLiftedWires[key]){
+            var originals={};
+            remove.forEach(function(w){
+                var entry=data.wireSimulationState.getConnection(new Connection(nodes[w[0]],nodes[w[1]]));
+                if(!entry)throw new Error('Missing original wire '+w);
+                originals[w.join('/')]=entry.wireData;
+            });
+            ceeLiftedWires[key]=originals;
+        }
+        remove.forEach(function(w){
+            if(connected(w))data.removeConnection(new Connection(nodes[w[0]],nodes[w[1]]));
+            if(connected(w))throw new Error('Could not open '+w);
+        });
+        add.forEach(function(w){
+            var a=nodes[w[0]], b=nodes[w[1]];
+            if(!connected(w)){
+                var wire=applying ? Wire.ofLength(Types.STANDARD.get(),Math.sqrt(a.sourcePos().distSqr(b.sourcePos()))+1)
+                    : ceeLiftedWires[key][w.join('/')];
+                data.connect(a,b,wire);
+            }
+            if(!connected(w))throw new Error('Could not connect '+w);
+            if(!applying){
+                var original=ceeLiftedWires[key][w.join('/')];
+                var restored=data.wireSimulationState.getConnection(new Connection(a,b)).wireData;
+                var types=Java.loadClass('java.util.Collections').singleton(original.wireType());
+                if(restored.length!==original.length || !types.contains(restored.wireType()))
+                    throw new Error('Restored wire type or length changed at '+w);
+            }
+        });
+        if(!applying)delete ceeLiftedWires[key];
+        missing=wires.filter(function(w){return !connected(w);});
+        summary.addedFaultWires=ceeWireFault.add.filter(connected);
+        if(!ceeWireFault.samples)return JSON.stringify({tick:level.getGameTime()});
+    }
     if(action==='connect'){
-        if((!rectifier && device(byName.exciter).voltage!==0) || entity(byName.drive).getSpeed()!==0)throw new Error('Stop sources before wiring');
+        if((!rectifier && device(byName.exciter).voltage!==0) || (dc ? device(byName.aux).voltage!==0 : entity(byName.drive).getSpeed()!==0))throw new Error('Stop sources before wiring');
         missing.forEach(function(w){
             var a=nodes[w[0]],b=nodes[w[1]];
             data.connect(a,b,Wire.ofLength(Types.STANDARD.get(),Math.sqrt(a.sourcePos().distSqr(b.sourcePos()))+1));
@@ -288,9 +401,29 @@ SCENE = r"""
         });
         summary.added=missing.length;return JSON.stringify(summary);
     }
-    if(action!=='observe' && action!=='benchmark' && missing.length)throw new Error('Missing '+missing.length+' wires; run connect');
-    if(action==='start'){if(!rectifier)voltage(60);speed(rectifier ? 256 : 128);}
-    if(action==='fault' && !summary.faultClosed){
+    if(openWire && (action==='fault' || action==='repair')){
+        if(missing.some(function(w){return w[0]!==openWire[0] || w[1]!==openWire[1];}))
+            throw new Error('Unexpected missing wire before switching '+openWire.join(' -> '));
+        var a=nodes[openWire[0]], b=nodes[openWire[1]];
+        if(action==='fault'){
+            if(entity(byName.rotor).getSpeed()!==256)throw new Error('Rotor must be at 256 rpm before opening the wire');
+            if(data.isConnected(a,b)){
+                var Connection=Java.loadClass('com.george_vi.electroenergetics.foundation.nodes.InWorldNodeConnection');
+                data.removeConnection(new Connection(a,b));
+            }
+        }else if(!data.isConnected(a,b)){
+            data.connect(a,b,Wire.ofLength(Types.STANDARD.get(),Math.sqrt(a.sourcePos().distSqr(b.sourcePos()))+1));
+        }
+        if(data.isConnected(a,b)!==(action==='repair'))throw new Error('Wire switch failed '+openWire.join(' -> '));
+        summary.tick=level.getGameTime();
+        return JSON.stringify(summary);
+    }
+    if(action!=='observe' && action!=='benchmark' && action!=='apply-wiring' && missing.length)throw new Error('Missing '+missing.length+' wires; run connect');
+    if(action==='start'){
+        if(dc){voltage(12);voltage(6,byName.aux);}
+        else {if(!rectifier)voltage(60);speed(rectifier ? 256 : 128);}
+    }
+    if(shorted && action==='fault' && !summary.faultClosed){
         if(entity(byName.rotor).getSpeed()!==256)throw new Error('Rotor must be at 256 rpm before closing the fault');
         var a=nodes[faultWire[0]],b=nodes[faultWire[1]];
         data.connect(a,b,Wire.ofLength(Types.STANDARD.get(),Math.sqrt(a.sourcePos().distSqr(b.sourcePos()))+1));
@@ -304,42 +437,146 @@ SCENE = r"""
     }
     function reading(name,role){
         var owner=device(byName[name]);
+        if(!owner)return null;
         var id=name==='meter' ? World.meterBranchId(owner,0) : World.branchId(owner,role);
+        if(summary.branchDomains){
+            var domain=data.ticker.electromagnetism$solvingDomain(id);
+            summary.branchDomains[name+'/'+role]=domain.isPresent()?String(domain.get()):null;
+        }
         var v=data.ticker.electromagnetism$reading(id);
         if(!v.isPresent())return null;
         var r=v.get();
         return {from:r.windowStart(),to:r.windowEnd(),endV:r.endVoltage(),meanV:r.meanVoltage(),rmsV:r.rmsVoltage(),rmsA:r.rmsCurrent(),
-            watts:r.activePower(),absorbedJ:r.totalAbsorbedEnergy(),
+            endA:r.endCurrent(),meanA:r.meanCurrent(),phase:r.phase().isPresent()?r.phase().getAsDouble():null,
+            watts:r.activePower(),absorbedJ:r.totalAbsorbedEnergy(),workJ:r.absorbedEnergy()-r.returnedEnergy(),
+            dissipatedJ:r.dissipatedEnergy(),
             kelvin:r.temperatureKelvin().isPresent()?r.temperatureKelvin().getAsDouble():null};
+    }
+    function storageReadings(){
+        if(dc)return {cap:reading('cap','main'),coil:reading('coil','main')};
+        var result={};
+        ['A','B','C'].forEach(function(p){
+            var tx='tx'+p;
+            result['winding'+p]=reading(tx,'main');
+            result['copper'+p]=reading(tx,'winding-heat/1');
+            result['meter'+p]=reading(tx,'secondary-meter');
+        });
+        return result;
     }
     summary.missing=missing;summary.tick=level.getGameTime();
     summary.status=String(data.ticker.electromagnetism$nativeStatus());
     summary.blockers=String(data.ticker.electromagnetism$inspectInputs().blockers());
-    summary.rpm=entity(byName.rotor).getSpeed();
-    if(rectifier){
-        summary.excitation=entity(byName.rotor).electromagnetism$permanentExcitation();
-        summary.readings={};
-        ['A','B','C'].forEach(function(p){
-            summary.readings['tx'+p]=reading('tx'+p,'secondary-voltage');
-            summary.readings['low'+p]=reading('low'+p,'junction');
-            if(!shorted)summary.readings['high'+p]=reading('high'+p,'junction');
-        });
-        if(!shorted)summary.readings.load=reading('load','main');
-        summary.domains=[];
-        var report=data.ticker.electromagnetism$nativeProgress();
-        if(report.isPresent()){
-            summary.captureMs=report.get().captureNanos()/1e6;
-            summary.captureToDeliveryMs=report.get().captureToDeliveryNanos()/1e6;
-            summary.status=String(report.get().diagnostic().status());
-            report.get().domains().forEach(function(d){
-                summary.domains.push({session:String(d.session()),tick:d.tick(),completed:d.lastCompletedTick(),
-                    skips:d.consecutiveSkips(),solveMs:d.lastSolveNanos()/1e6,nativeMs:d.nativeNanos()/1e6,queueMs:d.queueNanos()/1e6,waitMs:d.waitNanos()/1e6,deliveryMs:d.deliveryNanos()/1e6,status:String(d.diagnostic().status()),
-                    reason:String(d.diagnostic().reason())});
+    if(!dc) summary.rpm=entity(byName.rotor).getSpeed();
+    if(rectifier || dc){
+        var fixtureBranches={}, fixtureIds=[], windingModels={}, rectifierRatings={};
+        var fixtureOwners={};
+        if(windowFault && windowFault.samples){
+            items.forEach(function(i){
+                if(i.pins && device(i))fixtureOwners[String(device(i).electromagnetism$nativeIdentity())]=i.name;
+            });
+            var frame=data.ticker.electromagnetism$captureInputs();
+            frame.branches().forEach(function(b){
+                var owner=fixtureOwners[String(b.positive().device())] || fixtureOwners[String(b.negative().device())];
+                if(owner){
+                    fixtureBranches[String(b.id())]=owner;
+                    fixtureIds.push(b.id());
+                }
+                if(owner && String(b.model())==='rated_rectifier'){
+                    rectifierRatings[String(b.id())]=Number(b.parameters().get('ratedWatts'));
+                }
+                if(owner && !dc && String(b.model())==='tapped_transformer'){
+                    var model=b.parameters();
+                    windingModels[owner]={magnetizing:Number(model.get('magnetizingHenries')),
+                        leakage:Number(model.get('leakageHenries')),gain:Number(model.get('secondaryTurnsPerPrimaryTurn'))};
+                }
             });
         }
-        summary.sparkTps5s=Java.loadClass('me.lucko.spark.api.SparkProvider').get().tps().poll(
-            Java.loadClass('me.lucko.spark.api.statistic.StatisticWindow$TicksPerSecond').SECONDS_5);
-        return JSON.stringify(summary);
+        var sample=function(){
+            summary.nanoTime=Number(Java.loadClass('java.lang.System').nanoTime());
+            summary.tick=level.getGameTime();
+            summary.missing=wires.filter(function(w){return !connected(w);});
+            if(windowFault)summary.addedFaultWires=windowFault.add.filter(connected);
+            if(!dc)summary.rpm=entity(byName.rotor).getSpeed();
+            summary.branchDomains={};
+            fixtureIds.forEach(function(id){
+                var domain=data.ticker.electromagnetism$solvingDomain(id);
+                summary.branchDomains[String(id)]=domain.isPresent()?String(domain.get()):null;
+            });
+            summary.readings={};
+            if(dc){
+                summary.farads=device(byName.cap).capacitance;
+                summary.henries=device(byName.coil).inductance;
+                summary.sourceVolts=[device(byName.exciter).voltage,device(byName.aux).voltage];
+                items.forEach(function(i){
+                    summary.readings[i.name]=reading(i.name,i.kind===cee+'creative_battery' ? 'source/dc' : i.name==='diode' ? 'junction' : 'main');
+                });
+            }else{
+                summary.excitation=entity(byName.rotor).electromagnetism$permanentExcitation();
+                ['A','B','C'].forEach(function(p){
+                    summary.readings['primary'+p]=reading('tx'+p,'primary-voltage');
+                    summary.readings['tx'+p]=reading('tx'+p,'secondary-voltage');
+                    summary.readings['low'+p]=reading('low'+p,'junction');
+                    if(!shorted)summary.readings['high'+p]=reading('high'+p,'junction');
+                });
+                if(!shorted)summary.readings.load=reading('load','main');
+                if(windowFault && windowFault.samples){
+                    var stored=storageReadings();
+                    Object.keys(stored).forEach(function(k){summary.readings[k]=stored[k];});
+                    summary.windingModels=windingModels;
+                }
+            }
+            summary.events=[];
+            if(windowFault && windowFault.samples){
+                data.ticker.electromagnetism$protectionDeliveries().forEach(function(d){
+                    var event=d.event(), owner=String(d.session());
+                    if(!fixtureBranches[String(event.branch())])return;
+                    var frame=data.ticker.electromagnetism$captureInputs();
+                    var present=frame.branches().stream().anyMatch(function(b){return b.id().equals(event.branch());});
+                    summary.events.push({session:owner,recipient:fixtureBranches[String(event.branch())],id:String(event.id()),branch:String(event.branch()),
+                        time:event.time(),boundary:d.boundarySeconds(),outcome:String(d.outcome()),
+                        storedJoules:event.storedJoules(),temperatureKelvin:event.temperatureKelvin(),
+                        ratedWatts:rectifierRatings[String(event.branch())],
+                        action:String(event.action()),present:present});
+                });
+            }
+            summary.domains=[];
+            var report=data.ticker.electromagnetism$nativeProgress();
+            if(report.isPresent()){
+                summary.captureMs=report.get().captureNanos()/1e6;
+                summary.captureToDeliveryMs=report.get().captureToDeliveryNanos()/1e6;
+                summary.status=String(report.get().diagnostic().status());
+                report.get().domains().forEach(function(d){
+                    summary.domains.push({session:String(d.session()),tick:d.tick(),completed:d.lastCompletedTick(),
+                        skips:d.consecutiveSkips(),solveMs:d.lastSolveNanos()/1e6,nativeMs:d.nativeNanos()/1e6,queueMs:d.queueNanos()/1e6,waitMs:d.waitNanos()/1e6,deliveryMs:d.deliveryNanos()/1e6,status:String(d.diagnostic().status()),
+                        reason:String(d.diagnostic().reason())});
+                });
+            }
+            summary.sparkTps5s=Java.loadClass('me.lucko.spark.api.SparkProvider').get().tps().poll(
+                Java.loadClass('me.lucko.spark.api.statistic.StatisticWindow$TicksPerSecond').SECONDS_5);
+            return JSON.stringify(summary);
+        };
+        if(ceeWireFault && ceeWireFault.samples && ['sample-window','apply-wiring','restore-wiring'].indexOf(action)>=0){
+            stopSampling();
+            var state={active:true,rows:[],remaining:ceeWireFault.samples};
+            var Consumer=Java.loadClass('java.util.function.Consumer');
+            state.listener=new Consumer({accept:function(){
+                try {
+                    var row=JSON.parse(sample());
+                    state.rows.push(row);
+                } catch(e) {
+                    state.rows.push({sampleError:String(e)});
+                    state.remaining=1;
+                }
+                if(--state.remaining===0)stopSampling();
+            }});
+            ceeWiringSamples=state;
+            Java.loadClass('net.neoforged.neoforge.common.NeoForge').EVENT_BUS.addListener(
+                Java.loadClass('net.neoforged.bus.api.EventPriority').LOWEST,
+                Java.loadClass('net.neoforged.neoforge.event.tick.ServerTickEvent$Post'),state.listener);
+            return JSON.stringify({tick:level.getGameTime(),samplingStartNanos:Number(Java.loadClass('java.lang.System').nanoTime()),
+                beforeStorage:beforeStorage || null});
+        }
+        return sample();
     }
     summary.excitationVolts=device(byName.exciter).voltage;
     summary.frequencyHz=entity(byName.frequency).electromagnetism$getFrequency();
@@ -382,29 +619,36 @@ SCENE = r"""
 """
 
 
-def run_scene(action, origin, port=25585, scenario="plant"):
+def run_scene(action, origin, port=25585, scenario="plant", fault=None):
     code = f"var ceeSceneAction = {json.dumps(action)};\n"
+    code += f"var ceeWireFault = {json.dumps(fault)};\n"
     code += f"var ceeScenario = {json.dumps(scenario)};\n"
-    if origin is not None:
-        code += f"var ceeSceneOrigin = {json.dumps(origin)};\n"
+    # AutoJS retains server-side globals between evaluations. Reset the origin on every call.
+    code += f"var ceeSceneOrigin = {json.dumps(origin) if origin is not None else 'undefined'};\n"
+    script = ("JSON.stringify(ceeWiringSamples.rows.shift() || null)" if action == "next-sample"
+              else code + SCENE)
+    timeout_ms = 180000 if scenario in ("full-wave","dc-fault-bench") else 20000
     request = Request(
         f"http://127.0.0.1:{port}/mcp",
         data=json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "eval_js", "arguments": {
-                "side": "server", "code": code + SCENE, "timeout_ms": 20000,
+                "side": "server", "code": script, "timeout_ms": timeout_ms,
             }},
         }).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
     deadline = time.monotonic() + 180
     while True:
-        with urlopen(request, timeout=30) as response:
+        with urlopen(request, timeout=timeout_ms/1000+10) as response:
             rpc = json.load(response)
         if "error" in rpc:
             raise RuntimeError(rpc["error"])
         result = rpc["result"]
-        evaluation = json.loads(result["content"][0]["text"])
+        payload = result["content"][0]["text"]
+        if result.get("isError") and not payload.lstrip().startswith("{"):
+            raise RuntimeError(payload)
+        evaluation = json.loads(payload)
         if not result.get("isError") and evaluation.get("ok"):
             return json.loads(evaluation["value"])
         reason = str(evaluation.get("error", evaluation))
@@ -418,8 +662,89 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
     shorted = scenario == "half-wave-short"
     result = {"scenario": scenario, "passed": False, "samples": [],
               "limits": {"minEffectiveTps": min_tps, "maxSolveMs": max_solve_ms}}
-    # Stop the drive only after confirming the devices and external wiring belong to this fixture.
+    opens_wire = scenario in ("full-wave-phase-open", "full-wave-load-open")
+    restore_wire = False
     owns_drive = False
+
+    def valid_window(reading, tick):
+        fields = ("from", "to", "endV", "meanV", "rmsV", "rmsA", "watts", "absorbedJ")
+        return (reading is not None
+                and all(isinstance(reading.get(k), (int, float)) and math.isfinite(reading[k]) for k in fields)
+                and abs((reading["to"] - reading["from"]) - 0.05) <= 1e-8
+                and abs(reading["to"] - tick * 0.05) <= 0.051)
+
+    def measure(stage, first_tick, duration, start=None):
+        start = time.monotonic() if start is None else start
+        last_tick = first_tick
+        conducting = set()
+        legs = {side + phase for side in (["low"] if shorted else ["low", "high"]) for phase in "ABC"}
+        fault = opens_wire and stage == "fault"
+        expected_missing = [before["liveFaultWire"]] if fault else []
+        open_load = fault and scenario == "full-wave-load-open"
+        open_phase = fault and scenario == "full-wave-phase-open"
+        expected_legs = set() if open_load else legs - ({"lowA", "highA"} if open_phase else set())
+        solve_times, tps_samples = [], []
+        measured = 0
+        while last_tick - first_tick < duration or measured < 3:
+            scene = run("benchmark")
+            elapsed = time.monotonic() - start
+            if elapsed > 20:
+                result["lastObservation"] = scene
+                raise RuntimeError(f"{stage}: tick sampling exceeded 20 seconds")
+            if scene["tick"] < last_tick:
+                raise RuntimeError(f"{stage}: game clock moved backwards")
+            if scene["tick"] == last_tick:
+                time.sleep(0.05)
+                continue
+            last_tick = scene["tick"]
+            scene["stage"] = stage
+            result["samples"].append(scene)
+            if scene["missing"] != expected_missing or scene["rpm"] != 256 or (shorted and not scene["faultClosed"]):
+                raise RuntimeError(f"{stage}: unexpected wiring or rotor speed at tick {last_tick}")
+            if not scene["domains"] or scene["status"] != "READY" or any(
+                d["status"] != "READY" or d["completed"] != d["tick"] or d["skips"]
+                or not isinstance(d["solveMs"], (int, float)) or not 0 <= d["solveMs"] <= max_solve_ms
+                for d in scene["domains"]
+            ):
+                raise RuntimeError(f"{stage}: simulation rejected, skipped or exceeded the solve-time limit at tick {last_tick}")
+            solve_times.append(max(d["solveMs"] for d in scene["domains"]))
+            spark_tps = scene["sparkTps5s"]
+            if not isinstance(spark_tps, (int, float)) or not math.isfinite(spark_tps):
+                raise RuntimeError(f"{stage}: missing spark TPS at tick {last_tick}")
+            tps_samples.append(spark_tps)
+            readings = scene["readings"]
+            if (not all(valid_window(r, last_tick) for r in readings.values())
+                    or len({r["to"] for r in readings.values()}) != 1):
+                raise RuntimeError(f"{stage}: invalid, stale or unsynchronized readings at tick {last_tick}")
+            # Allow the switching transient to settle before checking the steady fault signature.
+            if not opens_wire or last_tick - first_tick >= 5:
+                conducting.update(k for k in legs if readings[k]["rmsA"] > 0.01)
+            if last_tick - first_tick >= 5:
+                measured += 1
+                if not shorted:
+                    load = readings["load"]
+                    if open_load:
+                        if load["rmsA"] > 1e-5 or abs(load["watts"]) > 1e-4:
+                            raise RuntimeError(f"{stage}: disconnected load still drew power at tick {last_tick}")
+                    else:
+                        phases = [readings["tx" + p]["endV"] for p in ("BC" if open_phase else "ABC")]
+                        span = max(phases) - min(phases)
+                        # A two-phase bridge crosses zero. Compare the instantaneous envelope
+                        # there too, but use mean power over the window to verify conduction.
+                        if ((not open_phase and span <= 10) or load["watts"] <= 0 or load["meanV"] <= 0
+                                or abs(load["endV"] - span) > 4 + 0.05 * span):
+                            raise RuntimeError(f"{stage}: DC load did not follow the connected phases at tick {last_tick}")
+            time.sleep(0.05)
+        solve_times.sort()
+        stats = {"firstTick": first_tick, "lastTick": last_tick, "samples": len(solve_times),
+                 "effectiveTps": (last_tick - first_tick) / elapsed, "minSparkTps5s": min(tps_samples),
+                 "p95WorstDomainSolveMs": solve_times[math.ceil(0.95 * len(solve_times)) - 1],
+                 "maxDomainSolveMs": solve_times[-1], "conductingLegs": sorted(conducting)}
+        result["windows"][stage] = stats
+        if stats["effectiveTps"] < min_tps or conducting != expected_legs:
+            raise RuntimeError(f"{stage}: insufficient throughput or unexpected conducting legs (expected {sorted(expected_legs)})")
+        return stats
+
     try:
         if run("inspect")["empty"]:
             run("setup")
@@ -452,49 +777,21 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
                 raise RuntimeError("Four-stator alternator did not reach 256 rpm")
             time.sleep(0.05)
 
-        start = time.monotonic()
         result["beforeLoad"] = ready
-        first_tick = run("fault")["tick"] if shorted else ready["tick"]
-        last_tick = first_tick
-        conducting = set()
-        legs = [side + phase for side in (["low"] if shorted else ["low", "high"]) for phase in "ABC"]
-        while last_tick - first_tick < 100:
-            scene = run("benchmark")
-            elapsed = time.monotonic() - start
-            if elapsed > 20:
-                result["lastObservation"] = scene
-                raise RuntimeError("Fewer than 100 game ticks completed within the wall-time budget")
-            if scene["tick"] == last_tick:
-                time.sleep(0.05)
-                continue
-            last_tick = scene["tick"]
-            result["samples"].append(scene)
-            if scene["missing"] or scene["rpm"] != 256 or (shorted and not scene["faultClosed"]):
-                raise RuntimeError("Fixture wiring or drive changed during the measurement")
-            if not scene["domains"] or scene["status"] != "READY" or any(
-                d["status"] != "READY" or d["completed"] != d["tick"] or d["skips"]
-                or d["solveMs"] > max_solve_ms for d in scene["domains"]
-            ):
-                raise RuntimeError("Simulation rejected, skipped or exceeded the solve-time limit")
-            readings = scene["readings"]
-            if any(r is None or r["to"] <= r["from"] or abs(r["to"] - last_tick * 0.05) > 0.051
-                   for r in readings.values()) or len({r["to"] for r in readings.values()}) != 1:
-                raise RuntimeError("Missing, stale or unsynchronized electrical readings")
-            conducting.update(k for k in legs if readings[k]["rmsA"] > 0.01)
-            if not shorted and last_tick - first_tick >= 5:
-                # The six-pulse bridge output is the highest secondary phase voltage minus the
-                # lowest, less two forward drops.
-                phases = [readings["tx" + p]["endV"] for p in "ABC"]
-                span = max(phases) - min(phases)
-                load = readings["load"]
-                if (span <= 10 or load["watts"] <= 0 or load["meanV"] <= 0
-                        or abs(load["endV"] - span) > 4 + 0.05 * span):
-                    raise RuntimeError("DC load did not follow the six-pulse line-to-line envelope")
-            time.sleep(0.05)
-        result["effectiveTps"] = (last_tick - first_tick) / elapsed
-        result["conductingLegs"] = sorted(conducting)
-        if result["effectiveTps"] < min_tps or conducting != set(legs):
-            raise RuntimeError("Insufficient tick throughput or a rectifier leg never conducted")
+        result["windows"] = {}
+        if opens_wire:
+            measure("baseline", ready["tick"], 20)
+            restore_wire = True
+        switching = shorted or opens_wire
+        start = time.monotonic()
+        first_tick = run("fault")["tick"] if switching else ready["tick"]
+        active = measure("fault" if switching else "loaded", first_tick, 100, start)
+        result["effectiveTps"] = active["effectiveTps"]
+        result["conductingLegs"] = active["conductingLegs"]
+        if opens_wire:
+            repaired = run("repair")
+            restore_wire = False
+            measure("recovered", repaired["tick"], 20)
         result["passed"] = True
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         result["error"] = str(error)
@@ -502,6 +799,8 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
         if owns_drive:
             try:
                 result["stop"] = run("stop")
+                if restore_wire and "drive" in result["stop"]["stopped"]:
+                    result["restoredWire"] = run("repair")
                 if "drive" not in result["stop"]["stopped"]:
                     result["passed"] = False
                     result["stopError"] = "Benchmark drive unavailable at shutdown"
@@ -515,19 +814,42 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--action", default="benchmark", choices=(
         "benchmark", "observe", "layout", "setup", "connect", "start", "stop",
-        "signal-high", "signal-low", "fault",
+        "signal-high", "signal-low", "fault", "repair",
     ))
     parser.add_argument("--origin", type=int, nargs=3, metavar=("X", "Y", "Z"))
     parser.add_argument("--port", type=int, default=25585, help="Local AutoJS port")
-    parser.add_argument("--scenario", choices=("plant", "half-wave-short", "full-wave"), default="plant")
+    parser.add_argument("--scenario", choices=("plant", "half-wave-short", "full-wave", "full-wave-phase-open", "full-wave-load-open", "wiring-faults"), default="plant")
+    parser.add_argument("--wiring-mode", choices=("independent", "continuous"),
+                        help="Run one wiring sweep in this world (default: independent, then continuous)")
+    parser.add_argument("--wiring-fixture", choices=("dc-fault-bench", "full-wave"),
+                        help="Limit a wiring sweep to one fixture")
+    parser.add_argument("--wiring-case", help="Run one named fault and its recovery on the matching fixture")
     parser.add_argument("--min-tps", type=float, default=15, help="Minimum measured throughput for rectifier scenarios")
     parser.add_argument("--max-solve-ms", type=float, default=250, help="Maximum sampled domain solve time for rectifier scenarios")
     parser.add_argument("--output", type=Path, help="JSON output path for a benchmark run")
     args = parser.parse_args()
+    if (args.wiring_mode or args.wiring_fixture or args.wiring_case) and args.scenario != "wiring-faults":
+        parser.error("Wiring fixture and mode options require --scenario wiring-faults")
     if not (0 < args.min_tps <= 20 and 0 < args.max_solve_ms < float("inf")):
         parser.error("Require 0 < min-tps <= 20 and a finite positive max-solve-ms")
     run = partial(run_scene, origin=args.origin, port=args.port, scenario=args.scenario)
-    if args.action == "benchmark" and args.scenario != "plant":
+    if args.scenario == "wiring-faults":
+        if args.action != "benchmark" or args.origin is None:
+            parser.error("wiring-faults requires --action benchmark and --origin X Y Z; the DC bench is 16 blocks east")
+        from cee_wiring_faults import BRIDGE, DC, run_sweep
+        cases = DC if args.wiring_fixture == "dc-fault-bench" else BRIDGE if args.wiring_fixture == "full-wave" else DC | BRIDGE
+        if args.wiring_case and args.wiring_case not in cases:
+            parser.error("Unknown wiring case for this fixture: " + args.wiring_case)
+        def checkpoint(progress):
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            temporary = args.output.with_name(args.output.name + ".partial")
+            temporary.write_text(json.dumps(dict(progress, passed=False, complete=False)) + "\n", encoding="utf-8")
+            temporary.replace(args.output)
+        scene = run_sweep(run_scene, args.origin, args.port, args.min_tps, args.max_solve_ms,
+                          checkpoint if args.output else None,
+                          (args.wiring_mode,) if args.wiring_mode else ("independent", "continuous"),
+                          args.wiring_fixture, args.wiring_case)
+    elif args.action == "benchmark" and args.scenario != "plant":
         scene = benchmark_rectifier(run, args.scenario, args.min_tps, args.max_solve_ms)
     elif args.action == "benchmark":
         if run("inspect")["empty"]:

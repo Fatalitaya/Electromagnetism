@@ -12,7 +12,6 @@ impl Element {
         initial: Option<&InitialStorage>,
         values: &[f64],
         e: &mut Evaluation,
-        open: [bool;2],
     ) -> Result<(), Diagnostic> {
         match *self {
             Self::Regulator(_) => {
@@ -49,29 +48,11 @@ impl Element {
                     return Err(rejected("Missing coupled winding fluxes"));
                 };
                 let (ip, is) = model.currents(*primary, *secondary);
-                // KCL forces current in a cut winding to zero. Its induced voltage is mutual
-                // inductance times the closed winding's current derivative.
-                for (index,row,current,other,ratio) in [
-                    (0,2,ip,4,model.mutual_henries/model.secondary_henries),
-                    (1,4,is,2,model.mutual_henries/model.primary_henries),
-                ] {
-                    if open[index] {
-                        if current.abs()>1e-12 {
-                            return Err(rejected("Nonzero initial current in an open coupled winding"));
-                        }
-                        if !open[1-index] {
-                            let base=model.evaluate(values)?;
-                            e.residual[row]=base.residual[row]-ratio*base.residual[other];
-                            for col in 0..7 {
-                                e.residual_jacobian[row*7+col]=base.residual_jacobian[row*7+col]-ratio*base.residual_jacobian[other*7+col];
-                            }
-                        }
-                    } else {
-                        e.residual[row]=values[row]-current;
-                        e.residual_units[row]=ResidualUnit::Ampere;
-                        e.residual_jacobian[row*7..row*7+7].fill(0.0);
-                        e.residual_jacobian[row*7+row]=1.0;
-                    }
+                for (row, current) in [(2, ip), (4, is)] {
+                    e.residual[row] = values[row] - current;
+                    e.residual_units[row] = ResidualUnit::Ampere;
+                    e.residual_jacobian[row*7..row*7+7].fill(0.0);
+                    e.residual_jacobian[row*7+row] = 1.0;
                 }
             }
             Self::Bipolar(_) | Self::Mosfet(_) => {
@@ -106,18 +87,9 @@ impl Element {
                 let Some(InitialStorage::FluxWebers(flux)) = initial else {
                     return Err(rejected("Missing inductor flux"));
                 };
-                if open[0] {
-                    if *flux != 0.0 {
-                        return Err(rejected("Nonzero initial flux in an open inductor"));
-                    }
-                    e.residual[2] = values[0] - values[1];
-                    e.residual_units[2] = ResidualUnit::Volt;
-                    e.residual_jacobian[6..9].copy_from_slice(&[1.0, -1.0, 0.0]);
-                } else {
-                    e.residual[2] = values[2] - flux / henries;
-                    e.residual_units[2] = ResidualUnit::Ampere;
-                    e.residual_jacobian[6..9].copy_from_slice(&[0.0, 0.0, 1.0]);
-                }
+                e.residual[2] = values[2] - flux / henries;
+                e.residual_units[2] = ResidualUnit::Ampere;
+                e.residual_jacobian[6..9].copy_from_slice(&[0.0, 0.0, 1.0]);
             }
             Self::Diode {
                 junction_farads, ..

@@ -105,11 +105,11 @@ impl BranchMoments {
         after: &BranchOperatingPoint,
         h: f64,
     ) -> Result<(), Diagnostic> {
-        self.integrate_stage(before, after, h, h)
+        self.integrate_stage(before, after, h, h, None)
     }
 
-    fn integrate_stage(&mut self, before: &BranchOperatingPoint, after: &BranchOperatingPoint,
-        h: f64, physical_seconds: f64) -> Result<(), Diagnostic> {
+    pub(crate) fn integrate_stage(&mut self, before: &BranchOperatingPoint, after: &BranchOperatingPoint,
+        h: f64, physical_seconds: f64, work: Option<(f64, f64)>) -> Result<(), Diagnostic> {
         if let Some([time, cosine, sine]) = &mut self.pilot_quadrature {
             let start = *time;
             *time += physical_seconds;
@@ -134,8 +134,8 @@ impl BranchMoments {
             .peak_current
             .max(before.current.abs())
             .max(after.current.abs());
-        let absorbed = h * after.observed_watts.max(0.0);
-        let returned = h * (-after.observed_watts).max(0.0);
+        let (absorbed, returned) = work.unwrap_or_else(||
+            (h * after.observed_watts.max(0.0), h * (-after.observed_watts).max(0.0)));
         let dissipated = h * after.dissipated_watts;
         self.absorbed_joules += absorbed;
         self.returned_joules += returned;
@@ -223,7 +223,7 @@ impl Measurements {
                     "Observation branch identity changed inside an interval",
                 ));
             }
-            moments.integrate_stage(before, after, h, physical_seconds)?;
+            moments.integrate_stage(before, after, h, physical_seconds, None)?;
         }
         Ok(())
     }

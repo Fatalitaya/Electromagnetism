@@ -49,19 +49,11 @@ pub(super) async fn solve_ports(
         }
         let mut e = equation(&branches[i])?;
         ports.project(i, &mut e);
-        for (r, &row) in map.iter().enumerate() {
-            let Some(row) = row else { continue };
-            full_rhs[ports.kept[row]] -= e.residual[r];
-            if let Some(matrix) = matrix.as_mut() {
-                for (c, &col) in map.iter().enumerate() {
-                    if let Some(col) = col {
-                        let v = e.residual_jacobian[r * map.len() + c];
-                        if v != 0.0 {
-                            matrix.add_solver(row, col, v)?;
-                        }
-                    }
-                }
-            }
+        for row in &ports.coordinates.assembly[i] {
+            full_rhs[ports.kept[row.global]] -= e.residual[row.local];
+        }
+        if let Some(matrix) = matrix.as_mut() {
+            ports.coordinates.stamp(i, &e.residual_jacobian, matrix)?;
         }
     }
     for (path, &(impedance, source)) in ports.paths.iter().zip(&laws.ports) {
@@ -113,12 +105,10 @@ pub(in crate::solver) struct PortLaws {
 
 impl PortLaws {
     pub fn restore_shunts(&self, ports: &SeriesPorts, layout: &Layout, full: &mut [f64]) {
-        for &i in &ports.shunts {
-            let map = &layout.mappings[i];
-            let voltage = map[0].map_or(0.0, |r| full[r]) - map[1].map_or(0.0, |r| full[r]);
-            let (g, offset) = self.segments[i];
-            full[map[2].unwrap()] = g * voltage + offset;
-        }
+        ports.restore_shunts(&layout.mappings, full, |i, volts| {
+            let (siemens, offset_amps) = self.segments[i];
+            siemens * volts + offset_amps
+        });
     }
 
     pub async fn compile(
@@ -163,6 +153,10 @@ impl PortLaws {
             totals.push((impedance, source));
         }
         for &i in &ports.shunts {
+            if let Some(siemens) = branches[i].element.shunt_conductance() {
+                segments[i] = (siemens, 0.0);
+                continue;
+            }
             let e = equation(&branches[i])?;
             let row = &e.residual_jacobian[6..9];
             if row[2] != 1.0 || row[0] != -row[1] || !row[0].is_finite() {

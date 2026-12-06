@@ -35,6 +35,8 @@ public abstract class NativeSimulationTickerMixin implements CeeSimulationAccess
     @Override public com.electromagnetism.simulation.SimulationCoordinator.Frame electromagnetism$captureInputs() {
         return electromagnetism$world().capture();
     }
+    @Override public java.util.List<ProtectionDelivery> electromagnetism$protectionDeliveries(){return electromagnetism$world().protectionDeliveries();}
+    @Override public java.util.Optional<java.util.UUID> electromagnetism$solvingDomain(java.util.UUID branch){return electromagnetism$world().solvingDomain(branch);}
     @Override public CeeInputInventory electromagnetism$inspectInputs() {
         var capture=electromagnetism$captureInputs();return new CeeInputInventory(capture.devices(),capture.blockers());
     }

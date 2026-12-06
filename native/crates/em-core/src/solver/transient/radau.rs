@@ -4,6 +4,66 @@ use crate::solver::{SolveError, cooperative::checkpoint, progress, sparse::Matri
 // A⁻¹ converts stage charge increments to time derivatives.
 pub(super) const INVERSE: [[f64; 2]; 2] = [[1.5, 0.5], [-4.5, 2.5]];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageAssembly { Full, Automatic, RequirePorts }
+
+// Bind both heap-backed models and fixed-size electrothermal stamps to the
+// same stage assembly loop. Both evaluations live through the coupled stamp.
+enum StageEvaluation {
+    General(crate::model::Evaluation),
+    Thermal {
+        balance: crate::model::thermal::ThermalBalance,
+        charge: [f64; 4],
+        qjac: [f64; 16],
+    },
+}
+
+struct StageView<'a> {
+    residual: &'a [f64],
+    residual_units: &'a [crate::model::ResidualUnit],
+    residual_jacobian: &'a [f64],
+    charge: &'a [f64],
+    charge_jacobian: &'a [f64],
+}
+
+impl StageEvaluation {
+    fn view(&self) -> StageView<'_> {
+        use crate::model::ResidualUnit::{Ampere, Volt, Watt};
+        match self {
+            Self::General(e) => StageView {
+                residual: &e.residual, residual_units: &e.residual_units, residual_jacobian: &e.residual_jacobian,
+                charge: &e.charge, charge_jacobian: &e.charge_jacobian,
+            },
+            Self::Thermal { balance, charge, qjac } => StageView {
+                residual: &balance.residual, residual_units: &[Ampere, Ampere, Volt, Watt],
+                residual_jacobian: &balance.jacobian, charge, charge_jacobian: qjac,
+            },
+        }
+    }
+}
+
+// A suspended stage owns its working matrix. Only idle row buffers return
+// to the current worker, including after cancellation or numerical fallback.
+thread_local! {
+    static STAGE_MATRIX: std::cell::Cell<Matrix> = std::cell::Cell::default();
+}
+
+struct StageMatrix(Matrix);
+
+impl StageMatrix {
+    fn from_fixed(fixed: &Matrix) -> Self {
+        let mut rows = STAGE_MATRIX.take();
+        rows.clone_from(fixed);
+        Self(rows)
+    }
+}
+
+impl Drop for StageMatrix {
+    fn drop(&mut self) {
+        let _ = STAGE_MATRIX.try_with(|slot| slot.set(std::mem::take(&mut self.0)));
+    }
+}
+
 // Standalone replays hold the integration and error-control policy fixed across tolerances.
 pub(super) fn reference_replay() -> bool {
     static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -68,6 +128,13 @@ pub(super) fn is_open_bridge(branches: &[DcBranch]) -> bool {
         edges.contains(&(phase, positive)) && edges.contains(&(negative, phase)))
 }
 
+#[derive(Clone, Default)]
+struct CurrentBalance {
+    seed_amperes: f64,
+    absolute_amperes: f64,
+    currents: Vec<(usize, f64)>,
+}
+
 impl TransientCircuit {
     pub(super) async fn radau_pair(
         &self,
@@ -108,17 +175,16 @@ impl TransientCircuit {
         )
         .await?;
         let error = self
-            .refinement_error(&self.accepted, &full.1, &fine, accuracy, true)
+            .refinement_error(&self.accepted, &full.1, &fine, accuracy, true, end-self.accepted.time_seconds)
             .await?;
-        let error = if accuracy.gameplay() {
-            error.max(self.gameplay_window_error(&self.accepted, &full.1, &fine, accuracy.energy))
-        } else { error };
         let intermediate = first.into_iter().chain([half]).chain(third).collect();
         Ok(Trial {
             end: fine,
             intermediate,
             error,
             recovered_with_quarters: false,
+            game_stage: false,
+            commutation: None,
         })
     }
 
@@ -196,7 +262,7 @@ impl TransientCircuit {
         }
         let phases = [self.phases_after(seed, h/3.0).await?, self.phases_after(seed,h).await?];
         let binding = bridge::Binding::compile(self).ok_or_else(|| rejected("Unsupported bridge topology"))?;
-        let full = self.full_radau_stages(seed, h, times, &phases).await?;
+        let full = self.radau_stages(seed, h, times, &phases, StageAssembly::Full).await?;
         let reduced = binding.stages(self, seed, end, &phases).await
             .ok_or_else(|| rejected("Fixed-step reduced bridge requires fallback"))?;
         Ok([full, reduced])
@@ -204,14 +270,38 @@ impl TransientCircuit {
 
     pub(super) async fn full_radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2], phases: &[Phases; 2])
         -> Result<[dc::DcOperatingPoint; 2], SolveError> {
+        let mode = if reference_replay() { StageAssembly::Full } else { StageAssembly::Automatic };
+        self.radau_stages(seed, h, t, phases, mode).await
+    }
+
+    pub(crate) async fn compare_port_stages(&self, seconds: f64)
+        -> Result<[[dc::DcOperatingPoint; 2]; 2], SolveError> {
+        let seed = &self.accepted;
+        let end = seed.time_seconds + seconds;
+        let h = end - seed.time_seconds;
+        let times = [seed.time_seconds + h / 3.0, end];
+        if !(seed.time_seconds < times[0] && times[0] < end && end.is_finite()) {
+            return Err(rejected("Expected representable stage times").into());
+        }
+        let phases = [self.phases_after(seed, h / 3.0).await?, self.phases_after(seed, h).await?];
+        let full = self.radau_stages(seed, h, times, &phases, StageAssembly::Full).await?;
+        let ports = self.radau_stages(seed, h, times, &phases, StageAssembly::RequirePorts).await?;
+        Ok([full, ports])
+    }
+
+    async fn radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2],
+        phases: &[Phases; 2], mode: StageAssembly) -> Result<[dc::DcOperatingPoint; 2], SolveError> {
+        let full_equations = mode == StageAssembly::Full;
         progress::game_stage();
         if self.branches.iter().any(|b| matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
             progress::carrier_step(false);
         }
         let end = t[1];
-        if let Some(plan) = self.linear_storage_plan().await? {
+        if !full_equations && let Some(plan) = self.linear_storage_plan().await?
+            && (mode != StageAssembly::RequirePorts || self.layout.series.as_ref()
+                .is_some_and(|p| p.reduces_linear_stages())) {
             let n = self.layout.size;
-            match plan.stages(self, seed, h).await {
+            match plan.stages(self, seed, h, phases).await {
                 Ok(x) if self.verify_stage_residual(seed,[&x[..n],&x[n..]],t,phases,h,1.0).await? => {
                     let a = dc::point(&self.branches, t[0], &self.layout, &x[..n]).await?;
                     let b = dc::point(&self.branches, end, &self.layout, &x[n..]).await?;
@@ -243,24 +333,34 @@ impl TransientCircuit {
         let symbolic = self.layout.coupled_pattern();
         progress::newton_trial();
         let assembly = progress::timer();
-        let stamp = |i: usize, x: &[f64], mut jacobian: Option<&mut Matrix>, residual: &mut [f64],
+        let mut local_values = Vec::new();
+        let mut stamp = |i: usize, x: &[f64], increments: &[f64], mut jacobian: Option<&mut Matrix>, residual: &mut [f64],
                      tolerance: &mut [f64]| -> Result<(), SolveError> {
             let branch = &self.branches[i];
-            let thermal = (!reference_replay()).then(||branch.element.fixed_resistance_thermal_row()).flatten();
+            let thermal = (!full_equations).then(||branch.element.fixed_resistance_thermal_row()).flatten();
             let map = &self.layout.mappings[i];
-            let eval = |stage: usize| {
-                evaluate_at_phase(
-                    branch,
-                    &self.layout.local(i, &x[stage * n..]),
-                    t[stage],
-                    &phases[stage],
-                )
+            let mut eval = |stage: usize| -> Result<StageEvaluation, Diagnostic> {
+                if !full_equations && let Element::ThermalResistor(model) = branch.element {
+                    let values = std::array::from_fn::<_, 4, _>(|k| map[k].map_or(0.0, |r| x[stage*n+r]));
+                    let balance = model.balance(&values)?;
+                    let mut qjac = [0.0; 16];
+                    qjac[15] = model.heat_capacity_joules_per_kelvin;
+                    return Ok(StageEvaluation::Thermal {
+                        charge: [0.0, 0.0, 0.0, balance.heat_joules],
+                        balance,
+                        qjac,
+                    });
+                }
+                local_values.clear();
+                local_values.extend(self.layout.local_values(i, &x[stage * n..]));
+                evaluate_at_phase(branch, &local_values, t[stage], &phases[stage]).map(StageEvaluation::General)
             };
-            let stages = [eval(0)?, eval(1)?];
+            let evaluations = [eval(0)?, eval(1)?];
+            let stages = evaluations.each_ref().map(StageEvaluation::view);
             for (s, stage) in stages.iter().enumerate() {
-                for (r, row) in map.iter().enumerate() {
-                    let Some(row) = row else { continue };
-                    let row = s * n + row;
+                for equation in &self.layout.assembly[i] {
+                    let r = equation.local;
+                    let row = s * n + equation.global;
                     // Fixed resistance makes this heat balance downstream of all electrical rows.
                     // Carry seed temperature in the stage vector until the currents converge.
                     if thermal == Some(r) {
@@ -275,21 +375,28 @@ impl TransientCircuit {
                     for (j, other) in stages.iter().enumerate() {
                         let weight = weights[s][j];
                         if let Some(old) = history[i].get(r) {
-                            residual[row] += weight * (other.charge[r] - old);
+                            // For affine storage, apply the exact charge law to the
+                            // Newton increment. Subtracting two rounded fluxes and
+                            // dividing by a short step can erase a converged voltage.
+                            let d = |c: usize| map[c].map_or(0.0, |col| increments[j*n + col]);
+                            let change = match branch.element {
+                                Element::Windings(m) if r == 2 => -m.fluxes(d(2), d(4)).0,
+                                Element::Windings(m) if r == 4 => -m.fluxes(d(2), d(4)).1,
+                                Element::Inductor { henries } if r == 2 => -henries*d(2),
+                                Element::Capacitor { farads } if r == 2 => -farads*(d(0)-d(1)),
+                                _ if branch.element.thermal_node().is_some_and(|(_,row)| row == r) =>
+                                    other.charge_jacobian[r*map.len()+r]*d(r),
+                                _ => other.charge[r] - old,
+                            };
+                            residual[row] += weight * change;
                         }
                         let Some(jacobian) = jacobian.as_deref_mut() else { continue };
-                        for (c, col) in map.iter().enumerate() {
-                            if let Some(col) = col {
-                                let k = r * map.len() + c;
-                                let v = weight * other.charge_jacobian[k]
-                                    + if s == j {
-                                        stage.residual_jacobian[k]
-                                    } else {
-                                        0.0
-                                    };
-                                if v != 0.0 {
-                                    jacobian.add_solver(row, j * n + col, v)?;
-                                }
+                        for d in &equation.derivatives {
+                            let k = d.local;
+                            let v = weight * other.charge_jacobian[k]
+                                + if s == j { stage.residual_jacobian[k] } else { 0.0 };
+                            if v != 0.0 {
+                                jacobian.add_bound(row, j * n + d.column, j * equation.width + d.slot, v)?;
                             }
                         }
                     }
@@ -298,10 +405,33 @@ impl TransientCircuit {
             Ok(())
         };
 
+        // Eliminate i = I(v) from terminal KCL. Neither the junction law nor its
+        // differential conductance depends on temperature. Recover current and the
+        // two linear thermal stages after the terminal voltages converge.
+        let junction_stamp = |i: usize, x: &[f64], matrix: &mut Matrix, residual: &mut [f64]| -> Result<(), SolveError> {
+            let Element::Rectifier(model) = self.branches[i].element else { unreachable!() };
+            let map = &self.layout.mappings[i];
+            for offset in [0,n] {
+                let volts = map[0].map_or(0.0, |r| x[offset+r]) - map[1].map_or(0.0, |r| x[offset+r]);
+                let (amps, slope) = model.characteristic(volts);
+                for (terminal, sign) in [(0,1.0),(1,-1.0)] {
+                    let Some(row) = map[terminal] else { continue };
+                    residual[offset+row] += sign*amps;
+                    for (pin, orientation) in [(0,1.0),(1,-1.0)] {
+                        if let Some(col) = map[pin] {
+                            matrix.add_solver(offset+row, offset+col, sign*orientation*slope)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        let split_rectifier = |i: usize| !full_equations && matches!(self.branches[i].element, Element::Rectifier(_));
         let anchor = x.clone();
+        let mut delta = vec![0.0; 2 * n];
         // Only these branches have phase-independent fixed Jacobians. All other linear
         // stamps may depend on time or phase and require a fresh assembly.
-        let reusable = !reference_replay() && self.branches.iter().all(|branch| {
+        let reusable = !full_equations && self.branches.iter().all(|branch| {
             branch.element.is_nonlinear() || matches!(branch.element,
                 Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
                 | Element::ShaftBoundary { .. } | Element::AcShaft { .. } | Element::FieldShaft { .. }
@@ -321,19 +451,27 @@ impl TransientCircuit {
         let mut junctions = Vec::new();
         let mut changing = vec![false; n];
         let variable = |b: &DcBranch| (b.element.is_nonlinear()
-            && (reference_replay() || b.element.fixed_resistance_thermal_row().is_none()))
-            || (!reference_replay() && matches!(b.element, Element::FieldAcShaft { .. }));
+            && (full_equations || b.element.fixed_resistance_thermal_row().is_none()))
+            || (!full_equations && matches!(b.element, Element::FieldAcShaft { .. }));
         for (i, branch) in self.branches.iter().enumerate() {
             checkpoint().await;
             if variable(branch) {
                 nonlinear.push(i);
+                if split_rectifier(i) {
+                    if let Some(matrix) = assembly_matrix.as_mut() {
+                        for row in self.layout.mappings[i][2..].iter().flatten() {
+                            for offset in [0,n] { matrix.add_solver(offset+row, offset+row, 1.0)?; }
+                        }
+                    }
+                }
                 let map = &self.layout.mappings[i];
                 crate::solver::newton::Junction::collect(branch, map, &mut junctions);
-                for &row in map.iter().flatten() {
+                let variable_ports = if split_rectifier(i) { &map[..2] } else { &map[..] };
+                for &row in variable_ports.iter().flatten() {
                     changing[row] = true;
                 }
             } else {
-                stamp(i, &anchor, assembly_matrix.as_mut(), &mut base_residual, &mut base_tolerance)?;
+                stamp(i, &anchor, &delta, assembly_matrix.as_mut(), &mut base_residual, &mut base_tolerance)?;
             }
         }
         progress::fixed_block(assembly,cached.is_some());
@@ -346,23 +484,98 @@ impl TransientCircuit {
             }
             matrix
         });
+        let cutsets = self.short_step_cutsets(&history, h)?;
+        let cutsets = cutsets.as_deref().map_or(&[][..], Vec::as_slice);
+        // Dense port Newton solves for one junction voltage or two thermal
+        // variables per stage. Bound the dense work independently of wiring.
+        let port_count = nonlinear.iter().try_fold(0usize, |ports, &i| {
+            match self.branches[i].element {
+                Element::Rectifier(_) if split_rectifier(i) => Some(ports + 2),
+                Element::ThermalResistor(_) if !full_equations => Some(ports + 4),
+                _ => None,
+            }
+        });
+        if port_count.is_some_and(|ports| ports > 0 && ports <= 64 && ports < 2 * n)
+        {
+            if let Ok(Some(mut increment)) = self.junction_increments(
+                &fixed, &nonlinear, h, cutsets, &anchor, &base_residual,
+            ).await {
+                let mut workspace = StageMatrix::from_fixed(&fixed);
+                for polish in 0..3 {
+                    let mut candidate: Vec<_> = anchor.iter().zip(&increment).map(|(x,d)| x+d).collect();
+                    let mut residual = vec![0.0; 2*n];
+                    let mut tolerance = base_tolerance.clone();
+                    let jacobian = &mut workspace.0;
+                    if polish > 0 { jacobian.clone_from(&fixed); }
+                    for i in 0..self.branches.len() {
+                        if split_rectifier(i) {
+                            junction_stamp(i,&candidate,jacobian,&mut residual)?;
+                        } else {
+                            let matrix = variable(&self.branches[i]).then_some(&mut *jacobian);
+                            stamp(i,&candidate,&increment,matrix,&mut residual,&mut tolerance)?;
+                        }
+                    }
+                    let constraints_balanced = [0, n].into_iter().all(|offset|
+                        cutsets.iter().all(|c| {
+                            let (residual, scale) = c.coefficients.iter().fold((0.0, 0.0),
+                                |(sum, magnitude), &(col, w)| {
+                                    let term = w * candidate[offset + col];
+                                    (sum + term, magnitude + term.abs())
+                                });
+                            residual.abs() <= crate::solver::newton::residual_tolerance(
+                                &crate::model::ResidualUnit::Volt) + 32.0 * f64::EPSILON * scale
+                        }));
+                    if constraints_balanced && residual.iter().enumerate().all(|(i,r)| r.abs() <= tolerance[i]
+                        + 32.0*f64::EPSILON*jacobian.row_magnitude(i,&candidate))
+                        && self.recover_stage_heat(seed,h,&mut candidate).is_ok()
+                    {
+                        let first = dc::point(&self.branches,t[0],&self.layout,&candidate[..n]).await?;
+                        let last = dc::point(&self.branches,end,&self.layout,&candidate[n..]).await?;
+                        return Ok([first,last]);
+                    }
+                    if polish == 2 { break; }
+                    // Correct recovery roundoff against the assembled stage equations.
+                    for offset in [0,n] {
+                        for c in cutsets {
+                            let row = offset+c.row;
+                            jacobian.clear_row(row);
+                            for &(col,w) in &c.coefficients { jacobian.add_solver(row,offset+col,w)?; }
+                            residual[row] = jacobian.row_product(row,&candidate);
+                        }
+                    }
+                    for r in &mut residual { *r = -*r; }
+                    let Ok(dx) = jacobian.solve_newton_async(&residual,symbolic).await else { break };
+                    for (d,correction) in increment.iter_mut().zip(dx) { *d += correction; }
+                }
+            }
+            progress::radau_fallback();
+        }
+        for row in cutsets { changing[row.row] = true; }
         let changing: Vec<_> = (0..2 * n).filter(|&r| changing[r % n]).collect();
-        let reduction = if reference_replay() { None } else { symbolic.stage_reduction(&fixed, &changing, h).await? };
+        let reduction = if full_equations || !cutsets.is_empty() { None } else { symbolic.stage_reduction(&fixed, &changing, h).await.map_err(SolveError::radau_newton)? };
         let fixed = fixed.as_ref();
-        let affine=if nonlinear.is_empty() && !reference_replay() {
-            Some(symbolic.affine_stage(&fixed,h).await?)
+        let affine=if nonlinear.is_empty() && cutsets.is_empty() && !full_equations {
+            Some(symbolic.affine_stage(&fixed,h).await.map_err(SolveError::radau_newton)?)
         } else {None};
         let mut direct = nonlinear.len() == self.branches.len();
-        let mut jacobian = (*fixed).clone();
+        let mut workspace = StageMatrix::from_fixed(fixed);
+        let jacobian = &mut workspace.0;
         let mut residual = base_residual.clone();
         let mut tolerance = base_tolerance.clone();
-        let mut delta = vec![0.0; 2 * n];
         progress::assembled(assembly);
 
         let mut iterations = 0;
+        let mut previous_norm = f64::INFINITY;
+        let stiff_magnetic = self.branches.iter().zip(&history).any(|(branch, q)| {
+            matches!(branch.element, Element::Inductor { .. } | Element::Windings(_))
+                && q.iter().any(|flux| f64::EPSILON * flux.abs() > h * 1e-10)
+        });
+        let mut centered_kcl = if stiff_magnetic { Some(self.centered_current_balances(seed, full_equations)?) } else { None };
+        direct |= centered_kcl.is_some();
+        let mut limiting_correction = (0, 0.0, 0.0, 0.0);
         while iterations < 20 {
             checkpoint().await;
-            progress::newton_iteration();
+            let _iteration = progress::newton_iteration();
             let assembly = progress::timer();
             jacobian.restore_rows(&fixed, &changing);
             tolerance.clone_from(&base_tolerance);
@@ -371,49 +584,96 @@ impl TransientCircuit {
                 for (i, branch) in self.branches.iter().enumerate() {
                     checkpoint().await;
                     // Re-evaluate every original residual. Affine derivatives are already in fixed.
-                    let matrix = variable(branch).then_some(&mut jacobian);
-                    stamp(i, &x, matrix, &mut residual, &mut tolerance)?;
+                    if split_rectifier(i) {
+                        junction_stamp(i, &x, jacobian, &mut residual)?;
+                        continue;
+                    }
+                    let matrix = variable(branch).then_some(&mut *jacobian);
+                    stamp(i, &x, &delta, matrix, &mut residual, &mut tolerance)?;
                 }
             } else {
-                for (r, value) in delta.iter_mut().enumerate() {
-                    *value = x[r] - anchor[r];
-                }
                 for (row, value) in residual.iter_mut().enumerate() {
                     checkpoint().await;
                     *value = base_residual[row] + fixed.row_product(row, &delta);
                 }
                 for &i in &nonlinear {
                     checkpoint().await;
-                    stamp(i, &x, Some(&mut jacobian), &mut residual, &mut tolerance)?;
+                    if split_rectifier(i) {
+                        junction_stamp(i, &x, jacobian, &mut residual)?;
+                    } else {
+                        stamp(i, &x, &delta, Some(&mut *jacobian), &mut residual, &mut tolerance)?;
+                    }
+                }
+            }
+            let mut original_balances = true;
+            if let Some(rows) = &centered_kcl {
+                for (r, eq) in rows.iter().enumerate() {
+                    let Some(balance) = eq else { continue };
+                    for offset in [0,n] {
+                        let row = offset+r;
+                        let allowance = tolerance[row] + 32.0*f64::EPSILON*jacobian.row_magnitude(row, &x);
+                        original_balances &= residual[row].abs() <= allowance;
+                        residual[row] = balance.seed_amperes + balance.currents.iter()
+                            .map(|&(col, sign)| sign * delta[offset + col]).sum::<f64>();
+                    }
+                }
+            }
+            // Differentiate the regional current constraint at each stage when
+            // finite flux makes L/h too large to recover the algebraic voltage.
+            for offset in [0, n] {
+                for constraint in cutsets {
+                    let row = offset + constraint.row;
+                    original_balances &= residual[row].abs() <= tolerance[row]
+                        + 32.0 * f64::EPSILON * jacobian.row_magnitude(row, &x);
+                    jacobian.clear_row(row);
+                    for &(column, weight) in &constraint.coefficients {
+                        jacobian.add_solver(row, offset + column, weight)?;
+                    }
+                    residual[row] = jacobian.row_product(row, &x);
+                    tolerance[row] = crate::solver::newton::residual_tolerance(&crate::model::ResidualUnit::Volt);
                 }
             }
             progress::assembled(assembly);
             let balanced = residual.iter().enumerate().all(|(r, v)| {
                 v.abs() <= tolerance[r] + 32.0 * f64::EPSILON * jacobian.row_magnitude(r, &x)
             });
-            if balanced && !direct {
+            let residual_norm = residual.iter().zip(&tolerance)
+                .map(|(value, scale)| value.abs() / scale).fold(0.0, f64::max);
+            if !direct && (balanced || residual_norm >= previous_norm) {
                 // Check the original stage equations and their undamped correction at this
                 // iterate. Factoring the affine assembly first would discard that solve.
                 direct = true;
                 continue;
             }
+            previous_norm = residual_norm;
             let rhs: Vec<_> = residual.iter().map(|v| -v).collect();
             let reduced = match &reduction {
-                Some(plan) => plan.solve_stage(&fixed, &jacobian, &changing, &rhs).await?,
+                Some(plan) => plan.solve_stage(&fixed, jacobian, &changing, &rhs).await.map_err(SolveError::radau_newton)?,
                 None => None,
             };
             let dx = match reduced {
                 Some(dx) => dx,
-                None if affine.is_some() => affine.as_ref().unwrap().solve(&rhs,symbolic).await?,
-                None => jacobian.solve_newton_async(&rhs, symbolic).await?,
+                None if mode == StageAssembly::RequirePorts => {
+                    return Err(rejected("Port stage comparison requires a successful reduced solve").into());
+                }
+                None if affine.is_some() => affine.as_ref().unwrap().solve(&rhs,symbolic).await.map_err(SolveError::radau_newton)?,
+                None => jacobian.solve_newton_async(&rhs, symbolic).await.map_err(SolveError::radau_newton)?,
             };
-            if balanced
-                && dx.iter().enumerate().all(|(r, d)| {
-                    d.abs()
-                        <= self.layout.unknown_units[r % n].absolute_tolerance() + 1e-9 * x[r].abs()
-                })
-            {
-                if !reference_replay() {self.recover_stage_heat(seed,h,&mut x)?;}
+            if balanced {
+                limiting_correction = dx.iter().enumerate().map(|(r, &d)| {
+                    let allowance = self.layout.unknown_units[r % n].absolute_tolerance() + 1e-9 * x[r].abs();
+                    (r, d, allowance, d.abs() / allowance)
+                }).max_by(|a,b| a.3.total_cmp(&b.3)).unwrap_or((0, 0.0, 0.0, 0.0));
+            }
+            if balanced && limiting_correction.3 > 1.0 && direct && centered_kcl.is_none() {
+                // A rounded ampere residual at a high impedance port can imply a
+                // measurable voltage correction. Sum the signed MNA terminal currents
+                // at the seed and then apply the independent stage increments.
+                centered_kcl = Some(self.centered_current_balances(seed, full_equations)?);
+                continue;
+            }
+            if balanced && original_balances && limiting_correction.3 <= 1.0 {
+                if !full_equations {self.recover_stage_heat(seed,h,&mut x)?;}
                 let a = dc::point(&self.branches, t[0], &self.layout, &x[..n]).await?;
                 let b = dc::point(&self.branches, end, &self.layout, &x[n..]).await?;
                 return Ok([a, b]);
@@ -425,19 +685,71 @@ impl TransientCircuit {
                 alpha = alpha.min(junction.damping(&x[..n], &dx[..n]));
                 alpha = alpha.min(junction.damping(&x[n..], &dx[n..]));
             }
-            for (value, delta) in x.iter_mut().zip(dx) {
-                *value += alpha * delta;
+            for (r, correction) in dx.into_iter().enumerate() {
+                let change = alpha * correction;
+                delta[r] += change;
+                x[r] += change;
+                if delta[r].abs() <= x[r].abs() {
+                    x[r] = anchor[r] + delta[r];
+                } else {
+                    delta[r] = x[r] - anchor[r];
+                }
             }
         }
         residual.fill(0.0);
         for i in 0..self.branches.len() {
-            stamp(i,&x,None,&mut residual,&mut tolerance)?;
+            stamp(i,&x,&delta,None,&mut residual,&mut tolerance)?;
         }
-        Err(crate::solver::newton::residual_details("Radau coupled Newton iteration failed",
-            &self.branches,&self.layout,&residual,&tolerance).into())
+        let (r, change, allowance, _) = limiting_correction;
+        let reason = format!("Radau coupled Newton iteration failed; correction row={r} change={change:e} allowance={allowance:e} unit={:?}", self.layout.unknown_units[r % n]);
+        Err(SolveError::RadauNewton(crate::solver::newton::residual_details(&reason,
+            &self.branches,&self.layout,&residual,&tolerance)))
     }
 
-    fn recover_stage_heat(
+    fn centered_current_balances(&self, seed: &AcceptedState, full_equations: bool) -> Result<Vec<Option<CurrentBalance>>, SolveError> {
+        let mut rows = vec![Some(CurrentBalance::default()); self.layout.node_count];
+        for (index, branch) in self.branches.iter().enumerate() {
+            let map = &self.layout.mappings[index];
+            let old = &seed.operating_point.branches[index].local_values;
+            let equations = evaluate_at_phase(branch, old, seed.time_seconds, &seed.source_phases)?;
+            for (r, &row) in map.iter().enumerate() {
+                let Some(row) = row.filter(|&r| r < self.layout.node_count) else { continue };
+                let Some(balance) = &mut rows[row] else { continue };
+                let range = r * map.len()..(r + 1) * map.len();
+                let jac = &equations.residual_jacobian[range.clone()];
+                let signed_currents = jac.iter().enumerate().all(|(c, &weight)| {
+                    weight == 0.0 || weight.abs() == 1.0 && map[c].is_some_and(|column| {
+                        self.layout.unknown_units[column] == crate::model::UnknownUnit::Ampere
+                    })
+                });
+                // An eliminated junction contributes I(v) directly to the node. Such
+                // rows and any terminal with storage keep their full nonlinear stamp.
+                if !full_equations && matches!(branch.element, Element::Rectifier(_))
+                    || !signed_currents || equations.charge_jacobian[range].iter().any(|&v| v != 0.0)
+                    || jac.iter().zip(old).map(|(w,x)| w*x).sum::<f64>() != equations.residual[r] {
+                    rows[row] = None;
+                    continue;
+                }
+                balance.seed_amperes += equations.residual[r];
+                balance.absolute_amperes += equations.residual[r].abs();
+                for (column, &weight) in map.iter().zip(jac) {
+                    if let Some(column) = *column && weight != 0.0 {
+                        balance.currents.push((column, weight));
+                    }
+                }
+            }
+        }
+        for balance in rows.iter_mut().flatten() {
+            // An accepted seed obeys KCL. A sum inside its own floating-point
+            // rounding bound must not inject an impulse when multiplied by L/h.
+            if balance.seed_amperes.abs() <= balance.currents.len() as f64 * f64::EPSILON * balance.absolute_amperes {
+                balance.seed_amperes = 0.0;
+            }
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn recover_stage_heat(
         &self,
         seed: &AcceptedState,
         h: f64,
@@ -445,15 +757,24 @@ impl TransientCircuit {
     ) -> Result<(), SolveError> {
         let n = self.layout.size;
         for (i, branch) in self.branches.iter().enumerate() {
-            let Some(local_row) = branch.element.fixed_resistance_thermal_row() else {
+            let rectifier = if let Element::Rectifier(m) = branch.element { Some(m) } else { None };
+            let Some(local_row) = rectifier.map(|_| 3).or_else(|| branch.element.fixed_resistance_thermal_row()) else {
                 continue;
             };
             let (model, _) = branch.element.thermal_node().unwrap();
             let old = seed.operating_point.branches[i].local_values[local_row];
+            let map = &self.layout.mappings[i];
+            if let Some(m) = rectifier {
+                for offset in [0,n] {
+                    let volts = map[0].map_or(0.0, |r| x[offset+r]) - map[1].map_or(0.0, |r| x[offset+r]);
+                    x[offset+map[2].unwrap()] = m.characteristic(volts).0;
+                }
+            }
             let loss = |stage: usize| {
                 let values = self.layout.local(i, &x[stage * n..]);
                 match branch.element {
                     Element::TappedWire(wire) => wire.fixed_heating_watts(&values),
+                    Element::Rectifier(_) => (values[0]-values[1])*values[2],
                     _ => model.ambient_ohms * values[2] * values[2],
                 }
             };
@@ -475,6 +796,20 @@ impl TransientCircuit {
             let row = self.layout.mappings[i][local_row].unwrap();
             x[row] = a;
             x[n + row] = b;
+            if let Some(m) = rectifier {
+                for (stage, offset) in [0,n].into_iter().enumerate() {
+                    let values = self.layout.local(i, &x[offset..]);
+                    let original = m.evaluate(&values)?;
+                    let derivative = model.heat_capacity_joules_per_kelvin *
+                        (INVERSE[stage][0]*(a-old) + INVERSE[stage][1]*(b-old)) / h;
+                    let roundoff = 32.0*f64::EPSILON*model.heat_capacity_joules_per_kelvin
+                        * (INVERSE[stage][0].abs()*(old.abs()+a.abs()) + INVERSE[stage][1].abs()*(old.abs()+b.abs())) / h;
+                    if original.residual[2].abs() > crate::solver::newton::residual_tolerance(&original.residual_units[2]) ||
+                        (original.residual[3]+derivative).abs() > roundoff + crate::solver::newton::residual_tolerance(&original.residual_units[3]) {
+                        return Err(SolveError::Subdivide(rejected("Recovered rectifier stage violates its constitutive equation")));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -495,6 +830,7 @@ impl TransientCircuit {
         let mut endpoint = self
             .observe_stage(&weighted, end, 0.25 * h, h - h / 3.0, sample, b, pb, false,dense,false)
             .await?;
+        self.integrate_storage_work(seed, Some(&weighted.operating_point), &mut endpoint)?;
         endpoint.energy.numerical_damping_joules += damping;
         if !endpoint.energy.is_finite() {
             return Err(rejected("Non-finite Radau energy").into());

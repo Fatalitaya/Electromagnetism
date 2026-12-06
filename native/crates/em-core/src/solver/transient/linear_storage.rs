@@ -1,5 +1,5 @@
-//! Fixed linear DAE Gx + Qx' = b. Cache the two-stage transition factors for the
-//! actual interval length. Only the RHS depends on accepted fluxes and charges.
+//! Fixed linear DAE Gx + Qx' = b(t). Cache the two-stage factors by interval length.
+//! Assemble each right-hand side from accepted storage and the source voltage at its stage.
 use super::*;
 use crate::solver::{
     SolveError,
@@ -16,13 +16,47 @@ struct Transition {
     matrix: PreparedMatrix,
 }
 
+// Compile each possible coefficient into its row and column once. Multiple
+// devices contributing to one slot retain their original addition order.
+struct StageTerm {
+    row: usize,
+    col: usize,
+    static_term: f64,
+    storage_term: f64,
+    series_capacitor: f64,
+}
+
+fn compile_stages(size: usize, stamps: Vec<(usize, usize, f64, f64)>,
+    inverse_farads: Vec<(usize, f64)>) -> Vec<StageTerm> {
+    let mut terms = Vec::new();
+    for (r, c, g, q) in stamps {
+        for (s, weights) in super::radau::INVERSE.iter().enumerate() {
+            for (j, &weight) in weights.iter().enumerate() {
+                let static_term = if s == j { g } else { 0.0 };
+                if static_term != 0.0 || q != 0.0 {
+                    terms.push(StageTerm { row: s * size + r, col: j * size + c,
+                        static_term, storage_term: weight * q, series_capacitor: 0.0 });
+                }
+            }
+        }
+    }
+    for (row, reciprocal) in inverse_farads {
+        for (s, weights) in BUTCHER.iter().enumerate() {
+            for (j, &weight) in weights.iter().enumerate() {
+                terms.push(StageTerm { row: s * size + row, col: j * size + row,
+                    static_term: 0.0, storage_term: 0.0, series_capacitor: -weight * reciprocal });
+            }
+        }
+    }
+    terms.sort_by_key(|term| (term.row, term.col));
+    terms
+}
+
 pub(crate) struct Plan {
-    stamps: Vec<(usize, usize, f64, f64)>,
+    stage_terms: Vec<StageTerm>,
+    storage_terms: Vec<(usize, usize, f64)>,
     size: usize,
-    source_rows: Vec<(usize,usize,f64)>,
-    // Capacitor voltage increments are h*A*i/C in the two original stages.
-    // Coefficients for this term have units of inverse farads.
-    inverse_farads: Vec<(usize, f64)>,
+    source_rows: Vec<(usize, usize, f64)>,
     segment_currents: Vec<Option<usize>>,
     windows: Mutex<Vec<(u64, Arc<Transition>)>>,
 }
@@ -32,17 +66,20 @@ impl TransientCircuit {
         if let Some(plan) = self.linear_plan.get() {
             return Ok(plan.as_ref());
         }
-        let supported = self.layout.size <= 128
+        let ports = self.layout.series.as_ref().filter(|p| p.reduces_linear_stages());
+        let coordinates = ports.map_or(&self.layout.coordinates, |p| &p.coordinates);
+        let supported = coordinates.size <= 128
             && self.branches.iter().all(|b| {
                 matches!(
                     b.element,
                     Element::Resistor { .. }
-                        | Element::DcVoltageSource { .. }
+                        | Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
+                        | Element::AcShaft { .. } | Element::ShaftBoundary { .. }
                         | Element::Capacitor { .. }
                         | Element::Inductor { .. }
                         | Element::Windings(_)
                         | Element::Meter { .. }
-                )
+                ) || (ports.is_some() && matches!(b.element, Element::ThermalResistor(m) if m.coefficient_per_kelvin == 0.0))
             })
             && self.branches.iter().any(|b| {
                 matches!(
@@ -56,10 +93,6 @@ impl TransientCircuit {
             Some(if let Some(plan) = CACHE.get(&key) {
                 plan
             } else {
-                // A reused two-stage factor already handles a lone winding
-                // return. Expanding both stages costs more than that single slot.
-                let ports = self.layout.series.as_ref().filter(|p| !p.paths.is_empty());
-                let coordinates = ports.map_or(&self.layout.coordinates, |p| &p.coordinates);
                 let mut source_rows = Vec::new();
                 let mut segment_currents = vec![None; self.branches.len()];
                 let mut inverse_farads = Vec::new();
@@ -83,9 +116,11 @@ impl TransientCircuit {
                             segment_currents[segment.branch] = Some(current);
                             match self.branches[segment.branch].element {
                                 Element::Resistor { ohms: r } => ohms += r,
+                                Element::ThermalResistor(m) => ohms += m.ambient_ohms,
                                 Element::Inductor { henries: l } => henries += l,
                                 Element::Capacitor { farads } => reciprocal += 1.0 / farads,
-                                Element::DcVoltageSource { .. } => {
+                                Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
+                                | Element::AcShaft { .. } | Element::ShaftBoundary { .. } => {
                                     source_rows.push((current,segment.branch,segment.sign));
                                 }
                                 _ => unreachable!("linear storage admission"),
@@ -97,21 +132,30 @@ impl TransientCircuit {
                         }
                         continue;
                     }
+                    if let Element::Resistor { ohms } = b.element && map[2].is_none() {
+                        for (r, row_sign) in map[..2].iter().zip([1.0, -1.0]) {
+                            for (c, col_sign) in map[..2].iter().zip([1.0, -1.0]) {
+                                if let (Some(r), Some(c)) = (r, c) {
+                                    stamps.push((*r, *c, row_sign * col_sign / ohms, 0.0));
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let mut e = b.element.evaluate(&vec![0.0; map.len()], 0.0)?;
                     if let Some(p) = ports {
                         p.project(i, &mut e);
                     }
-                    if matches!(b.element, Element::DcVoltageSource { .. }) && let Some(row)=map[2] {
+                    if matches!(b.element, Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
+                        | Element::AcShaft { .. } | Element::ShaftBoundary { .. }) && let Some(row)=map[2] {
                         source_rows.push((row,i,1.0));
                     }
-                    for (i, row) in map.iter().enumerate() {
-                        let Some(r) = *row else { continue };
-                        for (j, col) in map.iter().enumerate() {
-                            let Some(c) = *col else { continue };
-                            let k = i * map.len() + j;
-                            let (g, q) = (e.residual_jacobian[k], e.charge_jacobian[k]);
+                    for row in &coordinates.assembly[i] {
+                        for d in &row.derivatives {
+                            let col = d.column;
+                            let (g, q) = (e.residual_jacobian[d.local], e.charge_jacobian[d.local]);
                             if g != 0.0 || q != 0.0 {
-                                stamps.push((r, c, g, q));
+                                stamps.push((row.global, col, g, q));
                             }
                         }
                     }
@@ -119,9 +163,10 @@ impl TransientCircuit {
                 CACHE.publish(
                     key,
                     Plan {
-                        stamps,
+                        storage_terms: stamps.iter().filter(|term| term.3 != 0.0)
+                            .map(|&(row, col, _, q)| (row, col, q)).collect(),
+                        stage_terms: compile_stages(coordinates.size, stamps, inverse_farads),
                         size:coordinates.size,source_rows,
-                        inverse_farads,
                         segment_currents,
                         windows: Default::default(),
                     },
@@ -149,23 +194,12 @@ impl Plan {
         }
         let n = self.size;
         let mut matrix = Matrix::new(2 * n)?;
-        for &(r, c, g, q) in &self.stamps {
+        for slot in self.stage_terms.chunk_by(|a, b| a.row == b.row && a.col == b.col) {
             checkpoint().await;
-            for (stage, weights) in super::radau::INVERSE.iter().enumerate() {
-                for (other, weight) in weights.iter().enumerate() {
-                    let value = (if stage == other { g } else { 0.0 }) + weight * q / h;
-                    if value != 0.0 {
-                        matrix.add_solver(stage * n + r, other * n + c, value)?;
-                    }
-                }
-            }
-        }
-        for &(r, reciprocal) in &self.inverse_farads {
-            for (s, weights) in BUTCHER.iter().enumerate() {
-                for (j, &weight) in weights.iter().enumerate() {
-                    matrix.add_solver(s * n + r, j * n + r, -weight * h * reciprocal)?;
-                }
-            }
+            let coefficient = slot.iter().map(|term| {
+                term.static_term + term.storage_term / h + term.series_capacitor * h
+            }).sum();
+            matrix.append(slot[0].row, slot[0].col, coefficient)?;
         }
         let symbolic = matrix.analyze()?;
         let matrix = PreparedMatrix::new(matrix, &symbolic).await?;
@@ -186,16 +220,32 @@ impl Plan {
         c: &TransientCircuit,
         seed: &AcceptedState,
         h: f64,
+        phases: &[Phases; 2],
     ) -> Result<Vec<f64>, SolveError> {
         let n = self.size;
         let mut initial = vec![0.0; n];
-        let ports = c.layout.series.as_ref().filter(|p| !p.paths.is_empty());
+        let ports = c.layout.series.as_ref().filter(|p| p.reduces_linear_stages());
         let coordinates = ports.map_or(&c.layout.coordinates, |p| &p.coordinates);
         let mut rhs=vec![0.0;2*n];
-        for &(row,branch,sign) in &self.source_rows {
-            let Element::DcVoltageSource {volts}=c.branches[branch].element else {unreachable!()};
-            rhs[row]+=sign*volts;
-            rhs[n+row]+=sign*volts;
+        let mut source_volts = Vec::new();
+        if ports.is_some() && !self.source_rows.is_empty() {
+            source_volts.resize(c.branches.len(), [0.0; 2]);
+        }
+        for &(row, i, sign) in &self.source_rows {
+            let branch = &c.branches[i];
+            for (stage, clocks) in phases.iter().enumerate() {
+                let volts = match branch.element {
+                    Element::DcVoltageSource { volts } => volts,
+                    Element::ShaftBoundary { newton_metres_per_ampere, radians_per_second } =>
+                        newton_metres_per_ampere * radians_per_second,
+                    ref model => {
+                        let phase = clocks.get(&branch.clock_id()).ok_or_else(|| rejected("Missing source clock"))?;
+                        model.source_voltage(*phase).ok_or_else(|| rejected("Invalid linear stage source"))?
+                    }
+                };
+                rhs[stage * n + row] += sign * volts;
+                if !source_volts.is_empty() { source_volts[i][stage] = volts; }
+            }
         }
         for (i, (map, point)) in coordinates
             .mappings
@@ -230,7 +280,7 @@ impl Plan {
             }
         }
         let mut charge = vec![0.0; n];
-        for &(r, col, _, q) in &self.stamps {
+        for &(r, col, q) in &self.storage_terms {
             charge[r] += q * initial[col];
         }
         for (stage, weights) in super::radau::INVERSE.iter().enumerate() {
@@ -246,13 +296,15 @@ impl Plan {
         let mut full = Vec::with_capacity(c.layout.size * 2);
         for s in 0..2 {
             let stage = &x[s * n..(s + 1) * n];
-            let recovered = ports
+            let mut recovered = ports
                 .recover(stage, &c.layout.mappings, |segment, amps| {
                     let i = segment.branch;
                     let old = &seed.operating_point.branches[i];
                     match c.branches[i].element {
                         Element::Resistor { ohms } => ohms * amps,
-                        Element::DcVoltageSource { volts } => volts,
+                        Element::ThermalResistor(m) => m.ambient_ohms * amps,
+                        Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
+                        | Element::AcShaft { .. } | Element::ShaftBoundary { .. } => source_volts[i][s],
                         ref element => {
                             let r = self.segment_currents[i].expect("series current row");
                             let currents = [segment.sign * x[r], segment.sign * x[n + r]];
@@ -282,8 +334,15 @@ impl Plan {
                 })
                 .await
                 .ok_or_else(|| rejected("Series voltage recovery lost precision"))?;
+            ports.restore_shunts(&c.layout.mappings, &mut recovered, |i, volts| {
+                let Element::Resistor { ohms } = c.branches[i].element else {
+                    unreachable!("linear storage shunts are resistors")
+                };
+                volts / ohms
+            });
             full.extend(recovered);
         }
+        if !ports.thermal.is_empty() { c.recover_stage_heat(seed, h, &mut full)?; }
         Ok(full)
     }
 }

@@ -81,8 +81,11 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
             if(!heater.nativeBurned()) {
                 var params=new HashMap<String,Double>();params.put("ambientOhms",(double)ModConfigs.server().heatingCoilResistance.getF());
                 params.put("coefficientPerKelvin",0.0);params.put("heatCapacityJoulesPerKelvin",(double)ModConfigs.server().heatingCoilHeatCapacityJoulesPerKelvin.getF());
-                params.put("conductanceWattsPerKelvin",ModConfigs.server().heatingCoilMaxPower.getF()/(600.0-22.0));params.put("ambientKelvin",295.15);
-                boolean damage=ModConfigs.server().componentDamage.get();if(damage)params.put("tripKelvin",873.15);
+                double ratedRiseKelvin = HeatingCoilDevice.RATED_TEMPERATURE - HeatingCoilDevice.AMBIENT_TEMPERATURE;
+                params.put("conductanceWattsPerKelvin", ModConfigs.server().heatingCoilMaxPower.getF() / ratedRiseKelvin);
+                params.put("ambientKelvin", 273.15 + HeatingCoilDevice.AMBIENT_TEMPERATURE);
+                boolean damage = ModConfigs.server().componentDamage.get();
+                if (damage) params.put("tripKelvin", 273.15 + HeatingCoilDevice.OVERHEAT_TEMPERATURE);
                 branches.add(new Branch(main,p0,p1,damage?"thermal_fuse":"thermal_resistor",params));
             }
         } else         if(device instanceof NativeLamp lamp) {
@@ -93,7 +96,8 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
                 double rise=properties.operatingTemperature()-LightFixtureDevice.AMBIENT_TEMPERATURE;
                 var parameters=new HashMap<String,Double>();parameters.put("ambientOhms",(double)properties.minResistance());
                 parameters.put("coefficientPerKelvin",(properties.maxResistance()/properties.minResistance()-1)/rise);
-                parameters.put("heatCapacityJoulesPerKelvin",(double)ModConfigs.server().nativeLampHeatCapacityJoulesPerKelvin.getF());
+                double ratedKilowatts = properties.ratedPower() / 1000.0;
+                parameters.put("heatCapacityJoulesPerKelvin", ModConfigs.server().nativeLampHeatCapacityJoulesPerKelvin.getF() * ratedKilowatts);
                 parameters.put("conductanceWattsPerKelvin",properties.ratedPower()/rise);
                 parameters.put("ambientKelvin",273.15+LightFixtureDevice.AMBIENT_TEMPERATURE);
                 boolean damage=ModConfigs.server().componentDamage.get();

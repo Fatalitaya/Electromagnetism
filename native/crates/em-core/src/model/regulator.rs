@@ -45,7 +45,7 @@ impl Regulator {
         let input = x[0] - x[1];
         let output = x[3] - x[1];
         let (gain, dg) = self.gain(x[DETECTOR_ROW]);
-        let mut jac = vec![0.0; 36];
+        let mut jac = super::zero_jacobian(36);
         jac[2] = 1.0;
         jac[8] = -1.0;
         jac[10] = -1.0;
@@ -62,7 +62,7 @@ impl Regulator {
         jac[35] = 1.0;
         let mut q = vec![0.0; 6];
         q[DETECTOR_ROW] = self.seconds * x[DETECTOR_ROW];
-        let mut qjac = vec![0.0; 36];
+        let mut qjac = super::zero_jacobian(36);
         qjac[35] = self.seconds;
         let mut units = vec![ResidualUnit::Ampere; 6];
         units[2] = ResidualUnit::Volt;

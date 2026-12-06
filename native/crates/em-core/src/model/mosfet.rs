@@ -72,7 +72,7 @@ impl Mosfet {
         let gd = dv + (if u < 0.0 { dg } else { 0.0 }) + gb;
         let gs = -dv - (if u >= 0.0 { dg } else { 0.0 }) - gb;
         let gg = direction * dg;
-        let mut jac = vec![0.0; 25];
+        let mut jac = super::zero_jacobian(25);
         jac[2] = 1.0;
         jac[7] = -1.0;
         jac[9] = -1.0;
@@ -89,7 +89,7 @@ impl Mosfet {
         let mut charge = vec![0.0; 5];
         charge[2] = cgd * vgd;
         charge[4] = -cgs * vgs - cgd * vgd;
-        let mut qjac = vec![0.0; 25];
+        let mut qjac = super::zero_jacobian(25);
         qjac[10] = -cgd;
         qjac[13] = cgd;
         qjac[20] = cgd;

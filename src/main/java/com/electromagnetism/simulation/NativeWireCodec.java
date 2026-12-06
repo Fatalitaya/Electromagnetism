@@ -21,12 +21,12 @@ final class NativeWireCodec {
     }
 
     static Reader exchange(Writer request) {
-        return exchange(request, false);
+        return exchange(request, false, Long.MAX_VALUE);
     }
 
-    static Reader exchange(Writer request, boolean resumedTick) {
+    static Reader exchange(Writer request, boolean resumedTick, long deadlineNanos) {
         final byte[] response;
-        try { response = NativeLinearBridge.exchange(request.bytes(), resumedTick); }
+        try { response = NativeLinearBridge.exchange(request.bytes(), resumedTick, deadlineNanos); }
         catch (LinkageError | RuntimeException failure) {
             throw new SimulationFailure(Status.UNAVAILABLE, "Native exchange failed: " + failure);
         }

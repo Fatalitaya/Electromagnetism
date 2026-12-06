@@ -9,7 +9,9 @@ import net.minecraft.world.level.block.state.BlockState;
 
 /** Java retains configuration and world bindings. The native session advances coil thermal state. */
 public class HeatingCoilDevice extends NativeElectricalDevice {
-    public static final float AMBIENT_TEMPERATURE = 22f, OVERHEAT_TEMPERATURE = 600f;
+    public static final float AMBIENT_TEMPERATURE = 22f;
+    public static final float RATED_TEMPERATURE = 600f;
+    public static final float OVERHEAT_TEMPERATURE = 725f;
     public HeatingCoilBlockEntity be;
     private boolean nativeBurned;
     public boolean nativeBurned(){return nativeBurned;}

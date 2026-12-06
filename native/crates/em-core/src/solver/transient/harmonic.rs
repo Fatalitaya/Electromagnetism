@@ -17,6 +17,7 @@ struct BranchWave {
 
 #[derive(Clone, Default)]
 pub(crate) struct Qualification {
+    pub(super) bridge: super::cycle::History,
     cycles: u8,
     seconds: f64,
     // Integral of squared current (A² s), net electrical work (J), and torque impulse (N m s).

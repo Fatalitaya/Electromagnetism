@@ -45,6 +45,10 @@ pub(crate) struct SeriesPorts {
 }
 
 impl SeriesPorts {
+    pub(crate) fn reduces_linear_stages(&self) -> bool {
+        !self.paths.is_empty() || !self.shunts.is_empty() || !self.thermal.is_empty()
+    }
+
     pub(super) fn compile(
         branches: &[DcBranch],
         maps: &[Vec<Option<usize>>],
@@ -217,9 +221,10 @@ impl SeriesPorts {
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
-                (!included[i]
-                    && matches!(b.element, Element::Capacitor { .. })
-                    && junctions.contains(&(b.positive, b.negative)))
+                let resistor = b.element.shunt_conductance().is_some();
+                let junction_capacitor = matches!(b.element, Element::Capacitor { .. })
+                    && junctions.contains(&(b.positive, b.negative));
+                (!included[i] && (resistor || junction_capacitor))
                 .then_some(i)
             })
             .collect();
@@ -324,21 +329,13 @@ impl SeriesPorts {
                 }
             }
         }
-        let active_indices = mappings
-            .iter()
-            .map(|map| {
-                map.iter()
-                    .enumerate()
-                    .filter_map(|(i, r)| r.map(|r| (i, r)))
-                    .collect()
-            })
-            .collect();
+        let assembly = super::compile_assembly(branches, &mappings, &returns);
         let coordinates = super::Coordinates {
             symbolic: pattern.analyze()?,
             size: kept.len(),
             node_count: kept.partition_point(|&r| r < nodes),
             mappings,
-            active_indices,
+            assembly,
             current_inputs: sensors.iter().map(Option::is_some).collect(),
             unknown_units: kept.iter().map(|&r| units[r]).collect(),
         };
@@ -401,6 +398,18 @@ impl SeriesPorts {
             }
         }
         Some(full)
+    }
+
+    /// Recover the signed terminal current after solving in compact coordinates.
+    pub(crate) fn restore_shunts(
+        &self, maps: &[Vec<Option<usize>>], full: &mut [f64],
+        current: impl Fn(usize, f64) -> f64,
+    ) {
+        for &i in &self.shunts {
+            let map = &maps[i];
+            let volts = map[0].map_or(0.0, |r| full[r]) - map[1].map_or(0.0, |r| full[r]);
+            full[map[2].unwrap()] = current(i, volts);
+        }
     }
 
     pub(crate) fn restore_sensors(&self, maps: &[Vec<Option<usize>>], full: &mut [f64]) {

@@ -17,6 +17,11 @@ public interface CeeSimulationAccess {
 
     com.electromagnetism.simulation.SimulationCoordinator.Frame electromagnetism$captureInputs();
 
+    record ProtectionDelivery(java.util.UUID session, com.electromagnetism.simulation.SimulationProtocol.ProtectionEvent event,
+                              double boundarySeconds, com.electromagnetism.simulation.SimulationProtocol.EffectOutcome outcome) {}
+    java.util.List<ProtectionDelivery> electromagnetism$protectionDeliveries();
+    java.util.Optional<java.util.UUID> electromagnetism$solvingDomain(java.util.UUID branch);
+
     /** Capture diagnostics on the server thread without submitting a solve. */
     CeeInputInventory electromagnetism$inspectInputs();
 }

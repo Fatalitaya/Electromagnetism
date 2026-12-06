@@ -2,7 +2,7 @@
 //! boundaries.
 use crate::{
     model::element::rejected,
-    solver::{SolveError, cooperative, transient::{Accuracy, TransientCircuit, Trial, reduced_step}},
+    solver::{SolveError, cooperative, transient::{Accuracy, GameStepPolicy, TransientCircuit, Trial, reduced_step}},
     state::AcceptedState,
 };
 use em_protocol::contract::{Accepted, Advance, Diagnostic, Revision, Status};
@@ -91,7 +91,7 @@ fn cooperative_pause(cancelled: &AtomicBool, reason: &str) -> Diagnostic {
     }
 }
 
-type TrialFuture = Pin<Box<dyn Future<Output = Result<Trial, SolveError>> + Send>>;
+type TrialFuture = Pin<Box<dyn Future<Output = (Result<Trial, SolveError>, GameStepPolicy, Vec<GameStepPolicy>)> + Send>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrialPurpose {
@@ -101,14 +101,12 @@ enum TrialPurpose {
 }
 
 #[derive(Default)]
-struct TrialResume {
-    interval: Option<(f64, f64)>,
-    preserve_window: bool,
-    reduced_anchor: Option<f64>,
-}
-
-#[derive(Default)]
 struct TrialCursor {
+    window_end: Option<f64>,
+    errors: crate::solver::progress::ErrorHistory,
+    restart_end: Option<f64>,
+    policy: GameStepPolicy,
+    unit_policies: Vec<GameStepPolicy>,
     pending: Option<(f64, f64, TrialPurpose, TrialFuture)>,
 }
 
@@ -119,17 +117,24 @@ impl TrialCursor {
     ) -> Poll<Result<Trial, SolveError>> {
         let anchor = seed.unwrap_or_else(|| kernel.accepted()).time_seconds;
         if !self.pending.as_ref().is_some_and(|p| p.0 == anchor && p.1 == end && p.2 == purpose) {
+            crate::solver::replay_profile::begin_trial();
             let trial = kernel.trial_seed(seed);
+            let mut policy = self.policy;
+            let mut unit_policies = std::mem::take(&mut self.unit_policies);
             self.pending = Some((anchor, end, purpose, Box::pin(async move {
-                if purpose == TrialPurpose::ProtectionProbe { return trial.protection_probe(end).await; }
-                match accuracy {
-                    Some(accuracy) => trial.refined_trial(end, accuracy, world_tick).await,
+                let result = match accuracy {
+                    _ if purpose == TrialPurpose::ProtectionProbe => trial.protection_probe(end).await,
+                    Some(accuracy) if policy.backward_euler() => trial.backward_euler_trial(end, accuracy, true).await,
+                    Some(accuracy) => trial.refined_trial(end, accuracy, world_tick, &mut policy, &mut unit_policies).await,
                     None => trial.trial_async(end).await.map(|state| Trial::single(state, 0.0)),
-                }
+                };
+                (result, policy, unit_policies)
             })));
         }
         let (_, _, _, future) = self.pending.as_mut().expect("installed trial");
         // Check cancellation between short polls even when the caller's deadline is distant.
+        let iteration_start = crate::solver::progress::trial_iteration_start();
+        let backward_euler = self.policy.backward_euler();
         let result = loop {
             let remaining = budget.map_or(Duration::MAX, |budget| budget.saturating_sub(started.elapsed()));
             if cancelled.load(Ordering::Acquire) || remaining.is_zero() {
@@ -137,9 +142,30 @@ impl TrialCursor {
             }
             match cooperative::poll(future.as_mut(), Instant::now(), remaining.min(Duration::from_millis(2)), cancelled) {
                 Poll::Pending => continue,
-                ready => break ready,
+                Poll::Ready((trial, policy, policies)) => {
+                    // GameStepPolicy records its own accepted/rejected trial before retry.
+                    if purpose == TrialPurpose::ProtectionProbe || !world_tick || !accuracy.is_some_and(Accuracy::gameplay) {
+                        crate::solver::progress::rejection(if purpose == TrialPurpose::ProtectionProbe {
+                            "protection probe"
+                        } else if self.policy.backward_euler() { "backward Euler" } else { "adaptive trial" },
+                            anchor, end, trial.as_ref());
+                    }
+                    crate::solver::replay_profile::finish_trial(trial.as_ref().err());
+                    self.policy = policy;
+                    self.unit_policies = policies;
+                    break Poll::Ready(trial);
+                }
             }
         };
+        if let Some(before) = iteration_start {
+            let kind = match purpose {
+                TrialPurpose::Advance => "advance",
+                TrialPurpose::ProtectionProbe => "probe",
+                TrialPurpose::ProtectionValidation => "validation",
+            };
+            let method = if backward_euler { "backward Euler" } else { "adaptive trial" };
+            crate::solver::progress::record_trial_poll(before, anchor, end, kind, method, &result);
+        }
         if result.is_ready() || cancelled.load(Ordering::Acquire) { self.pending = None; }
         result
     }
@@ -176,9 +202,13 @@ impl TickContinuation {
     }
 
     pub fn poll(&mut self, cancelled: &AtomicBool) -> Result<Option<Accepted>, Diagnostic> {
+        self.poll_for(cancelled, u64::MAX)
+    }
+
+    pub fn poll_for(&mut self, cancelled: &AtomicBool, remaining_nanos: u64) -> Result<Option<Accepted>, Diagnostic> {
         let start = self.candidate.accepted().time_seconds;
         let base = self.candidate.revision;
-        let slice = Advance { accepted_start: start, ..self.request };
+        let slice = Advance { accepted_start: start, budget_nanos: self.request.budget_nanos.min(remaining_nanos), ..self.request };
         let profile = &mut self.profile;
         profile.slices += 1;
         profile.resumed_trials += u64::from(self.candidate.trial.pending.is_some());
@@ -367,7 +397,7 @@ impl CircuitSession {
             // session was created.
             self.max_step_seconds = seconds.max(accuracy.minimum_step);
             self.suggested_step = self.suggested_step.min(self.max_step_seconds);
-            self.trial.pending = None;
+            self.trial = TrialCursor::default();
             self.localization = None;
         }
     }
@@ -422,6 +452,11 @@ impl CircuitSession {
         Ok(session)
     }
 
+    fn reset_step_after_edit(&mut self) {
+        self.suggested_step = self.accuracy
+            .map_or(self.max_step_seconds, |a| self.max_step_seconds.min(self.kernel.storage_step_limit(a)));
+    }
+
     /// Measure the first receiver load on the same candidate stages as energy and RMS.
     pub fn observe_pilot(&mut self, branch: em_protocol::contract::Id) -> Result<(), Diagnostic> {
         let index=*self.kernel.layout.branch_indices.get(&branch).ok_or_else(|| rejected("Missing pilot receiver"))?;
@@ -440,6 +475,12 @@ impl CircuitSession {
     }
 
     pub fn branches(&self) -> &[crate::solver::dc::DcBranch] { &self.kernel.branches }
+
+    /// Compare full and port-reduced equations at the captured boundary.
+    pub fn compare_port_stages(&self, seconds: f64)
+        -> Result<[[crate::solver::dc::DcOperatingPoint; 2]; 2], Diagnostic> {
+        crate::solver::cooperative::complete(self.kernel.compare_port_stages(seconds)).map_err(Into::into)
+    }
 
     /// Exchange energy atomically with a capacity-limited, positive-voltage buffer. Queries
     /// preserve sequence and physical state.
@@ -501,7 +542,7 @@ impl CircuitSession {
             self.revision = revision;
             self.cached = None;
             self.localization = None;
-            self.trial.pending = None;
+            self.trial = TrialCursor::default();
             self.parameter_cached = None;
             self.topology_cached = None;
             self.subscription_cached = None;
@@ -663,7 +704,7 @@ impl CircuitSession {
         self.revision = r;
         self.cached = None;
         self.localization = None;
-        self.trial.pending = None;
+        self.trial = TrialCursor::default();
         self.parameter_cached = None;
         self.topology_cached = None;
         self.subscription_cached = Some(subscription);
@@ -706,8 +747,8 @@ impl CircuitSession {
         self.revision = revision;
         self.cached = None;
         self.localization = None;
-        self.trial.pending = None;
-        self.suggested_step = self.max_step_seconds;
+        self.trial = TrialCursor::default();
+        self.reset_step_after_edit();
         self.parameter_cached = Some((revision, accepted_time, changes));
         self.topology_cached = None;
         self.subscription_cached = None;
@@ -819,9 +860,9 @@ impl CircuitSession {
         self.revision = revision;
         self.cached = None;
         self.localization = None;
-        self.trial.pending = None;
+        self.trial = TrialCursor::default();
         self.parameter_cached = None;
-        self.suggested_step = self.max_step_seconds;
+        self.reset_step_after_edit();
         self.topology_cached = Some((
             revision,
             accepted_time,
@@ -861,20 +902,19 @@ impl CircuitSession {
 
     fn advance_request(&mut self, request: Advance, cancelled: &AtomicBool, world_tick: bool, preserve_window: bool) -> Result<Accepted, Diagnostic> {
         let mut trial = std::mem::take(&mut self.trial);
-        let continuation = trial.pending.as_ref().map(|(anchor, end, _, _)| (*anchor, *end));
-        let reduced_anchor = self.reduced_anchor.take();
-        let result = self.advance_with_trial(request, cancelled, Some(TrialResume { interval: continuation, preserve_window, reduced_anchor }), world_tick, |kernel, seed, end, accuracy, purpose, started, budget| {
-            trial.poll(kernel, seed, end, accuracy, purpose, world_tick, started, budget, cancelled)
-        });
+        let result = self.advance_with_trial(request, cancelled, &mut trial, world_tick, preserve_window);
         if cancelled.load(Ordering::Acquire) {
-            trial.pending = None;
+            trial = TrialCursor::default();
             self.localization = None;
+        } else if result.as_ref().is_ok_and(|r| r.diagnostic.status != Status::Partial || !self.pending_events.is_empty()) {
+            trial = TrialCursor::default();
         }
         self.trial = trial;
         result
     }
 
     pub fn tick_candidate(&self, start: f64) -> Result<Self, Diagnostic> {
+        use crate::model::element::Element;
         if !self.pending_events.is_empty() { return Err(rejected("World effect acknowledgement pending")); }
         let mut kernel = self.kernel.clone();
         let old = kernel.accepted.time_seconds;
@@ -884,12 +924,22 @@ impl CircuitSession {
             kernel.harmonic = Default::default();
             kernel.qualification = Default::default();
             let mut seen = std::collections::HashSet::new();
+            let mut excitation_changed = false;
             for branch in kernel.branches.iter() {
                 if let Some((hz, _)) = branch.element.source_clock()
                     && seen.insert(branch.clock_id())
                     && let Some(phase) = kernel.accepted.source_phases.get_mut(&branch.clock_id()) {
+                    let previous = *phase;
                     *phase=(*phase+std::f64::consts::TAU*((start-old)*hz).fract()).rem_euclid(std::f64::consts::TAU);
+                    excitation_changed |= previous != *phase && matches!(branch.element,
+                        Element::AcShaft { .. } | Element::FieldAcShaft { .. } | Element::SineVoltageSource { .. });
                 }
+            }
+            if excitation_changed {
+                // Storage is frozen across the gap, but the advanced clocks prescribe
+                // a new algebraic operating point at the start of the candidate.
+                kernel.accepted.time_seconds = start;
+                kernel = kernel.rebuild_boundary(kernel.branches.as_ref().clone(), false, false)?;
             }
             for moments in &mut kernel.accepted.measurements.branches { moments.periodicity=Default::default(); }
             kernel.accepted.sampler.origin=start;
@@ -910,10 +960,9 @@ impl CircuitSession {
         &mut self,
         request: Advance,
         cancelled: &AtomicBool,
-        continuation: Option<TrialResume>,
+        cursor: &mut TrialCursor,
         world_tick: bool,
-        mut trial_step: impl FnMut(&TransientCircuit, Option<&AcceptedState>, f64, Option<Accuracy>, TrialPurpose, Instant, Option<Duration>)
-            -> Poll<Result<Trial, SolveError>>,
+        preserve_window: bool,
     ) -> Result<Accepted, Diagnostic> {
         request.validate()?;
         if request.revision.session != self.revision.session
@@ -958,7 +1007,15 @@ impl CircuitSession {
         let budget = (!unlimited).then(|| Duration::from_nanos(request.budget_nanos));
         let out_of_time = || budget.is_some_and(|budget| start.elapsed() >= budget);
         let out_of_steps = |steps| !unlimited && steps >= request.max_steps;
-        let TrialResume { interval: mut continuation, preserve_window, reduced_anchor } = continuation.unwrap_or_default();
+        let game_window = (world_tick && self.accuracy.is_some_and(Accuracy::gameplay)).then_some(request.requested_end);
+        if cursor.window_end != game_window {
+            *cursor = TrialCursor { window_end: game_window, ..Default::default() };
+            self.localization = None;
+            self.reduced_anchor = None;
+        }
+        crate::solver::progress::restore_errors(std::mem::take(&mut cursor.errors));
+        let mut continuation = cursor.pending.as_ref().map(|p| (p.0, p.1));
+        let reduced_anchor = self.reduced_anchor.take();
         let mut advancing = if preserve_window { self.kernel.clone() } else { self.kernel.trial_seed(None) };
         if world_tick && self.accuracy.is_some_and(Accuracy::gameplay)
             && advancing.accepted.integration_budget.end_seconds != request.requested_end {
@@ -995,16 +1052,16 @@ impl CircuitSession {
                 };
                 break;
             }
-            let exact_interval = allow_exact_interval && self.accuracy.is_some()
+            let exact_interval = !cursor.policy.backward_euler() && allow_exact_interval && self.accuracy.is_some()
                 && (advancing.constant_electrical() || advancing.exact_relaxation_plan() || advancing.sampled_broadcast()
-                    || world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && advancing.multirate_ready()
+                    || world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && (advancing.multirate_ready() || advancing.cycle_ready())
                     || world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && advancing.envelope_frequency()
                         .is_some_and(|hz| (request.requested_end-advancing.accepted().time_seconds)*hz>=4.0));
             let h = if advancing.has_radio() && !exact_interval {
                 self.suggested_step.min(self.max_step_seconds).min(1.0/16000.0).min(advancing.source_step_limit())
             } else if exact_interval {
                 f64::INFINITY
-            } else if allow_exact_interval && self.accuracy.is_some_and(Accuracy::gameplay)
+            } else if !cursor.policy.backward_euler() && allow_exact_interval && self.accuracy.is_some_and(Accuracy::gameplay)
                 && advancing.harmonic_ready() && (world_tick || advancing.accepted().sampler.channels.is_empty())
             {
                 self.max_step_seconds.min(0.05)
@@ -1018,13 +1075,14 @@ impl CircuitSession {
                          else { advancing.accepted().sampler.step_limit() })
             };
             advancing.accepted.sampler.align_boundary(request.requested_end);
-            let dense_samples = world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && advancing.supports_game_stage()
+            let dense_samples = !cursor.policy.backward_euler() && world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && advancing.supports_game_stage()
                 && h > self.accuracy.unwrap().minimum_step && !advancing.has_radio();
             let boundary = if exact_interval || dense_samples { request.requested_end }
                 else if advancing.has_radio() { request.requested_end.min(advancing.accepted().sampler.next_time()).min(advancing.next_audio_boundary()) }
                 else { request.requested_end.min(advancing.accepted().sampler.next_time()) };
+            let boundary = advancing.cycle_boundary().min(boundary);
             let anchor = advancing.accepted().time_seconds;
-            let mut end = (anchor + h).min(boundary);
+            let mut end = cursor.restart_end.take().unwrap_or(anchor + h).min(boundary);
             if end == anchor && h > 0.0 && boundary > anchor && (world_tick || advancing.game_interval)
                 && self.accuracy.is_some_and(Accuracy::gameplay)
                 && anchor.next_up() - anchor <= self.max_step_seconds
@@ -1060,9 +1118,18 @@ impl CircuitSession {
                 else if h == self.suggested_step { 0 } else { 3 };
                 crate::solver::progress::step_limit(limit);
                 crate::solver::progress::trial(anchor, end, work);
-                let trial = trial_step(&advancing, None, end, self.accuracy, TrialPurpose::Advance, start, budget);
+                let trial = cursor.poll(&advancing, None, end, self.accuracy, TrialPurpose::Advance, world_tick, start, budget, cancelled);
                 steps = steps.saturating_add(1);
                 work.attempted_steps = work.attempted_steps.saturating_add(1);
+                if game_window.is_some() && let Poll::Ready(result) = &trial
+                    && let Some(retry_end) = cursor.policy.retry_end(anchor, end, result.as_ref())
+                {
+                    work.rejected_steps = work.rejected_steps.saturating_add(1);
+                    cursor.restart_end = Some(retry_end);
+                    self.suggested_step = retry_end - anchor;
+                    allow_exact_interval = false;
+                    continue;
+                }
                 let trial = match trial {
                     Poll::Pending => {
                         diagnostic = cooperative_pause(cancelled, "Cooperative time budget exhausted");
@@ -1070,6 +1137,7 @@ impl CircuitSession {
                     }
                     Poll::Ready(Ok(trial)) => trial,
                     Poll::Ready(Err(error)) => {
+                        advancing.discard_cycle();
                         let retryable = error.retryable();
                         let reason = error.diagnostic().reason.clone();
                         crate::solver::progress::failure(&reason);
@@ -1118,7 +1186,7 @@ impl CircuitSession {
                         let Some(next) = reduced_step(anchor, end, next, accuracy.minimum_step) else {
                             diagnostic = Diagnostic {
                                 status: Status::Rejected,
-                                reason: crate::solver::progress::accuracy_failure("Accuracy cannot be met at minimum step or floating-point time resolution"),
+                                reason: crate::solver::progress::accuracy_failure("Accuracy cannot be met at minimum step or floating-point time resolution", &advancing.branches),
                             };
                             break;
                         };
@@ -1162,6 +1230,10 @@ impl CircuitSession {
                     let middle = if committing { high } else if probe {
                         interior(crossing.estimate(&advancing, seed, &crossing.high).unwrap_or(midpoint))
                     } else { crossing.validation_time.unwrap_or(midpoint) };
+                    let middle = if cursor.policy.backward_euler() {
+                        middle.min(seed.sampler.next_time())
+                    } else { middle };
+                    let committing = committing && middle == high;
                     if !committing && (middle <= crossing.low || middle >= high) {
                         diagnostic = Diagnostic { status: Status::Rejected,
                             reason: "Protection bracket cannot be bisected at floating-point resolution".into() };
@@ -1170,7 +1242,7 @@ impl CircuitSession {
                     crate::solver::progress::trial(anchor, middle, work);
                     let timing = crate::solver::progress::localization_start();
                     let purpose = if probe { TrialPurpose::ProtectionProbe } else { TrialPurpose::ProtectionValidation };
-                    let trial = trial_step(&advancing, crossing.seed.as_ref(), middle, self.accuracy, purpose, start, budget);
+                    let trial = cursor.poll(&advancing, crossing.seed.as_ref(), middle, self.accuracy, purpose, world_tick, start, budget, cancelled);
                     crate::solver::progress::localization_end(timing, probe, committing, trial.is_ready(),
                         matches!(&trial, Poll::Ready(Err(_))) || matches!(&trial, Poll::Ready(Ok(t)) if t.error > 1.0));
                     steps = steps.saturating_add(1);
@@ -1202,6 +1274,13 @@ impl CircuitSession {
                             crossing.bisect = true;
                             continue;
                         }
+                    }
+                    if game_window.is_some() && !probe
+                        && let Some(retry_end) = cursor.policy.retry_end(seed_time, middle, trial.as_ref())
+                    {
+                        work.rejected_steps = work.rejected_steps.saturating_add(1);
+                        crossing.validation_time = Some(if retry_end < high { retry_end } else { middle });
+                        continue;
                     }
                     let failure = match &trial {
                         Err(error) => Some((error.diagnostic().reason.clone(), error.retryable())),
@@ -1278,6 +1357,7 @@ impl CircuitSession {
                 }
                 work.accepted_steps = work.accepted_steps.saturating_add(1);
                 high.integration_budget = Default::default();
+                crate::solver::replay_profile::accepted(high.time_seconds - advancing.accepted().time_seconds);
                 advancing.commit_owned_candidate(high);
                 self.kernel = advancing.clone();
                 self.register_events(&triggers)?;
@@ -1288,6 +1368,9 @@ impl CircuitSession {
                 break;
             }
             let mut candidate = candidate.expect("uninterrupted candidate");
+            if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
+                advancing.record_cycle_step(&candidate);
+            }
             if let Err(error) = candidate.measurements.prepend_window(&advancing.accepted().measurements) {
                 diagnostic = error;
                 work.rejected_steps = work.rejected_steps.saturating_add(1);
@@ -1295,6 +1378,7 @@ impl CircuitSession {
             }
             work.accepted_steps = work.accepted_steps.saturating_add(1);
             if candidate.time_seconds >= request.requested_end { candidate.integration_budget = Default::default(); }
+            crate::solver::replay_profile::accepted(candidate.time_seconds - advancing.accepted().time_seconds);
             advancing.commit_owned_candidate(candidate);
             allow_exact_interval = true;
         }
@@ -1312,6 +1396,7 @@ impl CircuitSession {
             work.localization_trials = work.localization_trials.min(limit);
         }
         work.discarded_steps = work.attempted_steps.saturating_sub(work.accepted_steps).saturating_sub(work.rejected_steps);
+        cursor.errors = crate::solver::progress::errors();
         crate::solver::progress::complete(self.accepted().time_seconds, work, &diagnostic);
         let result = Accepted {
             revision: request.revision,

@@ -153,13 +153,11 @@ impl StepPlan {
             }
             let mut e = branch.element.evaluate(&vec![0.0; map.len()], 0.0)?;
             if let Some(ports) = ports { ports.project(i, &mut e); }
-            for (r, row) in map.iter().enumerate() {
-                for (c, col) in map.iter().enumerate() {
-                    if let (Some(row), Some(col)) = (row, col) {
-                        let j = r * map.len() + c;
-                        let (g, q) = (e.residual_jacobian[j], e.charge_jacobian[j]);
-                        if g != 0.0 || q != 0.0 { plan.fixed.push((*row, *col, g, q)); }
-                    }
+            for row in &layout.assembly[i] {
+                for d in &row.derivatives {
+                    let col = d.column;
+                    let (g, q) = (e.residual_jacobian[d.local], e.charge_jacobian[d.local]);
+                    if g != 0.0 || q != 0.0 { plan.fixed.push((row.global, col, g, q)); }
                 }
             }
         }
@@ -171,7 +169,7 @@ impl StepPlan {
     }
 }
 
-pub(super) struct InitialVoltageRow {
+pub(crate) struct InitialVoltageRow {
     pub row: usize,
     pub coefficients: Vec<(usize, f64)>,
 }
@@ -202,6 +200,11 @@ pub(super) fn residual_details(reason: &str, branches: &[DcBranch], layout: &Coo
             let id=(u128::from(a)<<64)|u128::from(z);
             let _=write!(detail," branch={:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
                 id>>96,(id>>80)&0xffff,(id>>64)&0xffff,(id>>48)&0xffff,id&0xffffffffffff);
+            let local_row = map.iter().position(|r| *r == Some(row)).unwrap();
+            let probe = vec![0.0; b.element.unknown_count()];
+            let unit = b.element.evaluate(&probe, 0.0).ok()
+                .and_then(|evaluation| evaluation.residual_units.get(local_row).cloned());
+            let _ = write!(detail, " model={:?} equation={} unit={unit:?}", b.element, local_row);
             if row<layout.node_count {
                 for (pin,port) in b.ports().enumerate() {
                     let index=if pin<2 {pin} else {2*pin-1};
@@ -342,6 +345,7 @@ async fn iterate(
         scales.clone_from(&base_scales);
     }
     let mut delta = Vec::new();
+    let mut current_roundoff = vec![0.0; layout.node_count];
     let mut assemble = async |x: &[f64], system: &mut AssembledSystem, direct: bool| -> Result<(), super::SolveError> {
         let timing = super::progress::timer();
         let (residual, jacobian, scales) = system;
@@ -358,6 +362,7 @@ async fn iterate(
                 *value = fixed_residual[row] + fixed.row_product(row, &delta);
             }
         }
+        current_roundoff.fill(0.0);
         let count = if direct { branches.len() } else { nonlinear.len() };
         for index in 0..count {
             let i = if direct { index } else { nonlinear[index] };
@@ -370,7 +375,19 @@ async fn iterate(
             let nonlinear_branch = nonlinear_row(b, &layout.mappings[i]);
             for (lr, row) in layout.mappings[i].iter().enumerate() {
                 if let Some(row) = *row {
-                    residual[row] += e.residual[lr];
+                    let previous = residual[row];
+                    let contribution = e.residual[lr];
+                    let sum = previous + contribution;
+                    // A weakly connected node can turn lost low bits of KCL into
+                    // millivolts. Retain the rounding error of each terminal sum.
+                    if row < current_roundoff.len() {
+                        current_roundoff[row] += if previous.abs() >= contribution.abs() {
+                            (previous - sum) + contribution
+                        } else {
+                            (contribution - sum) + previous
+                        };
+                    }
+                    residual[row] = sum;
                     if !nonlinear_branch { continue; }
                     if row >= layout.node_count {
                         scales[row] = residual_tolerance(&e.residual_units[lr]);
@@ -378,6 +395,9 @@ async fn iterate(
                 }
             }
             if nonlinear_branch { layout.stamp(i, &e.residual_jacobian, jacobian)?; }
+        }
+        for (row, roundoff) in current_roundoff.iter().enumerate() {
+            residual[row] += roundoff;
         }
         for constraint in initial_voltage_rows {
             let row = constraint.row;
@@ -417,7 +437,7 @@ async fn iterate(
     let mut rhs = Vec::with_capacity(n);
     assemble(&x, &mut system, direct).await?;
     for _ in 0..ITERATIONS {
-        super::progress::newton_iteration();
+        let _iteration = super::progress::newton_iteration();
         let mut residual_norm = norm(&system.0, &system.2);
         if !direct && residual_norm <= 1.0 {
             // Before accepting a candidate, check the residual and undamped correction on the

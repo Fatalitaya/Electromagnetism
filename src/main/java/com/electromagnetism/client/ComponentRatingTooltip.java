@@ -6,6 +6,9 @@ import com.electromagnetism.content.lighting.bulb.LightBulbItem;
 import com.electromagnetism.registry.ModBlocks;
 import com.electromagnetism.registry.ModItems;
 import com.george_vi.electroenergetics.CEEBlocks;
+import com.george_vi.electroenergetics.content.electric_motor.ElectricMotorBlock;
+import com.george_vi.electroenergetics.content.rotor.AlternatorBrushesBlock;
+import com.george_vi.electroenergetics.content.rotor.ThreePhaseAlternatorBrushesBlock;
 import com.george_vi.electroenergetics.client.ElectricStatsTooltipModifier;
 import com.george_vi.electroenergetics.client.ElectricStatsTooltipModifier.ElectricStatEntry;
 import com.george_vi.electroenergetics.client.ElectricStatsTooltipModifier.ElectricStatSet;
@@ -13,6 +16,7 @@ import com.george_vi.electroenergetics.foundation.CEELang;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.BlockItem;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -47,6 +51,7 @@ public final class ComponentRatingTooltip {
     private static ElectricStatSet rectifier(ComponentRatings.Rectifier rating) {
         return new ElectricStatSet()
                 .add(new ElectricStatEntry(VOLTAGE, "electromagnetism.peak_reverse", rating::peakReverseVolts))
+                .add(new ElectricStatEntry(VOLTAGE, "electromagnetism.sine_reverse_rms", () -> rating.peakReverseVolts() / Math.sqrt(2)))
                 .add(new ElectricStatEntry(MAX_CURRENT, "electromagnetism.continuous_forward", rating::continuousForwardAmperes));
     }
 
@@ -60,6 +65,15 @@ public final class ComponentRatingTooltip {
     @SubscribeEvent
     public static void addRating(ItemTooltipEvent event) {
         var item = event.getItemStack().getItem();
+        if (item instanceof BlockItem blockItem) {
+            var block = blockItem.getBlock();
+            if (block instanceof AlternatorBrushesBlock || block instanceof ThreePhaseAlternatorBrushesBlock) {
+                event.getToolTip().add(Component.translatable("electromagnetism.rating.brush_voltage").withStyle(ChatFormatting.GRAY));
+                event.getToolTip().add(Component.translatable("electromagnetism.rating.brush_current").withStyle(ChatFormatting.GRAY));
+            } else if (block instanceof ElectricMotorBlock) {
+                event.getToolTip().add(Component.translatable("electromagnetism.rating.dc_motor_working_point").withStyle(ChatFormatting.GRAY));
+            }
+        }
         // CEE already invokes this modifier for items registered under its own namespace.
         if (!BuiltInRegistries.ITEM.getKey(item).getNamespace().equals(ElectromagnetismMod.ID)) return;
         new ElectricStatsTooltipModifier(item).modify(event);

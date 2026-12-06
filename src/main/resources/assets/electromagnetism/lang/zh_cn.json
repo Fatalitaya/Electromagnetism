@@ -1,8 +1,12 @@
 {
+  "electroenergetics.tooltip.electromagnetism.sine_reverse_rms": "等效正弦反向电压（有效值）",
+  "electromagnetism.rating.brush_voltage": "默认 256 RPM 时为 4.27 Hz，每个对位永磁定子贡献 19 V 空载相电压（有效值）",
+  "electromagnetism.rating.brush_current": "默认每相持续电流热极限约为 8.5 A（有效值）",
+  "electromagnetism.rating.dc_motor_working_point": "默认直流工作点：18.4 V、5 A 输入，轴端 128 RPM、5 N·m",
   "electromagnetism.voltmeter.bind": "依次选择正、负端子。再次点选已绑定端子可摘除表笔。",
   "item.electromagnetism.dual_lead_voltmeter": "双表笔电压表",
   "electromagnetism.voltmeter.reading": "%s V   %s V RMS",
-  "electromagnetism.voltmeter.unavailable": "无法测量",
+  "electromagnetism.voltmeter.unavailable": "—",
   "block.electromagnetism.ac_motor": "单相交流电动机",
   "block.electromagnetism.three_phase_motor": "三相电动机",
   "electroenergetics.tooltip.electromagnetism.peak_reverse": "反向峰值电压：",
@@ -115,5 +119,5 @@
   "electromagnetism.antenna.settings": "天线：%s Ω，%s F；潜行右键切换耦合电容",
   "electromagnetism.scope.reconstructed": "频谱重建",
   "electromagnetism.scope.bandwidth_limit": "超出显示带宽",
-  "electromagnetism.simulation.unavailable": "电气仿真暂不可用"
+  "electromagnetism.simulation.unavailable": "—"
 }

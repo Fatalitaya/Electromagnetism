@@ -1,0 +1,92 @@
+// Count request dispositions and actual worker exits, including subwindows and retired domains.
+var ceeSolveAudit;
+(function () {
+    var bus = Java.loadClass('net.neoforged.neoforge.common.NeoForge').EVENT_BUS;
+    var owner = typeof ceeAuditId === 'undefined' ? null : ceeAuditId;
+    if (ceeSolveAudit && (ceeSolveAudit.owner || null) !== owner) throw new Error('Solve audit belongs to another run');
+    if (ceeSceneAction === 'observe' && ceeSolveAudit) return JSON.stringify(ceeSolveAudit.report);
+    if (ceeSceneAction === 'drain' && ceeSolveAudit) {
+        ceeSolveAudit.draining = true;
+        return JSON.stringify(ceeSolveAudit.report);
+    }
+    if (ceeSceneAction === 'stop') {
+        if (!ceeSolveAudit) return JSON.stringify(null);
+        bus.unregister(ceeSolveAudit.listener);
+        var report = ceeSolveAudit.report;
+        ceeSolveAudit = null;
+        return JSON.stringify(report);
+    }
+    if (ceeSceneAction !== 'start' || ceeSolveAudit) throw new Error('Expected a fresh solve audit');
+    var level = Java.loadClass('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer().overworld();
+    var data = Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level);
+    var report = {ticks:0, missingReports:0, samplingErrors:0, observedRequests:0, over20ms:0, peak:null, multiDomainTicks:0,
+        delivered:0, discarded:0, failed:0, timeouts:0, timeoutExits:0, pendingTimeouts:0, isolated:0, backoff:0, skipReasons:{},
+        waitMs:0, peakWaitMs:0, peakCancellationMs:0, deliveryOver20ms:0, peakCaptureToDeliveryMs:0, deliveredOver20ms:0, peakDeliveredMs:0};
+    var previousTick = null;
+    var pending = {};
+    var listener = new (Java.loadClass('java.util.function.Consumer'))({accept:function () {
+        var draining = ceeSolveAudit.draining;
+        if (!draining) report.ticks++;
+        try {
+            var progress = data.ticker.electromagnetism$nativeProgress();
+            if (!progress.isPresent()) { report.missingReports++; return; }
+            var current = progress.get();
+            if (current.auditTick() === previousTick) return;
+            previousTick = current.auditTick();
+            var domains = {};
+            if (!draining) {
+                var wall = current.captureToDeliveryNanos()/1e6;
+                report.peakCaptureToDeliveryMs = Math.max(report.peakCaptureToDeliveryMs, wall);
+                if (wall > 20) report.deliveryOver20ms++;
+                var wait = current.waitNanos()/1e6;
+                report.waitMs += wait;
+                report.peakWaitMs = Math.max(report.peakWaitMs, wait);
+            }
+            current.requests().forEach(function (event) {
+                var outcome = String(event.outcome()), id = String(event.domain());
+                if (draining && outcome !== 'timeoutExit') return;
+                switch (outcome) {
+                    case 'delivered':
+                        var latency = event.captureToDeliveryNanos()/1e6;
+                        report.delivered++;
+                        report.peakDeliveredMs = Math.max(report.peakDeliveredMs, latency);
+                        if (latency > 20) report.deliveredOver20ms++;
+                        return;
+                    case 'discarded': report.discarded++; return;
+                    case 'timeout':
+                        pending[id] = true;
+                        report.timeouts++;
+                        report.pendingTimeouts++;
+                        return;
+                    case 'failed': report.failed++; break;
+                    case 'timeoutExit':
+                        // A worker submitted before this sampling window may finish inside it.
+                        if (!pending[id]) return;
+                        delete pending[id];
+                        report.pendingTimeouts--;
+                        report.timeoutExits++;
+                        report.peakCancellationMs = Math.max(report.peakCancellationMs, event.cancellationNanos()/1e6);
+                        break;
+                    case 'isolated':
+                    case 'backoff':
+                        report[outcome]++;
+                        var reason = String(event.reason());
+                        report.skipReasons[reason] = (report.skipReasons[reason] || 0) + 1;
+                        return;
+                }
+                if (event.solveNanos() < 0) return;
+                var ms = event.solveNanos()/1e6;
+                domains[id] = true;
+                report.observedRequests++;
+                if (ms > 20) report.over20ms++;
+                if (!report.peak || ms > report.peak.ms)
+                    report.peak = {ms:ms, session:id, tick:current.tick(), outcome:outcome};
+            });
+            if (!draining && Object.keys(domains).length > 1) report.multiDomainTicks++;
+        } catch (e) { report.samplingErrors++; report.lastError = String(e); }
+    }});
+    bus.addListener(Java.loadClass('net.neoforged.bus.api.EventPriority').LOWEST,
+        Java.loadClass('net.neoforged.neoforge.event.tick.ServerTickEvent$Post'), listener);
+    ceeSolveAudit = {listener:listener, report:report, owner:owner, draining:false};
+    return JSON.stringify({started:true});
+})();

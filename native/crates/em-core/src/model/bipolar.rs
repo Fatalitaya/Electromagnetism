@@ -55,7 +55,7 @@ impl Bipolar {
         let reverse_factor = 1.0 + 1.0 / self.reverse_beta;
         let ic = s * (forward - reverse_factor * reverse);
         let ib = s * (forward / self.forward_beta + reverse / self.reverse_beta);
-        let mut jac = vec![0.0; 25];
+        let mut jac = super::zero_jacobian(25);
         jac[2] = 1.0;
         jac[7] = -1.0;
         jac[9] = -1.0;
@@ -73,7 +73,7 @@ impl Bipolar {
         let mut charge = vec![0.0; 5];
         charge[2] = cbc * vbc; // Collector charge contributes −Qc to this row.
         charge[4] = -cbe * vbe - cbc * vbc; // Base charge contributes −Qb to this row.
-        let mut qjac = vec![0.0; 25];
+        let mut qjac = super::zero_jacobian(25);
         qjac[10] = -cbc;
         qjac[13] = cbc;
         qjac[20] = cbc;

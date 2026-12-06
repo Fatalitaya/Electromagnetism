@@ -57,9 +57,9 @@ impl Audio {
                 -x[2],
                 x[0] - x[1] - self.voltage(time) - self.ohms * x[2],
             ],
-            residual_jacobian: vec![0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, -1.0, -self.ohms],
+            residual_jacobian: super::jacobian_values(&[0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, -1.0, -self.ohms]),
             charge: vec![0.0; 3],
-            charge_jacobian: vec![0.0; 9],
+            charge_jacobian: super::zero_jacobian(9),
             stored_joules: 0.0,
             dissipated_watts: self.ohms * x[2] * x[2],
         })

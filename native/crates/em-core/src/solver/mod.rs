@@ -7,7 +7,8 @@ pub mod newton;
 pub mod sparse;
 pub mod transient;
 pub(crate) mod progress;
-pub use progress::{last_advance_profile, profile_advance, AdvanceProfile};
+pub mod replay_profile;
+pub use progress::{last_advance_profile, profile_advance, profile_trial_limits, AdvanceProfile};
 
 pub(crate) mod cooperative;
 pub use cooperative::with_helper;
@@ -42,18 +43,26 @@ impl Divisor {
 #[derive(Debug)]
 pub(crate) enum SolveError {
     Numerical(Diagnostic),
+    RadauNewton(Diagnostic),
     Subdivide(Diagnostic),
     Permanent(Diagnostic),
 }
 
 impl SolveError {
+    fn radau_newton(self) -> Self {
+        match self {
+            Self::Numerical(diagnostic) => Self::RadauNewton(diagnostic),
+            other => other,
+        }
+    }
+
     pub(crate) fn retryable(&self) -> bool {
-        matches!(self, Self::Numerical(_) | Self::Subdivide(_))
+        matches!(self, Self::RadauNewton(_) | Self::Numerical(_) | Self::Subdivide(_))
     }
 
     pub(crate) fn diagnostic(&self) -> &Diagnostic {
         match self {
-            Self::Numerical(diagnostic) | Self::Subdivide(diagnostic) | Self::Permanent(diagnostic) => diagnostic,
+            Self::RadauNewton(diagnostic) | Self::Numerical(diagnostic) | Self::Subdivide(diagnostic) | Self::Permanent(diagnostic) => diagnostic,
         }
     }
 }
@@ -67,7 +76,7 @@ impl From<Diagnostic> for SolveError {
 impl From<SolveError> for Diagnostic {
     fn from(error: SolveError) -> Self {
         match error {
-            SolveError::Numerical(diagnostic) | SolveError::Subdivide(diagnostic) | SolveError::Permanent(diagnostic) => diagnostic,
+            SolveError::RadauNewton(diagnostic) | SolveError::Numerical(diagnostic) | SolveError::Subdivide(diagnostic) | SolveError::Permanent(diagnostic) => diagnostic,
         }
     }
 }

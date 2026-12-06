@@ -139,6 +139,93 @@ pub(crate) struct InternalState {
 }
 
 impl Element {
+    /// Union of static, storage, and initialization derivatives. Include
+    /// coefficients that can vanish at a particular operating point.
+    pub(crate) fn has_derivative(&self, row: usize, col: usize) -> bool {
+        match self {
+            Self::Windings(_) => match row {
+                0 => col == 2,
+                1 => matches!(col, 2 | 4 | 6),
+                2 => matches!(col, 0 | 1 | 2 | 4),
+                3 => col == 4,
+                4 => matches!(col, 2 | 3 | 4 | 5),
+                5 => col == 6,
+                6 => matches!(col, 4 | 6),
+                _ => false,
+            },
+            Self::Rectifier(_) => match row {
+                0 | 1 => col == 2,
+                2 => col <= 2,
+                3 => matches!(col, 0 | 1 | 3),
+                _ => false,
+            },
+            Self::ThermalResistor(_) => match row {
+                0 | 1 => col == 2,
+                2 => true,
+                3 => col >= 2,
+                _ => false,
+            },
+            Self::AcShaft { .. } | Self::ShaftBoundary { .. }
+            | Self::DcVoltageSource { .. } | Self::SineVoltageSource { .. } => {
+                if row < 2 { col == 2 } else { col < 2 }
+            }
+            Self::Resistor { .. } | Self::Inductor { .. } | Self::Capacitor { .. }
+            | Self::Diode { .. } | Self::Broadcast(_) | Self::Impulse { .. } => row == 2 || col == 2,
+            Self::Audio(_) => row == 2 || col == 2,
+            Self::Arc(_) => match row {
+                0 | 1 => col == 2,
+                2 => true,
+                _ => matches!(col, 0 | 1 | 3),
+            },
+            Self::Bipolar(_) | Self::Mosfet(_) | Self::Meter { .. } | Self::BatteryContact { .. } =>
+                match row {
+                    0 => col == 2,
+                    1 => matches!(col, 2 | 4),
+                    2 => col <= 3,
+                    3 => col == 4,
+                    _ if matches!(self, Self::Meter { .. }) => matches!(col, 2 | 4),
+                    _ => matches!(col, 0 | 1 | 3 | 4),
+                },
+            Self::Regulator(_) => match row {
+                0 => col == 2,
+                1 => matches!(col, 2 | 4),
+                2 => matches!(col, 0 | 1 | 3 | 5),
+                3 => col == 4,
+                4 => matches!(col, 2 | 4 | 5),
+                _ => matches!(col, 0 | 1 | 5),
+            },
+            Self::FieldShaft { .. } | Self::FieldAcShaft { .. } | Self::Relay { .. }
+            | Self::Converter { .. } | Self::Mixer { .. } | Self::RadioTransmitter { .. }
+            | Self::AntennaPair { .. } | Self::ControlledGain { .. } => match row {
+                0 => col == 2,
+                1 => col >= 2 && col % 2 == 0,
+                6 => matches!(col, 4 | 6),
+                8 | 10 => row == col,
+                2 | 4 => !matches!(col, 6 | 8 | 10),
+                _ => col == row + 1,
+            },
+            Self::TappedWire(wire) => {
+                let temperature = 2 * wire.ports - 1;
+                match row {
+                    0 => col == 2,
+                    1 => col >= 2 && col % 2 == 0,
+                    r if r % 2 == 1 && r != temperature => col == r + 1,
+                    _ => col == row || col == 0 || col % 2 == 1,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn shunt_conductance(&self) -> Option<f64> {
+        match *self {
+            Self::Resistor { ohms } if ohms > 0.0 && ohms.is_finite() => {
+                let siemens = ohms.recip();
+                siemens.is_finite().then_some(siemens)
+            }
+            _ => None,
+        }
+    }
+
     /// Declare the allowed AC bias conditions for each device model here.
     pub fn supports_stationary_ac_bias(&self) -> bool {
         match self {
@@ -667,7 +754,7 @@ impl DeviceModel for Element {
                 ],
                 residual_jacobian: jac,
                 charge: vec![0.0; 7],
-                charge_jacobian: vec![0.0; 49],
+                charge_jacobian: super::zero_jacobian(49),
                 stored_joules: 0.0,
                 dissipated_watts: 0.0,
             });
@@ -714,7 +801,7 @@ impl DeviceModel for Element {
                 ],
                 residual_jacobian: jac,
                 charge: vec![0.0; 7],
-                charge_jacobian: vec![0.0; 49],
+                charge_jacobian: super::zero_jacobian(49),
                 stored_joules: 0.0,
                 dissipated_watts: 0.0,
             });
@@ -765,7 +852,7 @@ impl DeviceModel for Element {
                 ],
                 residual_jacobian: jac,
                 charge: vec![0.0; 7],
-                charge_jacobian: vec![0.0; 49],
+                charge_jacobian: super::zero_jacobian(49),
                 stored_joules: 0.0,
                 dissipated_watts: coil_ohms * values[2] * values[2]
                     + resistance * values[4] * values[4],
@@ -818,7 +905,7 @@ impl DeviceModel for Element {
                 ],
                 residual_jacobian: jac,
                 charge: vec![0.0; 7],
-                charge_jacobian: vec![0.0; 49],
+                charge_jacobian: super::zero_jacobian(49),
                 stored_joules: 0.0,
                 dissipated_watts: loss,
             });
@@ -844,7 +931,7 @@ impl DeviceModel for Element {
             } else {
                 0.0
             };
-            let mut jac = vec![0.0; 25];
+            let mut jac = super::zero_jacobian(25);
             jac[2] = 1.0;
             jac[7] = -1.0;
             jac[9] = -1.0;
@@ -864,7 +951,7 @@ impl DeviceModel for Element {
                     values[4],
                 ],
                 charge: vec![0.0; 5],
-                charge_jacobian: vec![0.0; 25],
+                charge_jacobian: super::zero_jacobian(25),
                 residual_jacobian: jac,
                 stored_joules: 0.0,
                 dissipated_watts: u * u * conductance,
@@ -873,7 +960,7 @@ impl DeviceModel for Element {
         if let Self::Meter { ohms } = *self {
             let [input, _reference, current, output, return_current] =
                 [values[0], values[1], values[2], values[3], values[4]];
-            let mut jac = vec![0.0; 25];
+            let mut jac = super::zero_jacobian(25);
             jac[2] = 1.0;
             jac[7] = -1.0;
             jac[9] = -1.0;
@@ -893,7 +980,7 @@ impl DeviceModel for Element {
                 ],
                 charge: vec![0.0; 5],
                 residual_jacobian: jac,
-                charge_jacobian: vec![0.0; 25],
+                charge_jacobian: super::zero_jacobian(25),
                 residual_units: vec![
                     ResidualUnit::Ampere,
                     ResidualUnit::Ampere,
@@ -908,7 +995,7 @@ impl DeviceModel for Element {
         let [va, vb, current] = [values[0], values[1], values[2]];
         let voltage = va - vb;
         let mut charge = vec![0.0; 3];
-        let mut charge_jacobian = vec![0.0; 9];
+        let mut charge_jacobian = super::zero_jacobian(9);
         let (constraint, derivatives, stored_joules, dissipated_watts) = match *self {
             Self::Impulse { ohms, .. } => (
                 current - voltage / ohms + self.impulse_current(time_seconds).unwrap(),
@@ -1054,7 +1141,7 @@ impl DeviceModel for Element {
             charge,
             residual,
             charge_jacobian,
-            residual_jacobian: vec![
+            residual_jacobian: super::jacobian_values(&[
                 0.0,
                 0.0,
                 1.0,
@@ -1064,7 +1151,7 @@ impl DeviceModel for Element {
                 derivatives[0],
                 derivatives[1],
                 derivatives[2],
-            ],
+            ]),
             stored_joules,
             dissipated_watts,
         })

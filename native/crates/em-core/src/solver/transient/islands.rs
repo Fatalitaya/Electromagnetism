@@ -53,10 +53,11 @@ impl Island {
     }
 
     fn copy_budget(&self, state: &AcceptedState, candidate: &mut AcceptedState) {
-        if state.integration_budget.credits().is_empty() { return; }
+        let source = state.integration_budget.credits();
+        if source.is_empty() && candidate.integration_budget.credits().is_empty() { return; }
         let credits = candidate.integration_budget.branch_credits(candidate.operating_point.branches.len());
-        for (&target, &credit) in self.indices.iter().zip(state.integration_budget.credits().iter()) {
-            credits[target] = credit;
+        for (local, &target) in self.indices.iter().enumerate() {
+            credits[target] = source.get(local).copied().unwrap_or_default();
         }
     }
 
@@ -387,6 +388,7 @@ impl TransientCircuit {
         candidate.operating_point.power_balance_watts = 0.0;
         let mut error = 0.0_f64;
         let mut recovered_with_quarters = false;
+        let mut game_stage = false;
         let mut remaining = islands.iter().peekable();
         while let Some(island) = remaining.next() {
             checkpoint().await;
@@ -403,6 +405,7 @@ impl TransientCircuit {
                 let independent = !island.same_equations_as_previous
                     && !remaining.peek().is_some_and(|other| other.same_equations_as_previous);
                 let trial = local.refine_local(end, local_accuracy, independent,world_tick).await?;
+                game_stage |= trial.game_stage && trial.error > 1.0;
                 error = error.max(trial.error);
                 recovered_with_quarters |= trial.recovered_with_quarters;
                 trial.end
@@ -444,6 +447,7 @@ impl TransientCircuit {
         candidate.time_seconds = end;
         let mut trial = Trial::single(candidate, error);
         trial.recovered_with_quarters = recovered_with_quarters;
+        trial.game_stage = game_stage;
         Ok(trial)
     }
 }

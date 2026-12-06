@@ -28,6 +28,9 @@ impl Key {
             // The Newton stamp for audio has the same coefficients for every sample block.
             let (kind, parameters) = match &branch.element {
                 Element::DcVoltageSource {..} if rhs_independent => (2,vec![]),
+                Element::SineVoltageSource { .. } if rhs_independent => (6, vec![]),
+                Element::AcShaft { .. } if rhs_independent => (18, vec![]),
+                Element::ShaftBoundary { .. } if rhs_independent => (15, vec![]),
                 Element::Windings(model) => (11, model.parameters()),
                 Element::Audio(audio) => (24, vec![audio.ohms]),
                 Element::RadioTransmitter {

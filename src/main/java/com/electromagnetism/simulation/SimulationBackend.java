@@ -20,6 +20,11 @@ public interface SimulationBackend {
         return java.util.Optional.of(advanceTick(tick));
     }
     default boolean stagesTicks() { return false; }
+    default java.util.Optional<Observations> prepareTick(TickRequest tick, long deadlineNanos) {
+        if (deadlineNanos != Long.MAX_VALUE && System.nanoTime() - deadlineNanos >= 0)
+            throw new SimulationFailure(Status.REJECTED, "Solver request timed out");
+        return prepareTick(tick);
+    }
     default java.util.Optional<Observations> prepareTick(TickRequest tick) { return pollTick(tick); }
     default boolean retainsTicks() { return false; }
     default void retainTick(Revision base,Revision candidate,boolean restore) { throw new UnsupportedOperationException(); }

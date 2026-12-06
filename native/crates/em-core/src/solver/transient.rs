@@ -15,12 +15,53 @@ mod broadcast;
 mod envelope;
 pub(crate) use envelope::EnvelopeHistory;
 mod game;
+pub(crate) use game::GameStepPolicy;
 mod harmonic;
+mod cycle;
 mod radau;
+#[cfg(feature = "bdf-window-observations")]
+pub(crate) mod bdf;
+pub(crate) mod stage_ports;
 mod bridge;
 mod linear_storage;
 mod inductor_cutsets;
 type Phases = std::collections::HashMap<em_protocol::contract::Id, f64>;
+
+// Integrate C v dv or L i di along the accepted linear or Radau trajectory.
+fn storage_work(scale: f64, start: f64, stage: Option<f64>, finish: f64)
+    -> Result<(f64, f64), Diagnostic>
+{
+    let mut previous = start;
+    let mut absorbed = 0.0;
+    let mut returned = 0.0;
+    let mut segment = |next: f64| {
+        if previous.signum() != next.signum() {
+            returned += 0.5 * scale * previous * previous;
+            absorbed += 0.5 * scale * next * next;
+        } else {
+            let work = 0.5 * scale * (next - previous) * (next + previous);
+            absorbed += work.max(0.0);
+            returned += (-work).max(0.0);
+        }
+        previous = next;
+    };
+    if let Some(first) = stage {
+        let change = finish - start;
+        let quadratic = 1.5 * change - 4.5 * (first - start);
+        let linear = change - quadratic;
+        if quadratic != 0.0 {
+            let turn = -0.5 * linear / quadratic;
+            if turn > 0.0 && turn < 1.0 {
+                segment(start + 0.5 * turn * linear);
+            }
+        }
+    }
+    segment(finish);
+    if !absorbed.is_finite() || !returned.is_finite() {
+        return Err(rejected("Non-finite storage work"));
+    }
+    Ok((absorbed, returned))
+}
 
 /// Frozen topology owns the accepted state associated with it.
 #[derive(Clone)]
@@ -42,11 +83,13 @@ pub(crate) struct Trial {
     pub(crate) intermediate: Vec<AcceptedState>,
     pub(crate) error: f64,
     pub(crate) recovered_with_quarters: bool,
+    pub(crate) game_stage: bool,
+    pub(crate) commutation: Option<f64>,
 }
 
 impl Trial {
     pub(crate) fn single(end: AcceptedState, error: f64) -> Self {
-        Self { end, intermediate: Vec::new(), error, recovered_with_quarters: false }
+        Self { end, intermediate: Vec::new(), error, recovered_with_quarters: false, commutation: None, game_stage: false }
     }
 }
 
@@ -108,7 +151,6 @@ fn fixed_heating_watts(element: &Element, point: &dc::BranchOperatingPoint) -> f
     }
 }
 
-type OpenWindings = std::collections::HashMap<em_protocol::contract::Id,[bool;2]>;
 
 impl TransientCircuit {
     /// Solve a DC operating point when initial storage is unspecified. Explicit initialization
@@ -120,43 +162,12 @@ impl TransientCircuit {
         Self::initialize_at(branches, initial, 0.0, &std::collections::HashMap::new(), None, None)
     }
 
-    fn open_inductors(branches: &[DcBranch]) -> Result<OpenWindings, Diagnostic> {
-        let mut adjacency = std::collections::HashMap::new();
-        for branch in branches {
-            let ports: Vec<_> = branch.ports().collect();
-            for (index,(a,b)) in branch.element.electrical_edges().into_iter().enumerate() {
-                let edge=(branch.id,index);
-                adjacency.entry(ports[a]).or_insert_with(Vec::new).push((ports[b],edge));
-                adjacency.entry(ports[b]).or_insert_with(Vec::new).push((ports[a],edge));
-            }
-        }
-        let mut open = OpenWindings::new();
-        for branch in branches {
-            if !matches!(branch.element, Element::Inductor { .. } | Element::Windings(_)) { continue; }
-            let ports: Vec<_> = branch.ports().collect();
-            let mut cut=[false;2];
-            for (index,(a,b)) in branch.element.electrical_edges().into_iter().enumerate() {
-                let mut seen=std::collections::HashSet::from([ports[a]]);
-                let mut pending=vec![ports[a]];
-                while let Some(port)=pending.pop() {
-                    if seen.contains(&ports[b]) {break;}
-                    for &(next,edge) in adjacency.get(&port).into_iter().flatten() {
-                        if edge!=(branch.id,index) && seen.insert(next) {pending.push(next);}
-                    }
-                }
-                cut[index]=!seen.contains(&ports[b]);
-            }
-            if cut.iter().any(|open| *open) {open.insert(branch.id,cut);}
-        }
-        Ok(open)
-    }
-
     fn initialize_at(
         branches: Vec<DcBranch>,
         initial: Option<&InitialConditions>,
         time: f64,
         previous_phases: &std::collections::HashMap<em_protocol::contract::Id, f64>,
-        winding_constraints: Option<(OpenWindings, Vec<super::newton::InitialVoltageRow>)>,
+        winding_constraints: Option<Vec<super::newton::InitialVoltageRow>>,
         reusable_layout: Option<std::sync::Arc<crate::topology::Layout>>,
     ) -> Result<Self, Diagnostic> {
         let profile = super::progress::InitializationProfile::begin();
@@ -198,18 +209,14 @@ impl TransientCircuit {
                     "Initial storage must identify exactly every dynamic branch",
                 ));
             }
-            let (open_inductors, voltage_rows) = match winding_constraints {
-                Some(constraints) => constraints,
-                None => {
-                    let open = Self::open_inductors(&branches)?;
-                    let cuts = inductor_cutsets::prepare(&branches, &layout, initial, &open, false)?;
-                    (open, cuts.voltage_rows)
-                }
+            let voltage_rows = match winding_constraints {
+                Some(rows) => rows,
+                None => inductor_cutsets::prepare(&branches, &layout, initial, false)?.voltage_rows,
             };
             let evaluate = |branch: &DcBranch, values: &[f64]| {
                 let mut e = evaluate_at_phase(branch, values, time, &source_phases)?;
                 branch.element.constrain_storage(
-                    initial.get(&branch.id), values, &mut e, open_inductors.get(&branch.id).copied().unwrap_or_default(),
+                    initial.get(&branch.id), values, &mut e,
                 ).map_err(|mut error| {
                     error.reason = format!("{}; branch={:?}, ports={:?}/{:?}, model={:?}, initial={:?}",
                         error.reason, branch.id, branch.positive, branch.negative, branch.element, initial.get(&branch.id));
@@ -221,14 +228,15 @@ impl TransientCircuit {
                 super::cooperative::complete(super::newton::solve_compiled_async(
                     &branches, time, None, &layout, &voltage_rows, None,
                     |branch, values| evaluate(branch, values).map_err(Into::into),
-                )).map_err(Diagnostic::from)?
+                )).map_err(Diagnostic::from)
             } else if branches.iter().any(|b| b.element.is_nonlinear()) {
-                super::newton::solve_compiled(&branches, time, None, &layout, evaluate)?
+                super::newton::solve_compiled(&branches, time, None, &layout, evaluate)
             } else {
                 dc::solve_compiled(&branches, time, &layout, |b| {
                     evaluate(b, &vec![0.0; b.element.unknown_count()])
-                })?
-            }
+                })
+            }.map_err(|failure| crate::topology::voltage_loop::explain(
+                failure, &branches, Some(initial), &source_phases))?
         } else {
             dc::equilibrium(&branches, &layout)?
         };
@@ -432,6 +440,7 @@ impl TransientCircuit {
                     && next.ports().eq(old.ports())
                     && std::mem::discriminant(&next.element) == std::mem::discriminant(&old.element)
                     && next.element.unknown_count() == old.element.unknown_count()
+                    && next.element.shunt_conductance().is_some() == old.element.shunt_conductance().is_some()
                     && next.element.fixed_resistance_thermal_row() == old.element.fixed_resistance_thermal_row()
                     && next.element.internal_state() == old.element.internal_state()
                     && next.element.electrical_edges() == old.element.electrical_edges()
@@ -441,7 +450,6 @@ impl TransientCircuit {
         } else {
             std::sync::Arc::new(crate::topology::Layout::compile(&branches)?)
         };
-        let open_inductors = Self::open_inductors(&branches)?;
         let mut opening_loss_joules = 0.0;
         let mut storage = InitialConditions::new();
         let mut merged_tracks = std::collections::HashSet::new();
@@ -479,27 +487,8 @@ impl TransientCircuit {
             if let Some((initial, joules, changed)) =
                 branch.element.transfer_storage(previous, allow_parameter_work, charge)?
             {
-                if let Some(open)=open_inductors.get(&branch.id) {
-                    // KCL forces a cut branch's current to zero. Settle its residual magnetic
-                    // energy within the edit candidate.
-                    use crate::state::InitialStorage::*;
-                    let (retained, retained_joules)=match (&branch.element,initial) {
-                        (Element::Inductor {..}, FluxWebers(_)) => (FluxWebers(0.0),0.0),
-                        (Element::Windings(model),WindingFluxes {primary,secondary}) => {
-                            let ip=if open[0] {0.0} else {primary/model.primary_henries};
-                            let is=if open[1] {0.0} else {secondary/model.secondary_henries};
-                            let (primary,secondary)=model.fluxes(ip,is);
-                            (WindingFluxes {primary,secondary},model.energy(ip,is))
-                        }
-                        _ => return Err(rejected("Open winding storage mismatch")),
-                    };
-                    storage.insert(branch.id, retained);
-                    expected_storage += retained_joules;
-                    opening_loss_joules += (joules-retained_joules).max(0.0);
-                } else {
-                    storage.insert(branch.id, initial);
-                    expected_storage += joules;
-                }
+                storage.insert(branch.id, initial);
+                expected_storage += joules;
                 changed_storage_parameter |= changed;
             }
         }
@@ -514,9 +503,9 @@ impl TransientCircuit {
                 removed += old.stored_joules;
             }
         }
-        let cuts = inductor_cutsets::prepare(&branches, &layout, &storage, &open_inductors, !can_reuse_layout)?;
+        let cuts = inductor_cutsets::prepare(&branches, &layout, &storage, !can_reuse_layout)?;
         for (id, flux) in cuts.transferred_fluxes {
-            storage.insert(id, crate::state::InitialStorage::FluxWebers(flux));
+            storage.insert(id, flux);
         }
         expected_storage -= cuts.opening_loss_joules;
         opening_loss_joules += cuts.opening_loss_joules;
@@ -525,7 +514,7 @@ impl TransientCircuit {
             Some(&storage),
             self.accepted.time_seconds,
             &self.accepted.source_phases,
-            Some((open_inductors, cuts.voltage_rows)),
+            Some(cuts.voltage_rows),
             Some(layout),
         )?;
         if let Some(routes) = self.broadcast.get().and_then(|r| r.rebind(&self.branches,&candidate.branches)) {
@@ -639,6 +628,31 @@ impl TransientCircuit {
 
     /// Limit step size so full and half steps cannot both sample a fast AC source as a constant.
     pub(crate) fn has_radio(&self) -> bool { self.branches.iter().any(|b| matches!(b.element, Element::Broadcast(ref s) if s.frequency().is_some())) }
+
+    /// Resolve the initial storage slope before an implicit step can damp a switch transient.
+    pub(crate) fn storage_step_limit(&self, accuracy: Accuracy) -> f64 {
+        let mut limit = f64::INFINITY;
+        for (branch, point) in self.branches.iter().zip(&self.accepted.operating_point.branches) {
+            let mut bound = |value: f64, rate: f64, floor: f64| {
+                if rate != 0.0 {
+                    limit = limit.min((floor + 0.01 * value.abs()) / rate.abs());
+                }
+            };
+            match branch.element {
+                Element::Capacitor { farads } => bound(point.voltage, point.current / farads, accuracy.voltage),
+                Element::Inductor { henries } => bound(point.current, point.voltage / henries, accuracy.current),
+                Element::Windings(model) => {
+                    let values = &point.local_values;
+                    let (primary, secondary) = model.currents(point.voltage - model.primary_ohms * values[2],
+                        values[3] - values[5] - model.secondary_ohms * values[4]);
+                    bound(values[2], primary, accuracy.current);
+                    bound(values[4], secondary, accuracy.current);
+                }
+                _ => {}
+            }
+        }
+        limit.max(accuracy.minimum_step)
+    }
 
     pub(crate) fn source_step_limit(&self) -> f64 {
         let impulse = self
@@ -759,16 +773,21 @@ impl TransientCircuit {
         end: f64,
         accuracy: Accuracy,
         world_tick: bool,
+        policy: &mut GameStepPolicy,
+        unit_policies: &mut Vec<GameStepPolicy>,
     ) -> Result<Trial, super::SolveError> {
         accuracy.validate()?;
         super::progress::refinement(0);
+        if world_tick && accuracy.gameplay() && self.cycle_ready() {
+            return self.cycle_trial(end,accuracy).await;
+        }
         if world_tick && accuracy.gameplay() && !self.constant_electrical() {
             self.prepare_game_units().await?;
-            if self.multirate_ready() {return self.multirate_window(end,accuracy).await;}
+            if self.multirate_ready() {return self.multirate_window(end, accuracy, unit_policies).await;}
         }
         if world_tick && accuracy.gameplay() && let Some(frequency)=self.envelope_frequency()
             && (end-self.accepted.time_seconds)*frequency >= 4.0 {
-            return self.envelope_window(end,frequency,accuracy).await;
+            return self.envelope_window(end, frequency, accuracy, policy).await;
         }
         if self.sampled_broadcast() {
             return self.broadcast_window(end,accuracy).await;
@@ -788,8 +807,8 @@ impl TransientCircuit {
         // Keep the tick's integration policy after protection rebuilds the circuit. At large
         // absolute times, account for clock resolution when enforcing the minimum step.
         let clock_spacing = start.next_up() - start;
-        if !radau::reference_replay() && (world_tick || self.game_interval)
-            && (accuracy.gameplay() || accuracy.minimum_step <= 4.0 * clock_spacing)
+        if (world_tick || self.game_interval)
+            && (accuracy.gameplay() || radau::reference_replay() || accuracy.minimum_step <= 4.0 * clock_spacing)
             && end <= (start + accuracy.minimum_step).max(start.next_up())
         {
             return self.refine_step_floor(end, accuracy).await;
@@ -892,6 +911,15 @@ impl TransientCircuit {
                 Err(e) => return Err(e),
             }
         }
+        self.backward_euler_trial(end, accuracy, heavy).await
+    }
+
+    pub(crate) async fn backward_euler_trial(&self, end: f64, accuracy: Accuracy, heavy: bool) -> Result<Trial, super::SolveError> {
+        let start = self.accepted.time_seconds;
+        let middle = start + (end - start) * 0.5;
+        if middle <= start || middle >= end || (accuracy.gameplay() && end <= start + accuracy.minimum_step) {
+            return self.refine_step_floor(end, accuracy).await;
+        }
         let (full, (half, refined)) = super::cooperative::trajectories(heavy, async {
             super::progress::refinement(1);
             self.trial_async(end).await
@@ -902,7 +930,7 @@ impl TransientCircuit {
             let refined = self.trial_from(&half, end).await?;
             Ok((half, refined))
         }).await?;
-        let error = self.refinement_error(&self.accepted, &full, &refined, accuracy, false).await?;
+        let error = self.refinement_error(&self.accepted, &full, &refined, accuracy, false, end-start).await?;
         if error > 1.0 {
             super::progress::refinement(4);
             // A stiff decaying mode can leave a full backward Euler step far from a settled
@@ -921,61 +949,74 @@ impl TransientCircuit {
                     let finer = self.trial_from(&third, end).await?;
                     Ok::<_, super::SolveError>((quarter, second, third, finer))
                 }).await?;
-                let finer_error = self.refinement_error(&self.accepted, &refined, &finer, accuracy, false).await?;
+                let finer_error = self.refinement_error(&self.accepted, &refined, &finer, accuracy, false, end-start).await?;
                 if finer_error <= 1.0 {
                     return Ok(Trial {
                         end: finer,
                         intermediate: vec![quarter, second, third],
                         error: finer_error,
                         recovered_with_quarters: true,
+                        commutation: None, game_stage: false,
                     });
                 }
             }
         }
-        Ok(Trial { end: refined, intermediate: vec![half], error, recovered_with_quarters: false })
+        Ok(Trial { end: refined, intermediate: vec![half], error, recovered_with_quarters: false, commutation: None, game_stage: false })
     }
 
     async fn refine_step_floor(&self, end: f64, accuracy: Accuracy) -> Result<Trial, super::SolveError> {
         let origin = self.accepted.time_seconds;
         let duration = end - origin;
         let sample = self.accepted.sampler.sample_at_end(origin, end)?;
-        // An interior protection point must precede the pending sample. That ordering cannot be
-        // published if both round to the same clock instant.
-        let first_time = origin.next_up();
-        let last_time = if sample.is_some() { end.next_down() } else { end };
-        if last_time < first_time {
-            return Err(super::permanent("Cannot resolve refinement before waveform sample"));
+        let magnetic_bridge = self.branches.iter().any(|b| matches!(b.element, Element::Windings(_)))
+            && self.branches.iter().any(|b| matches!(b.element, Element::Rectifier(_)));
+        if magnetic_bridge && accuracy.gameplay() && self.supports_game_stage()
+            && self.branches.iter().all(|b| matches!(b.element, Element::Windings(_) | Element::AcShaft { .. }
+                | Element::Meter { .. } | Element::Capacitor { .. } | Element::Rectifier(_)
+                | Element::ThermalResistor(_) | Element::Resistor { .. } | Element::Inductor { .. }))
+        {
+            if let Some(trial) = self.bridge_floor(end,accuracy).await? {
+                return Ok(trial);
+            }
         }
-        let time_at = |offset: f64| {
-            if offset == duration { end } else { (origin + offset).clamp(first_time, last_time) }
-        };
-        let mut path = Vec::new();
+        let collocation = radau::reference_replay() && self.supports_game_stage()
+            && self.layout.size <= super::sparse::BITSET_MAX_ROWS / 2
+            && !self.branches.iter().any(|b| matches!(b.element, Element::Arc(_)));
+        let method = if collocation { "Radau pair" } else { "backward Euler" };
+        let time_at = |offset: f64| if offset == duration { end } else { origin + offset };
+        let mut previous = None;
+        let mut bracket = Vec::new();
+        let mut retries = 0;
         let mut left = 0.0;
         let mut step = duration;
         let mut peak_error = 0.0_f64;
-        // Keep both refined endpoints for protection localization. Bound work and storage even
-        // with discontinuous input.
-        for _ in 0..128 {
+        // Bound retries at one local offset independently of successful substeps.
+        // Retain only the first protection bracket and the running integral.
+        for _ in 0..4096 {
+            if retries == 128 { break; }
             let right = (left + step).min(duration);
             let middle = left + (right - left) * 0.5;
             if middle <= left || middle >= right { break; }
-            let seed = path.last().unwrap_or(&self.accepted);
+            let seed = previous.as_ref().unwrap_or(&self.accepted);
             let pair = async {
                 let last_sample = if right == duration { sample } else { None };
                 let (coarse, (half, fine)) = super::cooperative::trajectories(
-                    true, self.trial_for_duration(seed, time_at(right), right - left, last_sample),
+                    true, self.floor_substep(seed, time_at(right), right - left, last_sample, collocation),
                     async {
-                        let half = self.trial_for_duration(seed, time_at(middle), middle - left, None).await?;
-                        let fine = self.trial_for_duration(&half, time_at(right), right - middle, last_sample).await?;
+                        let half = self.floor_substep(seed, time_at(middle), middle - left, None, collocation).await?;
+                        let fine = self.floor_substep(&half, time_at(right), right - middle, last_sample, collocation).await?;
                         Ok((half, fine))
                     },
                 ).await?;
-                let error = self.refinement_error(seed, &coarse, &fine, accuracy, false).await?;
+                let error = self.refinement_error(seed, &coarse, &fine, accuracy, collocation, right-left).await?;
                 Ok::<_, super::SolveError>((half, fine, error))
             }.await;
             let (half, fine, error) = match pair {
                 Ok(pair) => pair,
                 Err(e) if e.retryable() => {
+                    super::progress::rejected_step(method, seed.time_seconds, right-left,
+                        f64::NAN, Some(&e.diagnostic().reason));
+                    retries += 1;
                     step = (right - left) * 0.5;
                     continue;
                 }
@@ -983,23 +1024,62 @@ impl TransientCircuit {
             };
             let factor = if error == 0.0 { 2.0 } else { (0.9 / error.sqrt()).clamp(0.2, 2.0) };
             step = (right - left) * factor;
-            if error > 1.0 { continue; }
-            peak_error = peak_error.max(error);
-            path.push(half);
-            if right == duration {
-                return Ok(Trial { end: fine, intermediate: path, error: peak_error, recovered_with_quarters: false });
+            if error > 1.0 {
+                super::progress::rejected_step(method, seed.time_seconds, right-left, error, None);
+                retries += 1;
+                continue;
             }
-            path.push(fine);
+            retries = 0;
+            for (before, after, offset) in [(seed, &half, middle), (&half, &fine, right)] {
+                if !bracket.is_empty() { break; }
+                if let Some((i,_)) = after.operating_point.branches.iter().enumerate()
+                    .find(|(i,p)| self.protection_triggered(*i, p))
+                {
+                    if after.time_seconds <= before.time_seconds ||
+                        (sample.is_some() && offset < duration && after.time_seconds >= end)
+                    {
+                        let reason = format!("Cannot order protection boundary for {:?} at {} s", self.branches[i].id, after.time_seconds);
+                        return Err(super::permanent(&super::progress::accuracy_failure(&reason, &self.branches)));
+                    }
+                    if before.time_seconds > origin { bracket.push(before.clone()); }
+                    if offset < duration { bracket.push(after.clone()); }
+                }
+            }
+            peak_error = peak_error.max(error);
+            if right == duration {
+                return Ok(Trial { end: fine, intermediate: bracket, error: peak_error, recovered_with_quarters: false, commutation: None, game_stage: false });
+            }
+            previous = Some(fine);
             left = right;
         }
-        Err(super::permanent(&super::progress::accuracy_failure("Accuracy cannot be met within bounded minimum-step refinement")))
+        Err(super::permanent(&super::progress::accuracy_failure("Accuracy cannot be met within bounded minimum-step refinement", &self.branches)))
+    }
+
+    async fn floor_substep(&self, seed: &AcceptedState, end: f64, h: f64, sample: Option<f64>, collocation: bool)
+        -> Result<AcceptedState, super::SolveError> {
+        if !collocation {
+            return self.trial_for_duration(seed, end, h, sample).await;
+        }
+        let stage_time = seed.time_seconds + h / 3.0;
+        let phases = [self.phases_after(seed, h / 3.0).await?, self.phases_after(seed, h).await?];
+        let [a, b] = self.full_radau_stages(seed, h, [stage_time, end], &phases).await?;
+        let [pa,pb] = phases;
+        let (crossing, result) = self.settle_radau(seed, end, h, a, b, pa, pb, sample, false).await?;
+        if crossing {
+            if stage_time <= seed.time_seconds || stage_time >= end {
+                return Err(super::permanent(&super::progress::accuracy_failure("Cannot order interior Radau protection boundary", &self.branches)));
+            }
+            if !result.operating_point.branches.iter().enumerate().any(|(i,p)| self.protection_triggered(i,p)) {
+                return Err(super::SolveError::Subdivide(rejected("Resolve interior Radau protection crossing")));
+            }
+        }
+        Ok(result)
     }
 
     // Compare the contribution of this interval even when both trajectories inherit
     // the same lifetime counters. Torque tolerances use the actual field current.
     fn gameplay_window_error(&self, seed: &AcceptedState, coarse: &AcceptedState,
-        fine: &AcceptedState, energy_floor: f64) -> f64 {
-        let seconds = fine.time_seconds - seed.time_seconds;
+        fine: &AcceptedState, energy_floor: f64, seconds: f64) -> f64 {
         let mut error = 0.0_f64;
         let mut observe = |a: f64, b: f64, absolute: f64, relative: f64| {
             let difference = (a-b).abs();
@@ -1044,13 +1124,15 @@ impl TransientCircuit {
         error
     }
 
-    async fn refinement_error(&self, initial: &AcceptedState, full: &AcceptedState, refined: &AcceptedState, accuracy: Accuracy, radau: bool) -> Result<f64, Diagnostic> {
+    async fn refinement_error(&self, initial: &AcceptedState, full: &AcceptedState, refined: &AcceptedState, accuracy: Accuracy, radau: bool, step_seconds: f64) -> Result<f64, Diagnostic> {
         let mut error = 0.0_f64;
         let mut limiter = (None, "none");
-        let mut record = |branch, quantity, score: f64| {
+        let mut limiting_comparison = (0.0, 0.0);
+        let mut record = |branch, quantity, score: f64, comparison| {
             if score > error {
                 error = score;
                 limiter = (branch, quantity);
+                limiting_comparison = comparison;
             }
         };
         let mut electrical_storage_joules = 0.0;
@@ -1067,11 +1149,12 @@ impl TransientCircuit {
         let norm = |a: f64, b: f64, old: f64, absolute: f64| {
             let difference = (a - b).abs();
             let scale = absolute + accuracy.relative * a.abs().max(old.abs());
-            if !difference.is_finite() || !scale.is_finite() {
+            let score = if !difference.is_finite() || !scale.is_finite() {
                 f64::INFINITY
             } else {
                 difference / scale
-            }
+            };
+            (score, (a - b, scale))
         };
         for (((branch, old), coarse), fine) in self
             .branches
@@ -1084,9 +1167,9 @@ impl TransientCircuit {
             if branch.element.thermal_node().is_none() {
                 electrical_storage_joules += old.stored_joules.max(fine.stored_joules);
             }
-            let mut electrical = |quantity, value: f64| {
+            let mut electrical = |quantity, (value, comparison): (f64, (f64, f64))| {
                 let score = if radau { (value / 7.0).sqrt() } else { value };
-                record(Some(branch.id), quantity, score);
+                record(Some(branch.id), quantity, score, comparison);
             };
             // Parallel leakage and inductance share a voltage. Bound voltage error by Ohm's law,
             // check current and heat separately, and restore full precision near a trip.
@@ -1106,13 +1189,13 @@ impl TransientCircuit {
                 }
                 _ => 0.0,
             };
-            electrical("voltage", norm(
+            electrical("voltage (V)", norm(
                 fine.voltage,
                 coarse.voltage,
                 old.voltage,
                 accuracy.voltage.max(voltage_floor),
             ));
-            electrical("current", norm(
+            electrical("current (A)", norm(
                 fine.current,
                 coarse.current,
                 old.current,
@@ -1131,7 +1214,7 @@ impl TransientCircuit {
                     {
                         return Err(rejected("Negative RMS detector squared voltage"));
                     }
-                    electrical("detector voltage", norm(
+                    electrical("detector voltage (V)", norm(
                         fine.local_values[row].sqrt(),
                         coarse.local_values[row].sqrt(),
                         old.local_values[row].sqrt(),
@@ -1143,7 +1226,7 @@ impl TransientCircuit {
                 | Element::TappedWire(_)
                 | Element::Arc(_) => {
                     let (model, row) = branch.element.thermal_node().unwrap();
-                    electrical("thermal energy", norm(
+                    electrical("thermal energy (J)", norm(
                         model.heat_capacity_joules_per_kelvin * fine.local_values[row],
                         model.heat_capacity_joules_per_kelvin * coarse.local_values[row],
                         model.heat_capacity_joules_per_kelvin * old.local_values[row],
@@ -1159,33 +1242,33 @@ impl TransientCircuit {
                         }));
                     if unobserved {
                         let common = |x: &[f64]| 0.5 * x[3] + 0.5 * x[5];
-                        electrical("secondary differential voltage", norm(f[3]-f[5], c[3]-c[5], o[3]-o[5], accuracy.voltage));
-                        electrical("secondary common voltage", norm(common(f), common(c), common(o), SECONDARY_COMMON_MODE_VOLTS));
+                        electrical("secondary differential voltage (V)", norm(f[3]-f[5], c[3]-c[5], o[3]-o[5], accuracy.voltage));
+                        electrical("secondary common voltage (V)", norm(common(f), common(c), common(o), SECONDARY_COMMON_MODE_VOLTS));
                     } else {
-                        electrical("secondary dot potential", norm(f[3], c[3], o[3], accuracy.voltage));
-                        electrical("secondary return potential", norm(f[5], c[5], o[5], accuracy.voltage));
+                        electrical("secondary dot potential (V)", norm(f[3], c[3], o[3], accuracy.voltage));
+                        electrical("secondary return potential (V)", norm(f[5], c[5], o[5], accuracy.voltage));
                     }
-                    electrical("secondary dot current", norm(f[4], c[4], o[4], accuracy.current));
-                    electrical("secondary return current", norm(f[6], c[6], o[6], accuracy.current));
+                    electrical("secondary dot current (A)", norm(f[4], c[4], o[4], accuracy.current));
+                    electrical("secondary return current (A)", norm(f[6], c[6], o[6], accuracy.current));
                     let (fp, fs) = model.fluxes(f[2], f[4]);
                     let (cp, cs) = model.fluxes(c[2], c[4]);
                     let (op, os) = model.fluxes(o[2], o[4]);
-                    electrical("primary flux", norm(fp, cp, op, accuracy.flux));
-                    electrical("secondary flux", norm(fs, cs, os, accuracy.flux));
+                    electrical("primary flux (Wb)", norm(fp, cp, op, accuracy.flux));
+                    electrical("secondary flux (Wb)", norm(fs, cs, os, accuracy.flux));
                 }
                 Element::Bipolar(_) | Element::Mosfet(_) => {
                     let (potential, current) = match branch.element {
-                        Element::Mosfet(_) => ("gate potential", "gate current"),
-                        _ => ("base potential", "base current"),
+                        Element::Mosfet(_) => ("gate potential (V)", "gate current (A)"),
+                        _ => ("base potential (V)", "base current (A)"),
                     };
                     for (j, quantity, tolerance) in [(3, potential, accuracy.voltage), (4, current, accuracy.current)] {
                         electrical(quantity, norm(fine.local_values[j], coarse.local_values[j], old.local_values[j], tolerance));
                     }
-                    let old_q = branch.element.evaluate(&old.local_values, 0.0)?.charge;
-                    let fine_q = branch.element.evaluate(&fine.local_values, 0.0)?.charge;
-                    let coarse_q = branch.element.evaluate(&coarse.local_values, 0.0)?.charge;
+                    let old_q = branch.element.evaluate(&old.local_values, 0.0)?.into_charge();
+                    let fine_q = branch.element.evaluate(&fine.local_values, 0.0)?.into_charge();
+                    let coarse_q = branch.element.evaluate(&coarse.local_values, 0.0)?.into_charge();
                     for j in [2, 4] {
-                        electrical("control charge", norm(fine_q[j], coarse_q[j], old_q[j], accuracy.charge));
+                        electrical("control charge (C)", norm(fine_q[j], coarse_q[j], old_q[j], accuracy.charge));
                     }
                 }
                 Element::Capacitor { farads }
@@ -1193,7 +1276,7 @@ impl TransientCircuit {
                     junction_farads: farads,
                     ..
                 } => {
-                    electrical("charge", norm(
+                    electrical("charge (C)", norm(
                         farads * fine.voltage,
                         farads * coarse.voltage,
                         farads * old.voltage,
@@ -1201,7 +1284,7 @@ impl TransientCircuit {
                     ))
                 }
                 Element::Inductor { henries } => {
-                    electrical("flux", norm(
+                    electrical("flux (Wb)", norm(
                         henries * fine.current,
                         henries * coarse.current,
                         henries * old.current,
@@ -1218,8 +1301,8 @@ impl TransientCircuit {
             .zip(&full.sampler.channels).zip(&refined.sampler.channels)
         {
             for i in 0..4 {
-                let filter = norm(fine.poles[i], coarse.poles[i], old.poles[i], accuracy.voltage);
-                record(None, "filter voltage", if radau { (filter / 3.0).powf(2.0 / 3.0) } else { filter });
+                let (filter, comparison) = norm(fine.poles[i], coarse.poles[i], old.poles[i], accuracy.voltage);
+                record(None, "filter voltage (V)", if radau { (filter / 3.0).powf(2.0 / 3.0) } else { filter }, comparison);
             }
         }
         // Reversible work can cross zero while substantial electrical or magnetic energy remains.
@@ -1235,41 +1318,41 @@ impl TransientCircuit {
         let clipped = radau && (crosses_zero(refined) || crosses_zero(full));
         for (quantity, clipped, coarse, fine, old) in [
             (
-                "source supply", clipped, full.energy.source_supplied_joules,
+                "source supply (J)", clipped, full.energy.source_supplied_joules,
                 refined.energy.source_supplied_joules,
                 before.source_supplied_joules,
             ),
             (
-                "source absorption", clipped, full.energy.source_absorbed_joules,
+                "source absorption (J)", clipped, full.energy.source_absorbed_joules,
                 refined.energy.source_absorbed_joules,
                 before.source_absorbed_joules,
             ),
             (
-                "dissipation", false, full.energy.dissipated_joules,
+                "dissipation (J)", false, full.energy.dissipated_joules,
                 refined.energy.dissipated_joules,
                 before.dissipated_joules,
             ),
         ] {
-            let ledger = norm(
+            let (ledger, comparison) = norm(
                 fine - old,
                 coarse - old,
                 electrical_storage_joules,
                 accuracy.energy,
             );
-            record(None, quantity, if radau && !clipped { (ledger / 7.0).sqrt() } else { ledger });
+            record(None, quantity, if radau && !clipped { (ledger / 7.0).sqrt() } else { ledger }, comparison);
         }
         if radau {
-            let h = refined.time_seconds - initial.time_seconds;
+            let h = step_seconds;
             for (index, (((a, b), old), point)) in refined.measurements.branches.iter().zip(&full.measurements.branches)
                 .zip(&initial.measurements.branches).zip(&initial.operating_point.branches).enumerate() {
                 super::cooperative::checkpoint().await;
                 for (quantity, fine, coarse, previous, clipped) in [
-                    ("absorbed work", a.absorbed_joules, b.absorbed_joules, old.absorbed_joules, clipped),
-                    ("returned work", a.returned_joules, b.returned_joules, old.returned_joules, clipped),
-                    ("dissipated work", a.dissipated_joules, b.dissipated_joules, old.dissipated_joules, false),
+                    ("absorbed work (J)", a.absorbed_joules, b.absorbed_joules, old.absorbed_joules, clipped),
+                    ("returned work (J)", a.returned_joules, b.returned_joules, old.returned_joules, clipped),
+                    ("dissipated work (J)", a.dissipated_joules, b.dissipated_joules, old.dissipated_joules, false),
                 ] {
-                    let work = norm(fine-previous, coarse-previous, electrical_storage_joules, accuracy.energy);
-                    record(Some(point.id), quantity, if clipped { work } else { (work / 7.0).sqrt() });
+                    let (work, comparison) = norm(fine-previous, coarse-previous, electrical_storage_joules, accuracy.energy);
+                    record(Some(point.id), quantity, if clipped { work } else { (work / 7.0).sqrt() }, comparison);
                 }
                 let torque_per_ampere = match self.branches[index].element {
                     Element::AcShaft { k, .. } => k.abs(),
@@ -1278,32 +1361,39 @@ impl TransientCircuit {
                     _ => 0.0,
                 };
                 if torque_per_ampere > 0.0 {
-                    let torque = norm((a.torque_seconds-old.torque_seconds)/h,
+                    let (torque, comparison) = norm((a.torque_seconds-old.torque_seconds)/h,
                         (b.torque_seconds-old.torque_seconds)/h, torque_per_ampere * point.current,
                         torque_per_ampere * accuracy.current);
-                    record(Some(point.id), "mean torque", (torque / 7.0).powf(2.0/3.0));
+                    record(Some(point.id), "mean torque (N m)", (torque / 7.0).powf(2.0/3.0), comparison);
                 }
-                for (fine, coarse, previous, old_value, tolerance) in [
-                    (a.voltage_seconds, b.voltage_seconds, old.voltage_seconds, point.voltage, accuracy.voltage),
-                    (a.current_seconds, b.current_seconds, old.current_seconds, point.current, accuracy.current),
+                for (quantity, fine, coarse, previous, old_value, tolerance) in [
+                    ("mean voltage (V)", a.voltage_seconds, b.voltage_seconds, old.voltage_seconds, point.voltage, accuracy.voltage),
+                    ("mean current (A)", a.current_seconds, b.current_seconds, old.current_seconds, point.current, accuracy.current),
                 ] {
-                    let moment = norm((fine-previous)/h, (coarse-previous)/h, old_value, tolerance);
-                    record(Some(point.id), "mean", (moment / 7.0).powf(2.0/3.0));
+                    let (moment, comparison) = norm((fine-previous)/h, (coarse-previous)/h, old_value, tolerance);
+                    record(Some(point.id), quantity, (moment / 7.0).powf(2.0/3.0), comparison);
                 }
-                for (fine, coarse, previous, old_value, tolerance) in [
-                    (a.voltage_squared_seconds, b.voltage_squared_seconds, old.voltage_squared_seconds, point.voltage, accuracy.voltage),
-                    (a.current_squared_seconds, b.current_squared_seconds, old.current_squared_seconds, point.current, accuracy.current),
+                for (quantity, fine, coarse, previous, old_value, tolerance) in [
+                    ("RMS voltage (V)", a.voltage_squared_seconds, b.voltage_squared_seconds, old.voltage_squared_seconds, point.voltage, accuracy.voltage),
+                    ("RMS current (A)", a.current_squared_seconds, b.current_squared_seconds, old.current_squared_seconds, point.current, accuracy.current),
                 ] {
-                    let rms = norm(((fine-previous)/h).sqrt(), ((coarse-previous)/h).sqrt(), old_value, tolerance);
-                    record(Some(point.id), "RMS", (rms / 7.0).powf(2.0/3.0));
+                    let (rms, comparison) = norm(((fine-previous)/h).sqrt(), ((coarse-previous)/h).sqrt(), old_value, tolerance);
+                    record(Some(point.id), quantity, (rms / 7.0).powf(2.0/3.0), comparison);
                 }
             }
+        }
+        // Interior floor refinements can occupy the same representable output time.
+        // Compare their state and conservation above. Window moments are observed at
+        // ordered boundaries, with a physical interval for both quadratures.
+        if accuracy.gameplay() && (radau || step_seconds > accuracy.minimum_step && initial.time_seconds < refined.time_seconds) {
+            let observations = self.gameplay_window_error(initial, full, refined, accuracy.energy, step_seconds);
+            record(None, "gameplay observations", observations, (0.0, 0.0));
         }
         if !error.is_finite() {
             return Err(rejected("Non-finite adaptive error estimate"));
         }
-        if let (Some(id), "secondary dot potential" | "secondary return potential" |
-            "secondary differential voltage" | "secondary common voltage") = limiter {
+        if let (Some(id), "secondary dot potential (V)" | "secondary return potential (V)" |
+            "secondary differential voltage (V)" | "secondary common voltage (V)") = limiter {
             super::progress::winding_error(id, error, || {
                 let i = self.layout.branch_indices[&id];
                 let coarse = &full.operating_point.branches[i];
@@ -1317,7 +1407,12 @@ impl TransientCircuit {
                 [dot, ret, dot-ret, 0.5*(dot+ret), a[4]-b[4], fp-gp, fs-gs, coarse.stored_joules-fine.stored_joules]
             });
         }
-        super::progress::error(limiter.0, limiter.1, error);
+        let physical = limiter.0.map(|id| {
+            let old = &initial.operating_point.branches[self.layout.branch_indices[&id]];
+            (limiting_comparison.0, limiting_comparison.1, old.voltage, old.current)
+        });
+        super::progress::physical_error(if radau { "Radau pair" } else { "backward Euler" },
+            initial.time_seconds, step_seconds, limiter.0, limiter.1, error, physical);
         Ok(error)
     }
 
@@ -1357,7 +1452,43 @@ impl TransientCircuit {
         }
         let source_phases = self.phases_after(accepted, h).await?;
         let point = self.backward_euler_point(accepted, end, h, &source_phases).await?;
-        self.observe_stage(accepted, end, h, h, sample, point, source_phases, true,false,false).await
+        let mut candidate = self
+            .observe_stage(accepted, end, h, h, sample, point, source_phases, true, false, false)
+            .await?;
+        self.integrate_storage_work(accepted, None, &mut candidate)?;
+        Ok(candidate)
+    }
+
+    fn integrate_storage_work(
+        &self,
+        seed: &AcceptedState,
+        stage: Option<&dc::DcOperatingPoint>,
+        end: &mut AcceptedState,
+    ) -> Result<(), Diagnostic> {
+        for (i, branch) in self.branches.iter().enumerate() {
+            let start = &seed.operating_point.branches[i];
+            let finish = &end.operating_point.branches[i];
+            let middle = stage.map(|point| &point.branches[i]);
+            let (absorbed, returned) = match branch.element {
+                Element::Capacitor { farads } => storage_work(
+                    farads, start.voltage, middle.map(|p| p.voltage), finish.voltage,
+                )?,
+                Element::Inductor { henries } => storage_work(
+                    henries, start.current, middle.map(|p| p.current), finish.current,
+                )?,
+                _ => continue,
+            };
+            let prefix = &seed.measurements.branches[i];
+            let m = &mut end.measurements.branches[i];
+            m.absorbed_joules = prefix.absorbed_joules + absorbed;
+            m.returned_joules = prefix.returned_joules + returned;
+            m.total_absorbed_joules = prefix.total_absorbed_joules + absorbed;
+            m.total_returned_joules = prefix.total_returned_joules + returned;
+            if !m.fields().iter().all(|v| v.is_finite()) {
+                return Err(rejected("Non-finite storage work"));
+            }
+        }
+        Ok(())
     }
 
     async fn phases_after(&self, accepted: &AcceptedState, h: f64) -> Result<Phases, super::SolveError> {
@@ -1381,6 +1512,37 @@ impl TransientCircuit {
             }
         }
         Ok(source_phases)
+    }
+
+    fn short_step_cutsets(&self, history_charge: &[Vec<f64>], h: f64)
+        -> Result<Option<std::sync::Arc<Vec<super::newton::InitialVoltageRow>>>, super::SolveError> {
+        if self.branches.iter().zip(history_charge).any(|(b, q)|
+            matches!(b.element, Element::Windings(_) | Element::Inductor { .. })
+            && q.iter().any(|flux| f64::EPSILON * flux.abs() > h * 1e-10))
+        {
+            let cached = self.layout.winding_rows.lock().unwrap().as_ref()
+                .filter(|(branches, _)| std::sync::Arc::ptr_eq(branches, &self.branches))
+                .map(|(_, rows)| rows.clone());
+            let rows = if let Some(rows) = cached {
+                rows
+            } else {
+                use crate::state::InitialStorage;
+                let mut storage = InitialConditions::new();
+                for (branch, q) in self.branches.iter().zip(history_charge) {
+                    match branch.element {
+                        Element::Inductor { .. } => { storage.insert(branch.id, InitialStorage::FluxWebers(-q[2])); }
+                        Element::Windings(_) => { storage.insert(branch.id, InitialStorage::WindingFluxes { primary: -q[2], secondary: -q[4] }); }
+                        _ => {}
+                    }
+                }
+                let cuts = inductor_cutsets::prepare(&self.branches, &self.layout, &storage, false)?;
+                let rows = std::sync::Arc::new(cuts.voltage_rows);
+                *self.layout.winding_rows.lock().unwrap() = Some((self.branches.clone(), rows.clone()));
+                rows
+            };
+            return Ok((!rows.is_empty()).then_some(rows));
+        }
+        Ok(None)
     }
 
     async fn storage_history(&self, accepted: &AcceptedState) -> Result<Vec<Vec<f64>>, super::SolveError> {
@@ -1407,7 +1569,7 @@ impl TransientCircuit {
             } else {
                 evaluate_at_phase(
                     branch, &previous.local_values, accepted.time_seconds, &accepted.source_phases,
-                )?.charge
+                )?.into_charge()
             };
             history_charge.push(charge);
         }
@@ -1445,6 +1607,28 @@ impl TransientCircuit {
             }
             Ok(e)
         };
+        // At short steps, eliminating prescribed flux derivatives can turn a
+        // magnetic cutset into numerically dependent KCL rows. Its differentiated
+        // KCL is equivalent over a BE step from the consistent accepted state.
+        if let Some(rows) = self.short_step_cutsets(&history_charge, h)? {
+            let point = super::newton::solve_compiled_async(&self.branches, end, Some(old), &self.layout,
+                &rows, None, evaluate).await?;
+            let mut balances = vec![(0.0,0.0); self.layout.node_count];
+            for (i, (b,p)) in self.branches.iter().zip(&point.branches).enumerate() {
+                let eq = evaluate(b, &p.local_values)?;
+                for (r, &row) in self.layout.mappings[i].iter().enumerate() {
+                    if let Some(row) = row && row < balances.len() {
+                        balances[row].0 += eq.residual[r];
+                        balances[row].1 += eq.residual[r].abs();
+                    }
+                }
+            }
+            if rows.iter().any(|r| {
+                let (amps, magnitude) = balances[r.row];
+                !amps.is_finite() || amps.abs() > 1e-12 + 1e-9*magnitude
+            }) { return Err(super::SolveError::Subdivide(rejected("Original winding cutset KCL failed after backward Euler"))); }
+            return Ok(point);
+        }
         let point = if constant_electrical {
             super::progress::fast_trial();
             let mut point = old.clone();

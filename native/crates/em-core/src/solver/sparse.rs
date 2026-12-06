@@ -132,10 +132,12 @@ struct CachedMatrix {
 }
 
 mod indexed;
+mod refactor;
 pub(super) mod reduction;
 mod small;
 
 pub(crate) struct Symbolic {
+    newton_factors: std::sync::Mutex<Option<refactor::Factors>>,
     pivots: Vec<(usize, usize)>,
     contacts: Vec<usize>,
     affine_stages: std::sync::Mutex<Vec<(u64, Matrix, std::sync::Arc<PreparedMatrix>)>>,
@@ -204,6 +206,22 @@ impl Matrix {
 
     pub fn add(&mut self, row: usize, col: usize, value: f64) -> Result<(), Diagnostic> {
         self.add_solver(row, col, value).map_err(Into::into)
+    }
+
+    /// Compact rows can omit zero entries. Check the bound slot before
+    /// falling back to insertion, including when a coefficient cancels.
+    pub(crate) fn add_bound(&mut self, row: usize, col: usize, slot: usize, value: f64)
+        -> Result<(), super::SolveError> {
+        if let Some((column, coefficient)) = self.rows[row].0.get_mut(slot)
+            && *column == col
+        {
+            let sum = *coefficient + value;
+            if sum.is_finite() && sum != 0.0 {
+                *coefficient = sum;
+                return Ok(());
+            }
+        }
+        self.add_solver(row, col, value)
     }
 
     pub(crate) fn add_solver(&mut self, row: usize, col: usize, value: f64) -> Result<(), super::SolveError> {
@@ -317,7 +335,7 @@ impl Matrix {
             let mut block: Vec<_> = block.into_iter().map(|old| inverse[old]).collect();
             block.sort_unstable(); block
         }).collect();
-        Ok(Symbolic { pivots: Vec::new(), contacts: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
+        Ok(Symbolic { newton_factors: Default::default(), pivots: Vec::new(), contacts: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
     }
 
     pub(crate) fn solve_symbolic(&self, rhs: &[f64], symbolic: &Symbolic) -> Result<Vec<f64>, Diagnostic> {
@@ -344,6 +362,9 @@ impl Matrix {
             return self.solve_symbolic_async(rhs, symbolic).await;
         }
         super::progress::matrix_size(self.rows.len(), self.entries);
+        if let Some(solution) = refactor::solve(self, rhs, symbolic) {
+            return Ok(solution);
+        }
         let mut matrix = PERMUTED_ROWS.take();
         self.permute_into(symbolic, &mut matrix).await;
         let result = matrix.solve_permuted(rhs, symbolic, None).await;
@@ -716,7 +737,7 @@ impl Symbolic {
         let blocks = self.blocks.iter().map(|block| block.iter().flat_map(|&i| [2*i, 2*i+1]).collect()).collect();
         let pivots=self.pivots.iter().flat_map(|&(a,b)| [(a,b),(a+n,b+n)]).collect();
         let contacts=self.contacts.iter().flat_map(|&i| [i,i+n]).collect();
-        Self { order, inverse, blocks, work: MAX_WORK, pivots, contacts, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
+        Self { newton_factors: Default::default(), order, inverse, blocks, work: MAX_WORK, pivots, contacts, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
     }
 
     /// Each pair eliminates a degree-two node voltage and a redundant series current.

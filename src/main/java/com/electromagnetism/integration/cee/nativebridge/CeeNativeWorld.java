@@ -104,6 +104,13 @@ public final class CeeNativeWorld implements AutoCloseable {
         return inputs.nodePorts().get(node);
     }
 
+    public List<CeeSimulationAccess.ProtectionDelivery> protectionDeliveries() {
+        return List.copyOf(delivery.tickEvents);
+    }
+    public Optional<UUID> solvingDomain(UUID branch) {
+        return coordinator == null || closed ? Optional.empty() : coordinator.solvingDomain(branch);
+    }
+
     public SimulationCoordinator.Frame capture(){
         long start=System.nanoTime();
         try {
@@ -124,14 +131,15 @@ public final class CeeNativeWorld implements AutoCloseable {
         long worldTick=infrastructure.level.getGameTime();
         if(lastWorldTick==worldTick)return;
         lastWorldTick=worldTick;
+        delivery.tickEvents.clear();
         var devices=inputs.synchronizeDevices();
         commands.tick(infrastructure.level,infrastructure.deviceSD,devices.commands());
         com.electromagnetism.content.instruments.AudioNetworking.tick(infrastructure.level,devices.microphones());
         initialize();if(coordinator==null || failure!=null || closed)return;
         deferredEffects.deliverLoaded(infrastructure,coordinator,quarantinedSessions,inputs);
-        coordinator.beginWorldTick(worldTick);
         captureNanos=0;
         captureStartedNanos=System.nanoTime();
+        coordinator.beginWorldTick(worldTick,captureStartedNanos);
         var frame=capture();
         long mutations=delivery.worldMutations();
         if(coordinator.readyForDelivery())coordinator.endTick(frame,delivery);
@@ -146,12 +154,15 @@ public final class CeeNativeWorld implements AutoCloseable {
         if(changed)delivery.invalidateForFrame(latest,frame);
         latest=frame;
         coordinator.tick(frame,delivery);
+        var faulted = coordinator.faultedRecipients();
+        if (!faulted.isEmpty()) delivery.invalidateFaultedRecipients(frame,faulted);
         deferredEffects.deliverLoaded(infrastructure,coordinator,quarantinedSessions,inputs);
         captureToDeliveryNanos=System.nanoTime()-captureStartedNanos;
         infrastructure.setDirty();
     }
     public void endTick() {
         if(coordinator==null || failure!=null || closed)return;
+        var alreadyFaulted = coordinator.faultedRecipients();
         long mutations=delivery.worldMutations();
         var live=capture();
         if(!live.equals(latest))delivery.invalidateForFrame(latest,live);
@@ -160,7 +171,8 @@ public final class CeeNativeWorld implements AutoCloseable {
         if(delivery.worldMutations()!=mutations)captureToDeliveryNanos=System.nanoTime()-captureStartedNanos;
         delivery.retainPendingEvents(coordinator,quarantinedSessions);
         var faulted=coordinator.faultedRecipients();
-        if(!faulted.isEmpty())delivery.invalidateFaultedRecipients(latest,faulted);
+        if (delivery.worldMutations()==mutations) faulted.removeAll(alreadyFaulted);
+        if(!faulted.isEmpty())delivery.invalidateFaultedRecipients(live,faulted);
     }
     private boolean exchangeExternalEffects() {
         // External handlers run at an idle, accepted boundary. A busy interval leaves this tick's

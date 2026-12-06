@@ -74,7 +74,7 @@ pub(crate) fn junction_exponent(x: f64) -> (f64, f64) {
 }
 
 pub(crate) fn four_terminal_jacobian() -> Vec<f64> {
-    CATALOG.four_terminal.to_vec()
+    super::jacobian_values(&CATALOG.four_terminal)
 }
 
 pub(crate) fn pole_rate(bandwidth_hertz: f64) -> f64 {

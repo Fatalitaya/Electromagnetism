@@ -30,28 +30,109 @@ pub enum InitialStorage {
 
 pub type InitialConditions = HashMap<Id, InitialStorage>;
 
+#[cfg(feature = "window-observations")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MomentBudget {
+    integral: f64,
+    square_integral: f64,
+    integral_error: f64,
+    square_error: f64,
+}
+
+#[cfg(feature = "window-observations")]
+impl MomentBudget {
+    /// Compare the Radau readings with an embedded integration of the same
+    /// quadratic trajectory. Charge only the new defect against the remaining
+    /// prefix allowance so a small accepted step can grow again.
+    pub(crate) fn advance(&mut self, h: f64, duration: f64, [v, u, w]: [f64; 3],
+        floor: f64, relative: f64) -> ([(f64, f64); 2], f64) {
+        let mean = (3.0 * u + w) * 0.25;
+        // In normalized time the interpolant is v + b*t + c*t^2. Radau
+        // integrates its mean exactly. Only the cubic and quartic terms of
+        // its square contribute to the difference from exact integration.
+        let curvature = 1.5 * ((w - v) - 3.0 * (u - v));
+        let slope = w - v - curvature;
+        let mean_defect = 0.0;
+        let square_defect = (h * curvature * (slope / 18.0 + curvature * (8.0 / 135.0))).abs();
+        // Squared norm in the shifted Legendre basis. Every contribution
+        // is nonnegative, even when voltage or current changes sign.
+        let linear_mode = (w - v) * 0.5;
+        let quadratic_mode = curvature / 6.0;
+        let square_seconds = h * (mean * mean + linear_mode * linear_mode / 3.0
+            + quadratic_mode * quadratic_mode / 5.0);
+        self.integral += h * mean;
+        self.square_integral += square_seconds;
+        let mean_room = floor * duration + relative * self.integral.abs() - self.integral_error;
+        let square_room = self.square_allowance(duration, floor, relative) - self.square_error;
+        self.square_error += square_defect;
+        ([(mean_defect, mean_room), (square_defect, square_room)], square_seconds)
+    }
+
+    fn square_allowance(&self, duration: f64, floor: f64, relative: f64) -> f64 {
+        // Convert the tolerance in delivered RMS units to an integral error.
+        // If the permitted lower RMS is zero, only the upper bound restricts
+        // the nonnegative integral. No division by a near-zero RMS is needed.
+        let rms = (self.square_integral / duration).sqrt();
+        let tolerance = floor + relative * rms;
+        if rms > tolerance {
+            duration * tolerance * (2.0 * rms - tolerance)
+        } else {
+            // Meet the two-sided bound continuously at rms == tolerance.
+            // Increasing the accepted prefix cannot revoke spent RMS credit.
+            floor * floor * duration + relative * (2.0 - relative) * self.square_integral
+        }
+    }
+
+    /// Charge independent trajectory differences to the same prefix budget as
+    /// quadrature. Moments are integrals, including for a protection prefix.
+    #[cfg(feature = "refined-window-observations")]
+    pub(crate) fn trajectory_error(&mut self, duration: f64, mean_defect: f64,
+        square_defect: f64, floor: f64, relative: f64) -> f64 {
+        self.integral_error += mean_defect.abs();
+        self.square_error += square_defect.abs();
+        let mean_room = floor * duration + relative * self.integral.abs();
+        let square_room = self.square_allowance(duration, floor, relative);
+        (self.integral_error / mean_room).max(self.square_error / square_room)
+    }
+
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BranchBudget {
+    pub work: [f64; 4],
+    pub initialized: bool,
+    #[cfg(feature = "window-observations")]
+    pub moments: [MomentBudget; 2],
+    #[cfg(feature = "window-observations")]
+    pub seconds: f64,
+}
+
 /// Remaining relative integration allowance per branch, in joules for absorbed,
 /// returned and dissipated work, and newton metre seconds for shaft impulse.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct IntegrationBudget {
+    #[cfg(feature = "bdf-window-observations")]
+    pub bdf: Option<std::sync::Arc<crate::solver::transient::bdf::History>>,
     pub end_seconds: f64,
-    credits: Option<std::sync::Arc<Vec<[f64; 4]>>>,
+    credits: Option<std::sync::Arc<Vec<BranchBudget>>>,
 }
 
 impl IntegrationBudget {
-    pub(crate) fn new(end_seconds: f64) -> Self { Self { end_seconds, credits: None } }
+    pub(crate) fn new(end_seconds: f64) -> Self { Self { end_seconds, ..Default::default() } }
 
-    pub(crate) fn credits(&self) -> &[[f64; 4]] {
+    pub(crate) fn credits(&self) -> &[BranchBudget] {
         self.credits.as_deref().map_or(&[], Vec::as_slice)
     }
 
-    pub(crate) fn branch_credits(&mut self, count: usize) -> &mut [[f64; 4]] {
-        let credits = self.credits.get_or_insert_with(|| std::sync::Arc::new(vec![[0.0; 4]; count]));
+    pub(crate) fn branch_credits(&mut self, count: usize) -> &mut [BranchBudget] {
+        let credits = self.credits.get_or_insert_with(|| std::sync::Arc::new(vec![BranchBudget::default(); count]));
         std::sync::Arc::make_mut(credits).as_mut_slice()
     }
 
     pub(crate) fn subset(&self, indices: &[usize]) -> Self {
         Self {
+            #[cfg(feature = "bdf-window-observations")]
+            bdf: None,
             end_seconds: self.end_seconds,
             credits: self.credits.as_ref().map(|all|
                 std::sync::Arc::new(indices.iter().map(|&i| all[i]).collect())),

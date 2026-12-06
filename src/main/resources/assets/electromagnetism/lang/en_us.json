@@ -1,8 +1,12 @@
 {
+  "electroenergetics.tooltip.electromagnetism.sine_reverse_rms": "Equivalent sinusoidal reverse voltage (RMS)",
+  "electromagnetism.rating.brush_voltage": "Default at 256 RPM · 4.27 Hz · 19 V RMS per aligned permanent stator (open circuit, phase to neutral)",
+  "electromagnetism.rating.brush_current": "Default continuous thermal limit · 8.5 A RMS per phase",
+  "electromagnetism.rating.dc_motor_working_point": "Default DC operating point · 18.4 V, 5 A → 128 RPM at 5 N·m",
   "electromagnetism.voltmeter.bind": "Select the positive terminal, then the negative terminal. Select a bound terminal again to detach its lead.",
   "item.electromagnetism.dual_lead_voltmeter": "Dual-lead Voltmeter",
   "electromagnetism.voltmeter.reading": "%s V   %s V RMS",
-  "electromagnetism.voltmeter.unavailable": "Unable to measure",
+  "electromagnetism.voltmeter.unavailable": "—",
   "block.electromagnetism.ac_motor": "Single-Phase AC Motor",
   "block.electromagnetism.three_phase_motor": "Three-Phase Motor",
   "electroenergetics.tooltip.electromagnetism.peak_reverse": "Peak Reverse Voltage:",
@@ -115,5 +119,5 @@
   "electromagnetism.antenna.settings": "Antenna: %s ohm, %s F; sneak-click to change coupling",
   "electromagnetism.scope.reconstructed": "Spectral reconstruction",
   "electromagnetism.scope.bandwidth_limit": "Display bandwidth exceeded",
-  "electromagnetism.simulation.unavailable": "Electrical simulation unavailable"
+  "electromagnetism.simulation.unavailable": "—"
 }

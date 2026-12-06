@@ -67,7 +67,7 @@ public class ModConfigs {
         public final ConfigFloat nativeTransformerFinCoolingWattsPerKelvin=f(1,0.001f,10000,"nativeTransformerFinCoolingWattsPerKelvin","Additional ambient conductance in W/K per connected core cooling fin within four metres, shared by both windings.");
         public final ConfigFloat nativeTransformerLiquidCoolingWattsPerKelvin=f(1,0.001f,10000,"nativeTransformerLiquidCoolingWattsPerKelvin","Additional ambient conductance in W/K per water/oil-immersed core half; liquid is an ambient-temperature boundary.");
         public final ConfigFloat heatingCoilHeatCapacityJoulesPerKelvin=f(200,0.001f,100000,"heatingCoilHeatCapacityJoulesPerKelvin","Lumped coil heat capacity in J/K; not legacy mass.");
-        public final ConfigFloat nativeLampHeatCapacityJoulesPerKelvin=f(2,0.001f,10000,"nativeLampHeatCapacityJoulesPerKelvin","Bulb heat capacity in J/K, independent of legacy thermalMass.");
+        public final ConfigFloat nativeLampHeatCapacityJoulesPerKelvin=f(2,0.001f,10000,"nativeLampHeatCapacityJoulesPerKelvin","Filament heat capacity in J/K for a 1000 W reference lamp. Each bulb scales this by its rated power.");
         public final ConfigFloat nativePoleConductorOhmsPerMetre=f(0.002f,0.000001f,10,"nativePoleConductorOhmsPerMetre","Concrete pole internal conductor in ohms per metre; each end-ring side is one metre equivalent, each vertical block adds one metre.");
         public final ConfigFloat nativeWireHeatCapacityJoulesPerKelvinMetre=f(100,0.001f,100000,"nativeWireHeatCapacityJoulesPerKelvinMetre","Wire heat capacity in J/(K m).");
         public final ConfigFloat nativeWireCoolingWattsPerKelvinMetre=f(1,0.001f,10000,"nativeWireCoolingWattsPerKelvinMetre","Wire cooling in W/(K m).");

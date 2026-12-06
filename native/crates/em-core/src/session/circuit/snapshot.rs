@@ -156,11 +156,14 @@ fn close_with_tolerance(actual: f64, expected: f64, scale: f64, absolute: f64) -
 
 fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     let mut r = Reader::new(bytes)?;
-    match r.u32()? {
-        MAGIC => {}
-        LEGACY_MAGIC => { r.string()?; }
+    let legacy = match r.u32()? {
+        MAGIC => false,
+        LEGACY_MAGIC => { r.string()?; true }
         _ => return Err("Unknown snapshot format".into()),
-    }
+    };
+    // Older writers installed the next interval's shaft speeds before saving
+    // the algebraic point on the left of that very same time boundary.
+    let mut pending_shaft_inputs = HashSet::new();
     let revision = r.revision()?;
     let max_step_seconds = r.f64()?;
     let suggested_step = r.f64()?;
@@ -356,6 +359,10 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
                 _ => absolute,
             };
             if !close_with_tolerance(e.residual[row], 0.0, scale, absolute) {
+                if legacy && row == 2 && matches!(element, Element::ShaftBoundary { .. } | Element::FieldShaft { .. }) {
+                    pending_shaft_inputs.insert(id);
+                    continue;
+                }
                 return Err(format!("Snapshot violates algebraic branch constraint: branch={id:?}, model={tag}, row={row}, residual={:e}, tolerance={:e}",
                     e.residual[row], absolute + 1e-8 * scale));
             }
@@ -491,6 +498,10 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
                     .map(|(j, x)| (j * x).abs())
                     .sum();
                 if !close_with_tolerance(candidate.residual[row], 0.0, scale, 1e-10) {
+                    if legacy && row == 2 && matches!(branch.element, Element::AcShaft { .. } | Element::FieldAcShaft { .. }) {
+                        pending_shaft_inputs.insert(branch.id);
+                        continue;
+                    }
                     return Err("Inconsistent accepted source-clock state".into());
                 }
             }
@@ -576,7 +587,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         sampler,
         source_phases,
     };
-    let kernel = TransientCircuit {
+    let mut kernel = TransientCircuit {
         game_interval: interval.as_ref().is_some_and(|input| input.inputs.iter().any(|change| {
             matches!(change.value, em_protocol::contract::IntervalValue::ShaftSpeed(_))
                 && layout.branch_indices.get(&change.branch).is_some_and(|&i| matches!(branches[i].element, Element::AcShaft { .. }))
@@ -591,6 +602,29 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         layout,
         accepted,
     };
+    if !pending_shaft_inputs.is_empty() {
+        let inputs = interval.as_ref().filter(|v| v.start == time_seconds && pending_events.is_empty())
+            .ok_or("Inconsistent shaft voltage outside an input boundary")?;
+        for input in &inputs.inputs {
+            let Some(&index) = kernel.layout.branch_indices.get(&input.branch) else { continue };
+            let branch = &kernel.branches[index];
+            let speed = match branch.element {
+                Element::ShaftBoundary { radians_per_second, .. } => radians_per_second,
+                Element::FieldShaft { omega, .. } | Element::AcShaft { omega, .. }
+                | Element::FieldAcShaft { omega, .. } => omega,
+                _ => continue,
+            };
+            if input.owner == branch.positive.device
+                && input.value == em_protocol::contract::IntervalValue::ShaftSpeed(speed) {
+                pending_shaft_inputs.remove(&branch.id);
+            }
+        }
+        if !pending_shaft_inputs.is_empty() { return Err("Missing matching saved shaft input".into()); }
+        let right = kernel.rebuild_boundary(kernel.branches.as_ref().clone(), false, false)
+            .map_err(|d| d.reason)?;
+        kernel.accepted.operating_point = right.accepted.operating_point;
+        kernel.accepted.energy = right.accepted.energy;
+    }
     kernel
         .validate_probes(
             &kernel

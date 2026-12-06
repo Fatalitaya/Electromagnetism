@@ -9,7 +9,7 @@ extern "C" {
 
 /*
  * Mod metadata determines compatibility. Java exchanges batch requests through
- * NativeLinearBridge.exchangeBatch(byte[], boolean).
+ * NativeLinearBridge.exchangeBatch(byte[], boolean, long).
  */
 /* Bit 0 advertises isolated circuit batches. The world adapter determines device coverage. */
 uint64_t em_native_capabilities(void);

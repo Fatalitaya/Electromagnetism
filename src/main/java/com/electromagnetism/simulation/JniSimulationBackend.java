@@ -206,11 +206,12 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
     }
 
     @Override public Optional<Observations> pollTick(TickRequest tick) {
-        return pollTick(tick,false);
+        return pollTick(tick,false,Long.MAX_VALUE);
     }
 
     @Override public boolean stagesTicks() { return true; }
-    @Override public Optional<Observations> prepareTick(TickRequest tick) { return pollTick(tick,true); }
+    @Override public Optional<Observations> prepareTick(TickRequest tick) { return pollTick(tick,true,Long.MAX_VALUE); }
+    @Override public Optional<Observations> prepareTick(TickRequest tick,long deadlineNanos) { return pollTick(tick,true,deadlineNanos); }
 
     @Override public boolean retainsTicks() { return true; }
 
@@ -241,7 +242,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    private Optional<Observations> pollTick(TickRequest tick, boolean staged) {
+    private Optional<Observations> pollTick(TickRequest tick, boolean staged, long deadlineNanos) {
         Revision revision=tick.revision();
         Session s=session(revision.session());
         synchronized (s) {
@@ -267,8 +268,9 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                 s.inFlightBytes=request;
                 s.inFlightTick=tick;
             } else if(!s.inFlightTick.equals(tick))throw rejected("Different input submitted during a tick continuation");
+            boolean mayHaveCandidate = staged;
             try {
-                Reader reader=exchange(s.inFlightBytes,resumedTick);
+                Reader reader=exchange(s.inFlightBytes,resumedTick,deadlineNanos);
                 int outcome=reader.count(3);
                 if(outcome==0) {
                     reader.finish();
@@ -279,6 +281,8 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                 if(outcome!=1) {
                     String reason=reader.string();
                     reader.finish();
+                    // A terminal rejection or cancellation releases the native continuation.
+                    mayHaveCandidate = false;
                     throw new SimulationFailure(new Diagnostic(outcome==2?Status.REJECTED:Status.PARTIAL,reason));
                 }
                 if(!reader.revision().equals(revision))throw rejected("Native tick revision mismatch");
@@ -290,7 +294,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
             } catch(RuntimeException failure) {
                 s.inFlightBytes=null;
                 s.inFlightTick=null;
-                if(staged) {
+                if(mayHaveCandidate) {
                     try {exchange(request(24,s.handle).revision(tick.base()).revision(revision).integer(0)).finish();}
                     catch(RuntimeException abortFailure) {failure.addSuppressed(abortFailure);}
                 }

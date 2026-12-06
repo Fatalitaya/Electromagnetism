@@ -91,9 +91,9 @@ impl TappedWire {
         }
         let current = |port: usize| if port == 0 { 2 } else { 2 * port };
         let mut residual = vec![0.0; n];
-        let mut jac = vec![0.0; n * n];
+        let mut jac = super::zero_jacobian(n * n);
         let mut q = vec![0.0; n];
-        let mut qjac = vec![0.0; n * n];
+        let mut qjac = super::zero_jacobian(n * n);
         let mut units = vec![ResidualUnit::Ampere; n];
         for port in 0..self.ports {
             if port == 1 {

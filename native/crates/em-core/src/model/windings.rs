@@ -139,7 +139,7 @@ impl Windings {
             x[6],
             is + x[6],
         ];
-        let mut jac = vec![0.0; 49];
+        let mut jac = super::zero_jacobian(49);
         jac[2] = 1.0;
         jac[9] = -1.0;
         jac[11] = -1.0;
@@ -157,7 +157,7 @@ impl Windings {
         let mut charge = vec![0.0; 7];
         charge[2] = -fp;
         charge[4] = -fs;
-        let mut qjac = vec![0.0; 49];
+        let mut qjac = super::zero_jacobian(49);
         qjac[16] = -self.primary_henries;
         qjac[18] = -self.mutual_henries;
         qjac[30] = -self.mutual_henries;

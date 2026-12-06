@@ -14,7 +14,7 @@ impl Stamp {
         let mut stamp = Self {
             n,
             residual: vec![0.0; n],
-            jacobian: vec![0.0; n * n],
+            jacobian: super::zero_jacobian(n * n),
             units: vec![ResidualUnit::Ampere; n],
         };
         // Voltage rows contribute KCL. Terminal 1 is the reference for all local currents.
@@ -42,7 +42,7 @@ impl Stamp {
             residual: self.residual,
             residual_jacobian: self.jacobian,
             charge: vec![0.0; self.n],
-            charge_jacobian: vec![0.0; self.n * self.n],
+            charge_jacobian: super::zero_jacobian(self.n * self.n),
             stored_joules: 0.0,
             dissipated_watts: watts,
         }

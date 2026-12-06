@@ -53,7 +53,11 @@ pub fn response(status: u32, reason: &str, payload: &[u8]) -> Vec<u8> {
 
 /// Decode the complete request before acquiring and mutating the session.
 pub fn dispatch(bytes: &[u8]) -> Vec<u8> {
-    contain(|| execute(bytes))
+    dispatch_until(bytes, None)
+}
+
+pub fn dispatch_until(bytes: &[u8], deadline: Option<std::time::Instant>) -> Vec<u8> {
+    contain(|| execute(bytes, deadline))
 }
 
 fn contain(action: impl FnOnce() -> Result<Vec<u8>, String> + std::panic::UnwindSafe) -> Vec<u8> {
@@ -69,7 +73,7 @@ fn contain(action: impl FnOnce() -> Result<Vec<u8>, String> + std::panic::Unwind
     }
 }
 
-fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
+fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>, String> {
     let request = wire::decode(bytes)?;
     let mut w = Writer::default();
     match request.command {
@@ -372,23 +376,38 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
                             return Err("Tick transaction overlaps committed physics".into());
                         }
                         let mut slot = entry.continuation.lock().map_err(|_| "Tick continuation quarantined")?;
+                        let remaining = || deadline.map_or(u64::MAX, |end|
+                            end.saturating_duration_since(std::time::Instant::now()).as_nanos() as u64);
+                        if let Some((key, owner, _)) = slot.as_ref()
+                            && (key != bytes || *owner != session.revision()) {
+                            return Err("Tick continuation belongs to different inputs or revision".into());
+                        }
+                        if remaining() == 0 {
+                            slot.take();
+                            w.u32(2);
+                            w.string("Tick deadline expired");
+                            return Ok(w.0);
+                        }
                         let first_slice = slot.is_none();
                         let clock = std::time::Instant::now();
-                        let mut continuation = if let Some((key, base, _)) = slot.as_ref() {
-                            if key != bytes || *base != session.revision() {
-                                return Err("Tick continuation belongs to different inputs or revision".into());
-                            }
-                            slot.take().unwrap().2
+                        let mut continuation = if let Some((_, _, pending)) = slot.take() {
+                            pending
                         } else {
                             if let Some((previous_base,previous_candidate,_))=*entry.decision.lock().map_err(|_| "Tick decision quarantined")?
                                 && base==Some(previous_base) && revision.sequence<=previous_candidate.sequence {
                                 return Err("Expired candidate revision".into());
                             }
+                            capture_tick(&session, bytes, world_tick, revision.sequence, "switch");
+                            // A sub-window request includes the committed boundary state
+                            // and the real edits for the remainder of this world tick.
+                            if offset > 0.0 {
+                                capture_tick(&session, bytes, world_tick, revision.sequence, "subwindow");
+                            }
                             if revision.topology != session.revision().topology ||
                                 revision.parameters != session.revision().parameters {
-                                capture_tick(&session, bytes, "edit");
+                                capture_tick(&session, bytes, world_tick, revision.sequence, "edit");
                             }
-                            prepare_tick(&session, revision, start, offset, seconds, edits, &entry.cancelled)?
+                            prepare_tick(&session, revision, start, offset, seconds, edits, &entry.cancelled, deadline)?
                         };
                         static TICK_LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
                         let log = TICK_LOG.get_or_init(|| {
@@ -397,14 +416,22 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
                                 .map(Mutex::new).map_err(|e| eprintln!("Opening native tick log: {e}")).ok()
                         });
                         let result = if log.is_some() {
-                            em_core::solver::profile_advance(|| continuation.poll(&entry.cancelled))
-                        } else { continuation.poll(&entry.cancelled) };
+                            em_core::solver::profile_advance(|| continuation.poll_for(&entry.cancelled, remaining().max(1)))
+                        } else { continuation.poll_for(&entry.cancelled, remaining().max(1)) };
                         if first_slice && (clock.elapsed().as_millis() >= 10 || result.is_err()) {
-                            capture_tick(&session, bytes, "slow");
+                            capture_tick(&session, bytes, world_tick, revision.sequence, "slow");
                         }
                         if continuation.profile.slices == 100 {
                             // The accepted session is still intact while its candidate is pending.
-                            capture_tick(&session, bytes, &format!("stalled-{world_tick}-{}", revision.sequence));
+                            capture_tick(&session, bytes, world_tick, revision.sequence, "stalled");
+                        }
+                        if result.as_ref().map_or(true, |r| r.as_ref().is_some_and(|v| v.diagnostic.status == Status::Rejected)) {
+                            capture_tick(&session, bytes, world_tick, revision.sequence, "rejected");
+                        }
+                        if remaining() == 0 {
+                            w.u32(2);
+                            w.string("Tick deadline expired");
+                            return Ok(w.0);
                         }
                         let Some(result) = result.map_err(|d| d.reason)? else {
                             *slot = Some((bytes.to_vec(), session.revision(), continuation));
@@ -429,6 +456,9 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
                             w.u32(if result.diagnostic.status==Status::Partial {3} else {2});
                             w.string(&result.diagnostic.reason);
                             return Ok(w.0);
+                        }
+                        if !candidate.pending_events().is_empty() {
+                            capture_tick(&session, bytes, world_tick, revision.sequence, "protection");
                         }
                         w.u32(1);
                         w.revision(result.revision);
@@ -457,28 +487,51 @@ fn execute(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 // Each capture contains only the accepted electrical snapshot and one tick request.
-fn capture_tick(session: &CircuitSession, request: &[u8], kind: &str) {
+fn capture_tick(session: &CircuitSession, request: &[u8], world_tick: u64, sequence: u64, kind: &str) {
     use std::io::Write;
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     let Some(dir) = DIR.get_or_init(|| std::env::var_os("EM_TICK_CAPTURE_DIR").map(Into::into)) else { return; };
     let id = session.revision().session.0;
-    let path = dir.join(format!("{:016x}-{:016x}-{kind}.tick", id[0], id[1]));
-    if path.exists() { return; }
+    // An optional marker selects a named experiment before the world-thread switch.
+    // Keep the first request for each event, domain and trigger independently.
+    let event = match std::fs::read_to_string(dir.join("event")) {
+        Ok(name) => {
+            let name = name.trim();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return; }
+            name.to_owned()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && kind != "switch" => "default".to_owned(),
+        Err(_) => return,
+    };
+    let group = dir.join(format!("{event}-{:016x}-{:016x}-{kind}", id[0], id[1]));
+    let path = group.join(format!("{world_tick}-{sequence}.tick"));
     let save = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create_new(&path)?;
+        match std::fs::create_dir(&group) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let temporary = group.join("capture.partial");
+        let mut file = std::fs::File::create_new(&temporary)?;
         let snapshot = session.snapshot();
         file.write_all(&(snapshot.len() as u64).to_le_bytes())?;
         file.write_all(&snapshot)?;
-        file.write_all(request)
+        file.write_all(request)?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(temporary, &path)
     };
     if let Err(error) = save() { eprintln!("Tick capture {path:?}: {error}"); }
 }
 
 fn prepare_tick(session: &CircuitSession, revision: em_protocol::contract::Revision,
-    start: f64, offset: f64, seconds: f64, edits: Vec<Command>, cancelled: &AtomicBool,
+    start: f64, offset: f64, seconds: f64, edits: Vec<Command>, cancelled: &AtomicBool, deadline: Option<std::time::Instant>,
 ) -> Result<TickContinuation, String> {
     let mut candidate=session.tick_candidate(start).map_err(|d| d.reason)?;
     for mut edit in edits {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err("Tick deadline expired".into());
+        }
         match &mut edit {
             Command::ApplyTopology { accepted_time,.. } | Command::SetParameters { accepted_time,.. } => *accepted_time=start,
             Command::SetInterval(input) => {
@@ -506,7 +559,7 @@ pub fn replay_tick(snapshot: &[u8], request: &[u8]) -> Result<TickContinuation, 
         wire::decode(request)?.command else { return Err("Expected a tick request".into()); };
     if base.is_some_and(|r| r != session.revision()) { return Err("Replay base mismatch".into()); }
     prepare_tick(&session, revision, world_tick as f64 * 0.05 + offset, offset, seconds,
-        edits, &AtomicBool::new(false))
+        edits, &AtomicBool::new(false), None)
 }
 
 fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut CircuitSession) -> Result<Vec<u8>,String> {

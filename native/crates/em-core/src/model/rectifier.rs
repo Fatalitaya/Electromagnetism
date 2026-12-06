@@ -63,12 +63,12 @@ impl Rectifier {
         let heat = c * x[3];
         let power_slope = amps + u * slope;
         let residual = vec![x[2], -x[2], x[2] - amps, cooling - u * amps];
-        let jac = vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0,
-                       -slope, slope, 1.0, 0.0, -power_slope, power_slope, 0.0, g];
+        let jac = super::jacobian_values(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0,
+                       -slope, slope, 1.0, 0.0, -power_slope, power_slope, 0.0, g]);
         if residual.iter().chain(&jac).any(|v| !v.is_finite()) || !heat.is_finite() {
             return Err(rejected("Non-finite rectifier candidate"));
         }
-        let mut qjac = vec![0.0; 16];
+        let mut qjac = super::zero_jacobian(16);
         qjac[15] = c;
         Ok(Evaluation {
             residual, residual_jacobian: jac, charge: vec![0.0, 0.0, 0.0, heat],

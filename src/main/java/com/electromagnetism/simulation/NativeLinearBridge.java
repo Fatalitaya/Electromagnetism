@@ -63,16 +63,17 @@ public final class NativeLinearBridge {
      * em_protocol::wire.
      */
     public static byte[] exchange(byte[] request) {
-        return exchange(request, false);
+        return exchange(request, false, Long.MAX_VALUE);
     }
 
-    static byte[] exchange(byte[] request, boolean resumedTick) {
+    static byte[] exchange(byte[] request, boolean resumedTick, long deadlineNanos) {
         boolean helper = FaultDomainManager.tryAcquireHelper(resumedTick);
-        try { return exchangeBatch(request, helper); }
+        try { return exchangeBatch(request, helper, deadlineNanos == Long.MAX_VALUE ? Long.MAX_VALUE
+                : Math.max(0, deadlineNanos - System.nanoTime())); }
         finally { if (helper) FaultDomainManager.releaseHelper(); }
     }
 
     public static native void initializeCatalog();
 
-    private static native byte[] exchangeBatch(byte[] request, boolean helper);
+    private static native byte[] exchangeBatch(byte[] request, boolean helper, long remainingNanos);
 }

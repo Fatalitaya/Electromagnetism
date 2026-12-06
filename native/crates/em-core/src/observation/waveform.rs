@@ -236,6 +236,14 @@ impl Sampler {
             error = error.max(0.25 * curvature.abs() / (0.01 + 0.01 * last.abs().max(old.abs())));
             curves.push((old, last - old, curvature));
         }
+        self.polynomial_interval(start,end,&curves).await?;
+        crate::solver::progress::sampled(timing);
+        Ok(error)
+    }
+
+    pub(crate) async fn polynomial_interval(&mut self,start:f64,end:f64,curves:&[(f64,f64,f64)])
+        -> Result<(), crate::solver::SolveError> {
+        if self.channels.is_empty() {return Ok(());}
         let rate = self.pole_rate();
         let mut t = start;
         while t < end {
@@ -246,7 +254,7 @@ impl Sampler {
             let duration = (next - t) * rate;
             let count = (32.0 * duration).ceil().max(1.0) as usize;
             let gain = duration / (2.0 * count as f64 + duration);
-            for (channel, &(old, change, curvature)) in self.channels.iter_mut().zip(&curves) {
+            for (channel, &(old, change, curvature)) in self.channels.iter_mut().zip(curves) {
                 let value =
                     |fraction: f64| old + fraction * (change + (fraction - 1.0) * curvature);
                 let left_fraction = (t - start) / (end - start);
@@ -278,8 +286,7 @@ impl Sampler {
             self.finish_sample(sample)?;
             t = next;
         }
-        crate::solver::progress::sampled(timing);
-        Ok(error)
+        Ok(())
     }
 
     pub(crate) async fn harmonic_interval(

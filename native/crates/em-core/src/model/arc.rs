@@ -83,7 +83,7 @@ impl Arc {
         let derivative = g + du * u;
         let power = g * u * u;
         let heat = self.capacity * theta;
-        let mut jac = vec![0.0; 16];
+        let mut jac = super::zero_jacobian(16);
         jac[2] = 1.0;
         jac[6] = -1.0;
         jac[8] = -derivative;
@@ -93,7 +93,7 @@ impl Arc {
         jac[12] = -2.0 * g * u - du * u * u;
         jac[13] = -jac[12];
         jac[15] = self.cooling - dt * u * u;
-        let mut qjac = vec![0.0; 16];
+        let mut qjac = super::zero_jacobian(16);
         qjac[15] = self.capacity;
         let residual = vec![x[2], -x[2], x[2] - conduction, self.cooling * theta - power];
         if residual.iter().chain(&jac).any(|v| !v.is_finite()) || !heat.is_finite() {

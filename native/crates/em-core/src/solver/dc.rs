@@ -73,6 +73,11 @@ pub fn solve(branches: &[DcBranch]) -> Result<DcOperatingPoint, Diagnostic> {
 }
 
 pub(crate) fn equilibrium(branches: &[DcBranch], layout: &Layout) -> Result<DcOperatingPoint, Diagnostic> {
+    equilibrium_point(branches, layout).map_err(|failure|
+        crate::topology::voltage_loop::explain(failure, branches, None, &HashMap::new()))
+}
+
+fn equilibrium_point(branches: &[DcBranch], layout: &Layout) -> Result<DcOperatingPoint, Diagnostic> {
     if branches.iter().any(|b| b.element.is_nonlinear()) {
         if let Some(point) = junction_reference(branches, layout)? { return Ok(point); }
         return super::newton::solve_compiled(branches, 0.0, None, layout, |b, x| b.element.evaluate(x, 0.0));
@@ -224,14 +229,15 @@ pub(super) async fn point(
         let current = local_values[2];
         // Assembly already evaluated the source constraint. An ideal source has zero internal
         // storage and dissipation.
-        let evaluation = branch.element.evaluate(
-            &local_values,
-            if branch.element.source_clock().is_some() {
-                0.0
-            } else {
-                time
-            },
-        )?;
+        let (stored_joules, dissipated_watts) = if let Element::ThermalResistor(model) = branch.element {
+            if !time.is_finite() || time < 0.0 { return Err(rejected("Invalid physical time")); }
+            let balance = model.balance(&local_values)?;
+            (balance.heat_joules, balance.cooling_watts)
+        } else {
+            let time = if branch.element.source_clock().is_some() { 0.0 } else { time };
+            let evaluation = branch.element.evaluate(&local_values, time)?;
+            (evaluation.stored_joules, evaluation.dissipated_watts)
+        };
         let voltage = va - vb;
         let absorbed_watts = voltage * current
             + local_values[3..2 * branch.element.port_count() - 1]
@@ -254,8 +260,8 @@ pub(super) async fn point(
             } else {
                 absorbed_watts
             },
-            dissipated_watts: evaluation.dissipated_watts,
-            stored_joules: evaluation.stored_joules,
+            dissipated_watts,
+            stored_joules,
             local_values,
         });
     }

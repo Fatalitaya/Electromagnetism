@@ -59,6 +59,7 @@ impl Plan {
             }
         }
         mid.operating_point = predictor;
+        c.integrate_storage_work(old, None, &mut mid)?;
         mid.time_seconds = stage_time;
         mid.source_phases.insert(
             c.branches[self.reference.source].clock_id(),
@@ -147,7 +148,7 @@ impl Plan {
     ) -> bool {
         let close =
             |a: f64, b: f64, floor: f64| (a - b).abs() <= floor + 0.006 * a.abs().max(b.abs());
-        if c.gameplay_window_error(&c.accepted, coarse, fine, energy_floor) > 1.0 {
+        if c.gameplay_window_error(&c.accepted, coarse, fine, energy_floor, fine.time_seconds - c.accepted.time_seconds) > 1.0 {
             return false;
         }
         // Compare charge, flux, detector state and temperature at the window boundary. Equal RMS

@@ -18,22 +18,25 @@ pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_i
 /// Check length before copying the Java byte array synchronously. JNI references remain local to
 /// this call.
 // SAFETY: The export name, system ABI and parameters match
-// NativeLinearBridge.exchangeBatch(byte[], boolean).
+// NativeLinearBridge.exchangeBatch(byte[], boolean, long).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_exchangeBatch(
     mut env: JNIEnv,
     _class: JClass,
     input: JByteArray,
     helper: jni::sys::jboolean,
+    remaining_nanos: jni::sys::jlong,
 ) -> jbyteArray {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> jni::errors::Result<jbyteArray> {
+            let deadline = std::time::Instant::now().checked_add(
+                std::time::Duration::from_nanos(remaining_nanos.max(0) as u64));
             let length = env.get_array_length(&input)?;
             let response = if length as usize > em_protocol::wire::MAX_BYTES {
                 bridge::response(1, "Batch exceeds byte limit", &[])
             } else {
                 let bytes = env.convert_byte_array(&input)?;
-                em_core::solver::with_helper(helper != 0, || bridge::dispatch(&bytes))
+                em_core::solver::with_helper(helper != 0, || bridge::dispatch_until(&bytes, deadline))
             };
             Ok(env.byte_array_from_slice(&response)?.into_raw())
         },

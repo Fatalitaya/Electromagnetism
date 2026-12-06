@@ -70,9 +70,9 @@ impl CircuitSession {
             let branches = std::sync::Arc::make_mut(&mut self.kernel.branches);
             for (i, element) in updates { branches[i].element = element; }
         }
-        if replacing_unaccepted { self.suggested_step = self.max_step_seconds; }
+        if shaft_jump || replacing_unaccepted { self.reset_step_after_edit(); }
         self.kernel.game_interval = ac_shaft_interval;
-        self.revision = r; self.interval = Some(input); self.cached = None; self.localization = None; self.trial.pending = None;
+        self.revision = r; self.interval = Some(input); self.cached = None; self.localization = None; self.trial = Default::default();
         Ok(())
     }
 }
