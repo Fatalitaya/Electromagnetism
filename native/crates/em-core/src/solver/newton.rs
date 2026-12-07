@@ -316,6 +316,14 @@ impl LineSearch<'_> {
     }
 }
 
+fn current_sum_error(previous: f64, contribution: f64, sum: f64) -> f64 {
+    if previous.abs() >= contribution.abs() {
+        (previous - sum) + contribution
+    } else {
+        (contribution - sum) + previous
+    }
+}
+
 async fn iterate(
     branches: &[DcBranch], layout: &Coordinates, initial_voltage_rows: &[InitialVoltageRow],
     step: Option<(&StepPlan, f64)>, mut x: Vec<f64>, full_coordinates: bool,
@@ -395,10 +403,53 @@ async fn iterate(
         }
         Some(matrix)
     };
+    // A failed line search often stays limited by the same equation as alpha shrinks.
+    // A single complete row can prove failure of the infinity norm descent test.
+    let mut failed_row: Option<usize> = None;
+    let mut row_branches = std::collections::HashMap::<usize, Vec<usize>>::new();
     let mut local_jacobians = Vec::new();
     let mut assemble = async |x: &[f64], system: &mut AssembledSystem, direct: bool, search: Option<LineSearch<'_>>| -> Result<f64, super::SolveError> {
         let timing = super::progress::timer();
         let (residual, jacobian, scales) = system;
+        if let (Some(search), Some(row)) = (search, failed_row) {
+            super::cooperative::checkpoint().await;
+            let mut sum = if direct { 0.0 } else {
+                delta.clear();
+                delta.extend(x.iter().zip(&anchor).map(|(v, old)| v - old));
+                fixed_residual[row] + fixed.row_product(row, &delta)
+            };
+            let mut roundoff = 0.0;
+            let constrained = initial_voltage_rows.iter().any(|eq| eq.row == row);
+            if constrained {
+                sum = constraint_matrix.as_ref().expect("constraint matrix").row_product(row, x);
+            } else {
+                let contributors = row_branches.entry(row).or_insert_with(|| layout.mappings.iter()
+                    .enumerate().filter_map(|(i, map)| map.contains(&Some(row)).then_some(i)).collect());
+                for &i in contributors.iter() {
+                    if !direct && nonlinear.binary_search(&i).is_err() { continue; }
+                    super::cooperative::checkpoint().await;
+                    local.clear();
+                    local.extend(layout.local_values(i, x));
+                    let evaluated = evaluate(i, &local)?;
+                    let (values, _, _) = evaluated.equations();
+                    for (lr, r) in layout.mappings[i].iter().enumerate() {
+                        if *r != Some(row) { continue; }
+                        let prev = sum;
+                        let term = values[lr];
+                        sum += term;
+                        if row < layout.node_count {
+                            roundoff += current_sum_error(prev, term, sum);
+                        }
+                    }
+                }
+            }
+            let lower_bound = ((sum + roundoff) / search.scales[row]).abs();
+            if lower_bound.is_finite() && !search.accepts(lower_bound) {
+                super::progress::assembled(timing);
+                return Ok(lower_bound);
+            }
+        }
+        failed_row = None;
         residual.fill(0.0);
         local_jacobians.clear();
         if search.is_none() { jacobian.restore_rows(&fixed, changing); }
@@ -433,11 +484,7 @@ async fn iterate(
                     // A weakly connected node can turn lost low bits of KCL into
                     // millivolts. Retain the rounding error of each terminal sum.
                     if row < current_roundoff.len() {
-                        current_roundoff[row] += if previous.abs() >= contribution.abs() {
-                            (previous - sum) + contribution
-                        } else {
-                            (contribution - sum) + previous
-                        };
+                        current_roundoff[row] += current_sum_error(previous, contribution, sum);
                     }
                     residual[row] = sum;
                     if !nonlinear_branch { continue; }
@@ -466,7 +513,8 @@ async fn iterate(
             return Err(rejected("Non-finite Newton residual").into());
         }
         let merit = search.as_ref().map_or(0.0, |search| norm(residual, search.scales));
-        if search.is_some_and(|search| !search.accepts(merit)) {
+        if let Some(search) = search && !search.accepts(merit) {
+            failed_row = residual.iter().zip(search.scales).position(|(r, scale)| (r / scale).abs() == merit);
             super::progress::assembled(timing);
             return Ok(merit);
         }
