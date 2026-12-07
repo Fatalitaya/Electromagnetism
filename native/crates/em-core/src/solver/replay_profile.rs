@@ -74,6 +74,7 @@ pub fn collect<T>(run: impl FnOnce() -> T) -> (T, ReplayProfile) {
     }
     assert!(CURRENT.replace(Some(ReplayProfile::default())).is_none());
     let _reset = Reset;
+    let _chokes = super::transient::choke_mode::trace_replay();
     let result = run();
     (result, CURRENT.take().unwrap())
 }

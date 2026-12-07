@@ -2,7 +2,11 @@
 //! freezes exterior drive and injection over a single collocation step.
 use super::{Collocation, Element, TransientCircuit, dc};
 use crate::topology::chokes::ChokeMode;
-use std::{cell::RefCell, collections::BTreeMap, sync::OnceLock};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    sync::OnceLock,
+};
 
 fn flag(name: &str, cached: &'static OnceLock<bool>) -> bool {
     *cached.get_or_init(|| std::env::var(name).as_deref() == Ok("1"))
@@ -14,8 +18,7 @@ pub(crate) fn predicting() -> bool {
 }
 
 fn tracing() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    flag("EM_CHOKE_TRACE", &ENABLED)
+    ACTIVE.get()
 }
 
 #[derive(Default, Debug)]
@@ -49,6 +52,7 @@ struct Stats {
 
 type ModeIds = [[u64; 2]; 4];
 thread_local! {
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static STATS: RefCell<BTreeMap<ModeIds, Stats>> = RefCell::new(BTreeMap::new());
     static WINDOWS: RefCell<BTreeMap<ModeIds, Vec<Knot>>> = RefCell::new(BTreeMap::new());
 }
@@ -57,8 +61,19 @@ fn ids(c: &TransientCircuit, m: &ChokeMode) -> ModeIds {
     [m.inductor, m.capacitor, m.parallel, m.lead].map(|i| c.branches[i].id.0)
 }
 
-pub(crate) fn finish_profile() {
-    if tracing() {
+pub(crate) struct ReplayTrace;
+
+pub(crate) fn trace_replay() -> ReplayTrace {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    ACTIVE.set(flag("EM_CHOKE_TRACE", &ENABLED));
+    ReplayTrace
+}
+
+impl Drop for ReplayTrace {
+    fn drop(&mut self) {
+        if !ACTIVE.replace(false) {
+            return;
+        }
         WINDOWS.with_borrow_mut(BTreeMap::clear);
         let all = STATS.with_borrow_mut(std::mem::take);
         eprintln!("choke_modes_observed={}", all.len());
