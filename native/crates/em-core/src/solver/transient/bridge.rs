@@ -557,7 +557,7 @@ impl Binding {
                     }
                 }
             }
-            let dx = crate::solver::linear::solve(&jac, &residual.map(|r| -r)).ok()?;
+            let dx = crate::solver::linear::solve_ports(&jac, &residual.map(|r| -r)).ok()?;
             let balanced = residual
                 .iter()
                 .enumerate()
