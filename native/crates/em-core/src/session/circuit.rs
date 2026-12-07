@@ -1458,6 +1458,7 @@ impl CircuitSession {
             if candidate.time_seconds >= request.requested_end { candidate.integration_budget = Default::default(); }
             crate::solver::replay_profile::accepted(candidate.time_seconds - advancing.accepted().time_seconds);
             advancing.commit_owned_candidate(candidate);
+            crate::solver::transient::choke_mode::accepted(&advancing);
             crate::solver::transient::ringing::accepted(&advancing);
             allow_exact_interval = true;
         }
