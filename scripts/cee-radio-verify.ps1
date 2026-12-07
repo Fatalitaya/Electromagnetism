@@ -45,7 +45,7 @@ function Measure-Pilot([bool]$Connected, [bool]$Direct, [string]$Phase) {
 $layout = Invoke-Station layout
 if ($layout.emptySite) {
     $placed = Invoke-Station setup
-    # Device placement and wire registration must happen on different server ticks.
+    # CEE needs a tick after placement to register the terminals used by connect.
     $watch = [Diagnostics.Stopwatch]::StartNew()
     while ((Invoke-Station layout).tick -le $placed.tick) {
         if ($watch.Elapsed.TotalSeconds -gt $TimeoutSeconds) { throw 'Server tick did not advance after setup' }

@@ -192,6 +192,7 @@ pub(super) async fn point(
     layout: &Layout,
     x: &[f64],
 ) -> Result<DcOperatingPoint, Diagnostic> {
+    if !time.is_finite() || time < 0.0 { return Err(rejected("Invalid physical time")); }
     let voltages: HashMap<_, _> = layout
         .rows
         .iter()
@@ -227,18 +228,30 @@ pub(super) async fn point(
             });
         }
         let current = local_values[2];
+        let voltage = va - vb;
         // Assembly already evaluated the source constraint. An ideal source has zero internal
         // storage and dissipation.
         let (stored_joules, dissipated_watts) = if let Element::ThermalResistor(model) = branch.element {
-            if !time.is_finite() || time < 0.0 { return Err(rejected("Invalid physical time")); }
             let balance = model.balance(&local_values)?;
             (balance.heat_joules, balance.cooling_watts)
+        } else if let Element::Windings(model) = branch.element {
+            let (_, _, stored, loss) = model.balance(&local_values)?;
+            (stored, loss)
+        } else if matches!(branch.element, Element::FieldShaft { .. }) {
+            branch.element.validate()?;
+            if local_values.iter().any(|v| !v.is_finite()) {
+                return Err(rejected("Invalid shaft local values"));
+            }
+            (0.0, 0.0)
+        } else if let Some(result) = branch.element.passive_stamp(voltage, current) {
+            branch.element.validate()?;
+            let stamp = result?;
+            (stamp.stored_joules, stamp.dissipated_watts)
         } else {
             let time = if branch.element.source_clock().is_some() { 0.0 } else { time };
             let evaluation = branch.element.evaluate(&local_values, time)?;
             (evaluation.stored_joules, evaluation.dissipated_watts)
         };
-        let voltage = va - vb;
         let absorbed_watts = voltage * current
             + local_values[3..2 * branch.element.port_count() - 1]
                 .as_chunks::<2>()

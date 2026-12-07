@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeCoreCooling;
+import com.electromagnetism.integration.cee.device.NativeCoreCooling;
 import com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerCoreBlockEntity;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.*;

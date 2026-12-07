@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeBulbDisplay;
+import com.electromagnetism.integration.cee.display.NativeBulbDisplay;
 import com.george_vi.electroenergetics.content.bulb.*;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.core.HolderLookup;

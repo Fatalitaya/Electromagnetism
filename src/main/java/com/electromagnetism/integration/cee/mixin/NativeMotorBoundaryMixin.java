@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeMotorBoundary;
+import com.electromagnetism.integration.cee.device.NativeMotorBoundary;
 import com.electromagnetism.config.ModConfigs;
 import com.george_vi.electroenergetics.content.electric_motor.ElectricMotorBlockEntity;
 import com.george_vi.electroenergetics.foundation.scroll_value.KineticUnlockableScrollValueBehaviour;
@@ -24,7 +24,7 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
     @Override public float electromagnetism$shaftSpeedRpm(){return isOverStressed()?0:getSpeed();}
     @Override public void electromagnetism$motor(double torque,double volts,double watts,boolean available){
         electromagnetism$torque=torque;electromagnetism$volts=volts;electromagnetism$watts=watts;electromagnetism$available=available;
-        if(available)com.electromagnetism.integration.cee.nativebridge.CircuitMetrics.of(level).torque(torque);
+        if(available)com.electromagnetism.integration.cee.world.CircuitMetrics.of(level).torque(torque);
         reActivateSource=true;sendData();
     }
     @Inject(method="tick()V",at=@At("HEAD"),cancellable=true)

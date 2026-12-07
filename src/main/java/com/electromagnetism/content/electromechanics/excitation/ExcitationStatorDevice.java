@@ -2,7 +2,7 @@ package com.electromagnetism.content.electromechanics.excitation;
 
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
-import com.electromagnetism.integration.cee.nativebridge.NativeElectricalDevice;
+import com.electromagnetism.integration.cee.device.NativeElectricalDevice;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;

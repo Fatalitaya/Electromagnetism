@@ -1,0 +1,152 @@
+use super::*;
+use crate::topology::chokes::ChokeMode;
+
+/// Two implicit stage values and their collocation polynomial. Radau IIA damps
+/// stiff decays. Lobatto IIIA also uses the accepted derivative at the left boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Collocation {
+    Radau,
+    Lobatto,
+}
+impl Collocation {
+    pub(super) fn node(self) -> f64 {
+        match self {
+            Self::Radau => 1.0 / 3.0,
+            Self::Lobatto => 0.5,
+        }
+    }
+
+    pub(crate) fn curvature(self, v: f64, u: f64, w: f64) -> f64 {
+        match self {
+            Self::Radau => 1.5 * (w - v) - 4.5 * (u - v),
+            Self::Lobatto => 2.0 * (w - v) - 4.0 * (u - v),
+        }
+    }
+
+    pub(crate) fn mean(self, v: f64, u: f64, w: f64) -> f64 {
+        match self {
+            Self::Radau => 0.25 * (3.0 * u + w),
+            Self::Lobatto => (v + 4.0 * u + w) / 6.0,
+        }
+    }
+
+    pub(super) fn weights(self) -> [[f64; 2]; 2] {
+        match self {
+            Self::Radau => radau::INVERSE,
+            Self::Lobatto => [[2.0, 0.5], [-8.0, 4.0]],
+        }
+    }
+}
+
+impl TransientCircuit {
+    fn resistance(&self, i: usize) -> f64 {
+        match self.branches[i].element {
+            Element::Resistor { ohms } => ohms,
+            Element::ThermalResistor(m) => {
+                m.ambient_ohms
+                    * (1.0
+                        + m.coefficient_per_kelvin
+                            * self.accepted.operating_point.branches[i].local_values[3])
+            }
+            _ => f64::NAN,
+        }
+    }
+
+    pub(super) fn underdamped_choke(&self, mode: &ChokeMode) -> bool {
+        let Element::Inductor { henries } = self.branches[mode.inductor].element else {
+            return false;
+        };
+        let Element::Capacitor { farads } = self.branches[mode.capacitor].element else {
+            return false;
+        };
+        let impedance = (henries / farads).sqrt();
+        self.resistance(mode.lead) / impedance + impedance / self.resistance(mode.parallel) < 2.0
+    }
+
+    pub(super) fn use_lobatto(&self, h: f64) -> bool {
+        let oscillatory = self
+            .layout
+            .chokes
+            .modes
+            .iter()
+            .any(|mode| self.underdamped_choke(mode));
+        // Check other capacitors in this domain as well. On the negative real
+        // axis the Lobatto stability function starts growing at -sqrt(12).
+        oscillatory
+            && !self.layout.chokes.shunted.iter().any(|(i, shunts)| {
+                let Element::Capacitor { farads } = self.branches[*i].element else {
+                    return false;
+                };
+                let point = &self.accepted.operating_point.branches[*i];
+                let observable_change = 0.01 + 0.01 * point.voltage.abs();
+                if h * point.current.abs() <= farads * observable_change {
+                    return false;
+                }
+                let conductance: f64 = shunts
+                    .iter()
+                    .map(|&k| match self.branches[k].element {
+                        Element::Rectifier(m) => {
+                            m.characteristic(self.accepted.operating_point.branches[k].voltage)
+                                .1
+                        }
+                        _ => self.resistance(k).recip(),
+                    })
+                    .sum();
+                h * conductance / farads > 12.0_f64.sqrt()
+            })
+    }
+
+    pub(super) fn choke_propagation_error(
+        &self,
+        mode: &ChokeMode,
+        rule: Collocation,
+        h: f64,
+        [old, mid, last]: [f64; 3],
+    ) -> Option<(f64, f64)> {
+        let Element::Inductor { henries } = self.branches[mode.inductor].element else {
+            return None;
+        };
+        let Element::Capacitor { farads } = self.branches[mode.capacitor].element else {
+            return None;
+        };
+        let theta = h / (henries * farads).sqrt();
+        if theta < f64::EPSILON.sqrt() {
+            return None;
+        }
+        let curvature = rule.curvature(old, mid, last);
+        // Separate the AC component from any slowly changing choke bias.
+        // For v=A cos(w t+p), hypot(v'/w,v''/w^2) is the amplitude.
+        let node = rule.node();
+        let swing = ((last - old) / theta)
+            .hypot(2.0 * curvature / (theta * theta))
+            .max(0.5 * curvature.abs() * node * (1.0 - node));
+        let voltage_tolerance = 0.01 + 0.01 * swing;
+        // Even opposite phases differ by at most twice the AC amplitude.
+        if 2.0 * swing <= voltage_tolerance {
+            return None;
+        }
+        let (nr, ni, dr, di) = match rule {
+            Collocation::Radau => (
+                1.0,
+                theta / 3.0,
+                1.0 - theta * theta / 6.0,
+                -2.0 * theta / 3.0,
+            ),
+            Collocation::Lobatto => (
+                1.0 - theta * theta / 12.0,
+                theta * 0.5,
+                1.0 - theta * theta / 12.0,
+                -theta * 0.5,
+            ),
+        };
+        let norm = dr * dr + di * di;
+        let (sine, cosine) = theta.sin_cos();
+        let propagation =
+            ((nr * dr + ni * di) / norm - cosine).hypot((ni * dr - nr * di) / norm - sine);
+        let window_seconds = (self.accepted.integration_budget.end_seconds
+            - self.accepted.measurements.window_start)
+            .max(h);
+        let allowance = voltage_tolerance * h / window_seconds;
+        Some((swing * propagation, allowance))
+    }
+}

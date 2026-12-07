@@ -1,6 +1,8 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.*;
+import com.electromagnetism.integration.cee.device.NativeFuseHolder;
+import com.electromagnetism.integration.cee.display.NativeFuseHolderDisplay;
+
 import com.electromagnetism.simulation.SimulationProtocol.Reading;
 import com.george_vi.electroenergetics.content.fuse.FuseHolderDevice;
 import com.george_vi.electroenergetics.content.fuse.fuse_held.*;

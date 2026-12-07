@@ -4,7 +4,7 @@ use crate::model::element::rejected;
 use em_protocol::contract::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_UNKNOWNS: usize = 8 * em_protocol::wire::MAX_BRANCHES;
+const MAX_UNKNOWNS: usize = 8 * em_protocol::contract::MAX_BRANCHES;
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_WORK: usize = 100_000_000;
 pub(super) const BITSET_MAX_ROWS: usize = 4 * u128::BITS as usize;
@@ -112,6 +112,50 @@ enum RowOperation {
 struct Factors {
     upper: Matrix,
     elimination: Elimination,
+}
+
+impl Factors {
+    /// Bound the feedback from changed coefficients through these factors.
+    /// Only the changed columns can feed another iteration of A⁻¹ ΔA.
+    async fn contracts_update(&self, old: &Matrix, new: &Matrix) -> bool {
+        let mut bound = vec![0.0; old.rows.len()];
+        let mut changed = vec![false; old.rows.len()];
+        for (row, (previous, current)) in old.rows.iter().zip(&new.rows).enumerate() {
+            if row % 64 == 0 { super::cooperative::checkpoint().await; }
+            if previous == current { continue; }
+            for &(column, value) in &previous.0 {
+                let difference = (value - current.get(&column).copied().unwrap_or(0.0)).abs();
+                if difference != 0.0 {
+                    changed[column] = true;
+                    bound[row] += difference;
+                }
+            }
+            for &(column, value) in &current.0 {
+                if previous.get(&column).is_none() {
+                    changed[column] = true;
+                    bound[row] += value.abs();
+                }
+            }
+            bound[row] = self.elimination.scales[row].divide(bound[row]);
+        }
+        // Propagate row-sum bounds through the equilibrated pivot permutation
+        // and triangular solves without relying on cancellation.
+        for (i, op) in self.elimination.operations.iter().enumerate() {
+            if i % 128 == 0 { super::cooperative::checkpoint().await; }
+            match *op {
+                RowOperation::Swap(i, j) => bound.swap(i, j),
+                RowOperation::Subtract { row, pivot, factor } => bound[row] += factor.abs() * bound[pivot],
+            }
+        }
+        for (i, row) in self.upper.rows.iter().enumerate().rev() {
+            if i % 64 == 0 { super::cooperative::checkpoint().await; }
+            let tail: f64 = row.range(i + 1..).map(|(&j, &a)| a.abs() * bound[j]).sum();
+            bound[i] = (bound[i] + tail) / row[&i].abs();
+            // Keep a margin below the unit bound for a nonsingular update.
+            if !bound[i].is_finite() || (changed[i] && bound[i] >= 0.5) { return false; }
+        }
+        true
+    }
 }
 
 type FactorCache = std::sync::OnceLock<Factors>;

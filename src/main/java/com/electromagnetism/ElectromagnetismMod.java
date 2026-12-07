@@ -22,10 +22,6 @@ import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.loading.FMLEnvironment;
 import org.slf4j.Logger;
 
-/**
- * Register mod content and CEE integration during NeoForge loading, and install client hooks on
- * the client.
- */
 @Mod(ElectromagnetismMod.ID)
 public class ElectromagnetismMod {
     public static final String ID = "electromagnetism";
@@ -40,7 +36,7 @@ public class ElectromagnetismMod {
         modEventBus.addListener(com.electromagnetism.content.instruments.AudioNetworking::register);
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent event)->com.electromagnetism.content.instruments.AudioNetworking.clear());
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
-                com.electromagnetism.integration.cee.nativebridge.NativeDiagnosticsCommands::register);
+                com.electromagnetism.integration.cee.world.NativeDiagnosticsCommands::register);
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
             (net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerLoggedOutEvent event) ->
                 com.electromagnetism.content.instruments.ScopeNetworking.forget(event.getEntity().getUUID()));
@@ -54,7 +50,7 @@ public class ElectromagnetismMod {
         ModCreativeTabs.register(modEventBus);
         ModConfigs.register(modContainer);
         modEventBus.addListener((net.neoforged.fml.event.config.ModConfigEvent.Reloading event) ->
-                com.electromagnetism.integration.cee.nativebridge.CircuitChanges.configurationChanged());
+                com.electromagnetism.integration.cee.world.CircuitChanges.configurationChanged());
         ModDisplaySources.register();
 
         // Bind display sources after common registration so the CEE block entity types are

@@ -1,5 +1,3 @@
-# Package hand-written sources. Use -OutputPath to select the archive path; the default is under
-# build.
 [CmdletBinding()]
 param(
     [string]$OutputPath = 'build/electromagnetism-sources.zip'
@@ -52,7 +50,6 @@ if ($files.Count -eq 0) {
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($OutputPath)) | Out-Null
-# Open with CreateNew to avoid overwriting an existing archive.
 $stream = [System.IO.File]::Open($OutputPath, [System.IO.FileMode]::CreateNew)
 try {
     $archive = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create)

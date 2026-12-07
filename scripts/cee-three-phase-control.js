@@ -87,18 +87,27 @@
             if (!data.hasNode(w[0]) || !data.hasNode(w[1])) throw new Error('Unregistered terminal');
             var link=new Connection(w[0],w[1]);
             if (ceeSceneAction==='open' || ceeSceneAction==='stop') data.removeConnection(link);
-            else if (!data.getConnections(w[0]).contains(link)) data.connect(w[0],w[1],Wire.ofLength(standard,w[2]||8));
+            else if (!data.getConnections(w[0]).contains(link)) {
+                if (back && back.equals(w[0].sourcePos())
+                    && typeof ceeSceneFixture!=='undefined' && ceeSceneFixture==='simurail-bogey') {
+                    // This lead crosses from track to a moving sublevel. The spool checks
+                    // distance in world space and lets CEE set the conductor's length.
+                    var distance=Math.sqrt(w[0].sableSourcePos(level).distSqr(w[1].sableSourcePos(level)));
+                    if (!Number.isFinite(distance) || distance>standard.getMaxLength()) throw Error('Feeder outside wire spool reach');
+                    data.connect(w[0],w[1],standard);
+                } else data.connect(w[0],w[1],Wire.ofLength(standard,w[2]||8));
+            }
         });
     } else if (ceeSceneAction!=='observe') throw new Error('Unknown motor action '+ceeSceneAction);
     var result={blocks:parts.map(function(p){return block(p[0]);}),tick:Number(level.getGameTime())};
     if (block(motor)===motorId) {
-        var device=data.deviceSD.getDevice(motor), World=type('com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld');
+        var device=data.deviceSD.getDevice(motor), BranchIds=type('com.electromagnetism.integration.cee.BranchIds');
         result.shaftRpm=Number(level.getBlockEntity(motor).getSpeed());
         var fan=level.getBlockEntity(motor.offset(-3,3,-4));
         result.fanRpm=fan ? Number(fan.getSpeed()) : null;
         var torque=0, end=null;
         for (var axis=0;axis<3;axis++) for (var other=0;other<3;other++) if (axis!==other) {
-            var t=data.ticker.electromagnetism$reading(World.branchId(device,'mutual/'+axis+'/'+other));
+            var t=data.ticker.electromagnetism$reading(BranchIds.branchId(device,'mutual/'+axis+'/'+other));
             if (!t.isPresent() || !t.get().torqueNewtonMetres().isPresent()) torque=NaN;
             else { torque+=Number(t.get().torqueNewtonMetres().getAsDouble()); end=t.get().windowEnd(); }
         }
@@ -107,11 +116,11 @@
         result.phaseSupplyAmps=phases.map(function(at) {
             var source=data.deviceSD.getDevice(at);
             if (!source) return null;
-            var r=data.ticker.electromagnetism$reading(World.branchId(source,'main'));
+            var r=data.ticker.electromagnetism$reading(BranchIds.branchId(source,'main'));
             return r.isPresent() ? Number(r.get().rmsCurrent()) : null;
         });
         result.phaseReadings=phases.map(function(at,i) {
-            var r=data.ticker.electromagnetism$reading(World.branchId(device,'copper/'+i));
+            var r=data.ticker.electromagnetism$reading(BranchIds.branchId(device,'copper/'+i));
             return r.isPresent() ? [r.get().windowEnd(),r.get().rmsCurrent()] : null;
         });
     }

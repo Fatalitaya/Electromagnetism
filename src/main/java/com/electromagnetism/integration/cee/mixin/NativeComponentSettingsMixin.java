@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CircuitChanges;
+import com.electromagnetism.integration.cee.world.CircuitChanges;
 import com.george_vi.electroenergetics.content.creative_battery.CreativeBatteryBlockEntity;
 import com.george_vi.electroenergetics.content.electronic_components.capacitor.CapacitorBlockEntity;
 import com.george_vi.electroenergetics.content.electronic_components.inductor.InductorBlockEntity;

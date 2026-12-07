@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeEnergyDisplay;
+import com.electromagnetism.integration.cee.display.NativeEnergyDisplay;
 import com.george_vi.electroenergetics.content.energy_meter.EnergyMeterBlockEntity;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.core.HolderLookup;

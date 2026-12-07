@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CircuitChanges;
+import com.electromagnetism.integration.cee.world.CircuitChanges;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;

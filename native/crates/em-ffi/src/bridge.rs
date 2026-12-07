@@ -51,7 +51,6 @@ pub fn response(status: u32, reason: &str, payload: &[u8]) -> Vec<u8> {
     w.0
 }
 
-/// Decode the complete request before acquiring and mutating the session.
 pub fn dispatch(bytes: &[u8]) -> Vec<u8> {
     dispatch_until(bytes, None)
 }
@@ -74,6 +73,7 @@ fn contain(action: impl FnOnce() -> Result<Vec<u8>, String> + std::panic::Unwind
 }
 
 fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>, String> {
+    // Decode before taking a session lock so malformed input cannot partially apply an edit.
     let request = wire::decode(bytes)?;
     let mut w = Writer::default();
     match request.command {

@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeBuzzerDisplay;
+import com.electromagnetism.integration.cee.display.NativeBuzzerDisplay;
 import com.george_vi.electroenergetics.content.buzzer.BuzzerBlockEntity;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.core.HolderLookup;

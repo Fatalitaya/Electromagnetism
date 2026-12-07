@@ -2,7 +2,7 @@ package com.electromagnetism.integration.cee.mixin;
 
 import com.simibubi.create.foundation.utility.CreateLang;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeTransformerDisplay;
+import com.electromagnetism.integration.cee.display.NativeTransformerDisplay;
 import com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerBlockEntity;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.core.HolderLookup;

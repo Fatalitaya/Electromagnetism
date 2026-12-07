@@ -8,6 +8,7 @@ use crate::{
 use em_protocol::contract::{Diagnostic, Id, PortId};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod chokes;
 pub(crate) mod series;
 pub(crate) mod voltage_loop;
 
@@ -48,12 +49,14 @@ impl GameObservations {
 }
 
 pub(crate) struct Layout {
+    pub clock_branches: Vec<usize>,
     pub(crate) game_observations: GameObservations,
+    pub(crate) chokes: chokes::Chokes,
     pub(crate) rectifier_stages: crate::solver::transient::stage_ports::Cache,
     pub series: Option<series::SeriesPorts>,
     pub(crate) winding_rows: std::sync::Mutex<Option<(std::sync::Arc<Vec<DcBranch>>,
         std::sync::Arc<Vec<crate::solver::newton::InitialVoltageRow>>)>>,
-    pub(crate) fixed_stage: std::sync::Mutex<Vec<(u64, std::sync::Arc<Vec<DcBranch>>, std::sync::Arc<crate::solver::sparse::Matrix>)>>,
+    pub(crate) fixed_stage: std::sync::Mutex<Vec<(crate::solver::transient::Collocation,u64, std::sync::Arc<Vec<DcBranch>>, std::sync::Arc<crate::solver::sparse::Matrix>)>>,
     stage_pattern: std::sync::OnceLock<crate::solver::sparse::Symbolic>,
 
     pub branch_indices: HashMap<em_protocol::contract::Id, usize>,
@@ -149,14 +152,23 @@ impl Layout {
         let _layout = Timer::start(Section::Layout);
         use crate::solver::progress::InitializationProfile;
         let started = InitializationProfile::timer();
-        if branches.len() > em_protocol::wire::MAX_BRANCHES {
+        if branches.len() > em_protocol::contract::MAX_BRANCHES {
             return Err(rejected("Circuit branch resource limit exceeded"));
         }
         let mut ids = HashSet::new();
+        let mut shaft_clocks = HashSet::new();
+        let mut clock_branches = Vec::new();
         let mut nodes = Vec::new();
         let mut index = HashMap::new();
-        for b in branches {
+        for (i, b) in branches.iter().enumerate() {
             b.element.validate()?;
+            // Rotor windings share a phase. A broadcast source can acquire a
+            // carrier through a parameter edit that reuses this layout.
+            if matches!(b.element, Element::AcShaft { .. } | Element::FieldAcShaft { .. }) {
+                if shaft_clocks.insert(b.clock_id()) { clock_branches.push(i); }
+            } else if b.element.source_clock().is_some() || matches!(b.element, Element::Broadcast(_)) {
+                clock_branches.push(i);
+            }
             if b.additional_ports.len() + 2 != b.element.port_count() {
                 return Err(rejected("Constitutive port count mismatch"));
             }
@@ -282,9 +294,11 @@ impl Layout {
             InitializationProfile::report_layout(started, ordering, size);
         }
         Ok(Self {
+            clock_branches,
             series: if reduce { series::SeriesPorts::compile(branches, &mappings, node_count, &unknown_units)? } else { None },
             winding_rows: Default::default(),
             game_observations: GameObservations::compile(branches),
+            chokes: chokes::Chokes::compile(branches),
             fixed_stage: Default::default(),
             rectifier_stages: Default::default(),
             stage_pattern: Default::default(),

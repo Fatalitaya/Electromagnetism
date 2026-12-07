@@ -1,5 +1,8 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.*;
+
+import com.electromagnetism.integration.cee.CeeSimulationAccess;
+import com.electromagnetism.integration.cee.wire.CeeWireIdentity;
+import com.electromagnetism.integration.cee.world.CircuitChanges;
 import com.george_vi.electroenergetics.foundation.nodes.*;
 import com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData;
 import net.minecraft.core.HolderLookup;

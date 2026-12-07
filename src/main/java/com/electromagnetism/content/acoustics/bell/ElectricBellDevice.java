@@ -2,7 +2,7 @@ package com.electromagnetism.content.acoustics.bell;
 
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
-import com.electromagnetism.integration.cee.nativebridge.NativeElectricalDevice;
+import com.electromagnetism.integration.cee.device.NativeElectricalDevice;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;

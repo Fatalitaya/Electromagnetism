@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeHeaterDisplay;
+import com.electromagnetism.integration.cee.display.NativeHeaterDisplay;
 import com.electromagnetism.simulation.SimulationProtocol.Reading;
 import com.george_vi.electroenergetics.content.resistive_heater.*;
 import com.simibubi.create.content.processing.burner.BlazeBurnerBlock;

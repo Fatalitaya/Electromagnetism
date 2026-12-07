@@ -21,9 +21,43 @@ struct Response {
     network: Matrix,
     factors: PreparedMatrix,
     impedance: Vec<f64>,
+    // Full response to a unit withdrawal at each port. Reuse the same
+    // passive solutions to reconstruct both stages after port Newton.
+    columns: Vec<Vec<f64>>,
+}
+
+/// Linearize the same port laws for a correction driven by the residual
+/// measured after reconstructing all node voltages and branch currents.
+pub(super) struct PortCorrection {
+    response: Arc<Response>,
+    pins: Vec<Pins>,
+    laws: Vec<(f64, f64, usize, f64)>,
+    jacobian: Vec<f64>,
+}
+
+impl PortCorrection {
+    pub(super) async fn solve(&self, rhs: &[f64], symbolic: &crate::solver::sparse::Symbolic)
+        -> Result<Vec<f64>, SolveError> {
+        let mut free = self.response.solve(rhs, symbolic).await?;
+        let open: Vec<_> = self.pins.iter().map(|&p| voltage(p, &free)).collect();
+        let ports = linear::solve_ports(&self.jacobian, &open)?;
+        self.response.withdraw(&mut free, self.laws.iter().enumerate().map(
+            |(i, &(_, slope, coupled, derivative))| slope * ports[i] + derivative * ports[coupled]));
+        Ok(free)
+    }
 }
 
 impl Response {
+    fn withdraw(&self, state: &mut [f64], currents: impl Iterator<Item = f64>) {
+        for (column, current) in self.columns.iter().zip(currents) {
+            if current != 0.0 {
+                for (value, coefficient) in state.iter_mut().zip(column) {
+                    *value -= current * coefficient;
+                }
+            }
+        }
+    }
+
     // Normwise pivot tolerances can leave a small absolute current in an open
     // winding. At short steps L/h amplifies that roundoff into a voltage error.
     async fn solve(
@@ -80,7 +114,7 @@ impl TransientCircuit {
         cutsets: &[crate::solver::newton::InitialVoltageRow],
         anchor: &[f64],
         base: &[f64],
-    ) -> Result<Option<Vec<f64>>, SolveError> {
+    ) -> Result<Option<(Vec<f64>, PortCorrection)>, SolveError> {
         let mut pins = Vec::new();
         let mut models = Vec::new();
         let mut damping = Vec::new();
@@ -190,6 +224,7 @@ impl TransientCircuit {
                 network,
                 factors,
                 impedance: vec![0.0; ports * ports],
+                columns: Vec::with_capacity(ports),
             };
 
             let mut rhs = vec![0.0; base.len()];
@@ -205,6 +240,7 @@ impl TransientCircuit {
                 for (i, &pair) in pins.iter().enumerate() {
                     response.impedance[i * ports + j] = voltage(pair, &column);
                 }
+                response.columns.push(column);
             }
             let response = Arc::new(response);
             let mut entries = cache.lock().unwrap();
@@ -291,12 +327,8 @@ impl TransientCircuit {
             }
             let mut dx = linear::solve_ports(&jacobian, &residual)?;
             if dx.iter().all(|d| d.abs() < 1e-9) {
-                let mut recovered_rhs = rhs.clone();
-                for (&pair, (value, _, _, _)) in pins.iter().zip(&laws) {
-                    inject(pair, -value, &mut recovered_rhs);
-                }
-                constrain(&mut recovered_rhs);
-                let recovered = response.solve(&recovered_rhs, symbolic).await?;
+                let mut recovered = free.clone();
+                response.withdraw(&mut recovered, laws.iter().map(|law| law.0));
                 let actual: Vec<_> = pins
                     .iter()
                     .map(|pair| {
@@ -305,6 +337,21 @@ impl TransientCircuit {
                     })
                     .collect();
                 let actual_laws = evaluate(&actual);
+                if cutsets.is_empty() {
+                    // Recovering node voltages can round a forward-biased
+                    // junction drop. Propagate the resulting current mismatch
+                    // through the same port Jacobian before the full KCL check.
+                    let errors: Vec<_> = actual_laws.iter().zip(&initial).zip(&laws)
+                        .map(|((actual, old), law)| actual.0 - old.0 - law.0).collect();
+                    if errors.iter().any(|value| value.abs() > 1e-13) {
+                        let open: Vec<_> = response.impedance.chunks_exact(ports).map(|row|
+                            -row.iter().zip(&errors).map(|(z, error)| z * error).sum::<f64>()).collect();
+                        let voltages = linear::solve_ports(&jacobian, &open)?;
+                        response.withdraw(&mut recovered, laws.iter().enumerate().map(
+                            |(i, &(_, slope, coupled, derivative))|
+                                errors[i] + slope * voltages[i] + derivative * voltages[coupled]));
+                    }
+                }
                 if cutsets.is_empty()
                     || iteration >= 4
                     || actual_laws
@@ -315,7 +362,7 @@ impl TransientCircuit {
                             (a.0 - b.0 - c.0).abs() <= 1e-13 + 8.0 * f64::EPSILON * a.0.abs()
                         })
                 {
-                    return Ok(Some(recovered));
+                    return Ok(Some((recovered, PortCorrection { response, pins, laws, jacobian })));
                 }
                 let mismatch: Vec<_> = actual.iter().zip(&port_values).map(|(a, b)| a - b).collect();
                 dx = linear::solve_ports(&jacobian, &mismatch)?;

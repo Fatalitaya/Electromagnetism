@@ -123,14 +123,14 @@ impl Windings {
         let (a, b) = self.fluxes(primary, secondary);
         0.5 * (a * primary + b * secondary)
     }
-    pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
+    pub(crate) fn balance(self, x: &[f64]) -> Result<([f64; 7], [f64; 2], f64, f64), Diagnostic> {
         self.validate()?;
         if x.len() != 7 || x.iter().any(|v| !v.is_finite()) {
             return Err(rejected("Invalid winding local values"));
         }
         let (ip, is) = (x[2], x[4]);
         let (fp, fs) = self.fluxes(ip, is);
-        let residual = vec![
+        let residual = [
             ip,
             -ip - is - x[6],
             x[0] - x[1] - self.primary_ohms * ip,
@@ -139,6 +139,16 @@ impl Windings {
             x[6],
             is + x[6],
         ];
+        let stored_joules = 0.5 * (fp * ip + fs * is);
+        let dissipated_watts = self.primary_ohms * ip * ip + self.secondary_ohms * is * is;
+        if residual.iter().any(|v| !v.is_finite()) || !fp.is_finite() || !fs.is_finite()
+            || !stored_joules.is_finite() || !dissipated_watts.is_finite() || stored_joules < 0.0 {
+            return Err(rejected("Non-finite winding candidate"));
+        }
+        Ok((residual, [fp, fs], stored_joules, dissipated_watts))
+    }
+    pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
+        let (residual, [fp, fs], stored_joules, dissipated_watts) = self.balance(x)?;
         let mut jac = super::zero_jacobian(49);
         jac[2] = 1.0;
         jac[9] = -1.0;
@@ -162,17 +172,8 @@ impl Windings {
         qjac[18] = -self.mutual_henries;
         qjac[30] = -self.mutual_henries;
         qjac[32] = -self.secondary_henries;
-        let stored_joules = 0.5 * (fp * ip + fs * is);
-        let dissipated_watts = self.primary_ohms * ip * ip + self.secondary_ohms * is * is;
-        if residual.iter().chain(&charge).any(|v| !v.is_finite())
-            || !stored_joules.is_finite()
-            || !dissipated_watts.is_finite()
-            || stored_joules < 0.0
-        {
-            return Err(rejected("Non-finite winding candidate"));
-        }
         Ok(Evaluation {
-            residual,
+            residual: residual.to_vec(),
             charge,
             residual_jacobian: jac,
             charge_jacobian: qjac,

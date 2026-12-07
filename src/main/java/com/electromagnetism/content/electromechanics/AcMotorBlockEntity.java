@@ -1,7 +1,7 @@
 package com.electromagnetism.content.electromechanics;
 
 import com.electromagnetism.config.ModConfigs;
-import com.electromagnetism.integration.cee.nativebridge.CeeMechanicalSource;
+import com.electromagnetism.integration.cee.CeeMechanicalSource;
 import com.simibubi.create.content.kinetics.base.GeneratingKineticBlockEntity;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
@@ -42,7 +42,7 @@ public class AcMotorBlockEntity extends GeneratingKineticBlockEntity implements 
                 / ModConfigs.server().nativeTorquePerBaseStress.getF());
         float nextRpm = (float) rpm;
         boolean speedChanged = nextRpm != generatedRpm || reconcileLoadedRotation;
-        var metrics=com.electromagnetism.integration.cee.nativebridge.CircuitMetrics.of(level);
+        var metrics=com.electromagnetism.integration.cee.world.CircuitMetrics.of(level);
         metrics.torque(torqueNewtonMetres);
         if (!speedChanged && stressCapacity == nextCapacity) return;
         stressCapacity = nextCapacity;

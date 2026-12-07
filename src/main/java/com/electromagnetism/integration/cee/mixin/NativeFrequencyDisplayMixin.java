@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeFrequencyDisplay;
+import com.electromagnetism.integration.cee.display.NativeFrequencyDisplay;
 import com.george_vi.electroenergetics.content.frequency_meter.FrequencyMeterBlockEntity;
 import net.createmod.catnip.animation.LerpedFloat;
 import net.minecraft.core.HolderLookup;

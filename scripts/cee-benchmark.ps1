@@ -1,4 +1,3 @@
-# Run selected workloads in order against the same AutoJS server.
 # Add -AuditSolveTimes to report newly observed overworld domain solves above 20 ms
 # and capture-to-delivery latency separately. Include 'combined' to watch 20 ticks
 # with multiple domains on fixtures you have already powered in the same world.

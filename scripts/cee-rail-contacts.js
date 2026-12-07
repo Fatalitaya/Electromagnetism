@@ -41,7 +41,7 @@
     var data = Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level);
     var Pos = Java.loadClass('net.minecraft.core.BlockPos');
     var Node = Java.loadClass('com.george_vi.electroenergetics.foundation.nodes.InWorldNode');
-    var World = Java.loadClass('com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld');
+    var BranchIds = Java.loadClass('com.electromagnetism.integration.cee.BranchIds');
     function owner(pos, expected) {
         if (!level.isLoaded(pos)) throw new Error('Unloaded fixture at ' + pos);
         var d = data.deviceSD.getDevice(pos);
@@ -124,7 +124,7 @@
         if (!physical) throw new Error('Target bogey must belong to a loaded Loconautics car');
     }
     function reading(device, role) {
-        var value = data.ticker.electromagnetism$reading(World.branchId(device, role));
+        var value = data.ticker.electromagnetism$reading(BranchIds.branchId(device, role));
         return value.isPresent() ? value.get() : null;
     }
     var r = reading(load, ac ? 'copper/0' : 'main'), tick = Number(level.getGameTime());

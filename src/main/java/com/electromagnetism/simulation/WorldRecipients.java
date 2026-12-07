@@ -41,7 +41,7 @@ public record WorldRecipients(Map<DeviceId,Long> positions,Map<UUID,DeviceId> br
     static WorldRecipients decode(NativeWireCodec.Reader r) {
         var positions=new HashMap<DeviceId,Long>();int count=r.count(4096);
         for(int i=0;i<count;i++)if(positions.put(device(r),r.longInteger())!=null)throw new IllegalArgumentException("Duplicate recipient");
-        var branches=new HashMap<UUID,DeviceId>();count=r.count(4096);
+        var branches=new HashMap<UUID,DeviceId>();count=r.count(MAX_BRANCHES);
         for(int i=0;i<count;i++)if(branches.put(r.uuid(),device(r))!=null)throw new IllegalArgumentException("Duplicate branch recipient");
         var assemblies=new ArrayList<Assembly>();count=r.count(4096);
         for(int i=0;i<count;i++) {

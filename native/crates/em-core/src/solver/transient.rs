@@ -10,6 +10,8 @@ use crate::{
 };
 use em_protocol::contract::Diagnostic;
 
+mod collocation;
+pub(crate) use collocation::Collocation;
 mod islands;
 mod broadcast;
 mod envelope;
@@ -28,8 +30,38 @@ mod linear_storage;
 mod inductor_cutsets;
 type Phases = std::collections::HashMap<em_protocol::contract::Id, f64>;
 
+/// Contiguous storage for the local Q rows of one operating point. Algebraic
+/// branches have an empty range. Indices follow the frozen branch ordering.
+#[derive(Debug, Default, PartialEq)]
+struct StorageHistory {
+    offsets: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl StorageHistory {
+    fn rows(&self) -> impl Iterator<Item = &[f64]> {
+        self.offsets.windows(2).map(|w| &self.values[w[0]..w[1]])
+    }
+}
+
+impl std::ops::Index<usize> for StorageHistory {
+    type Output = [f64];
+    fn index(&self, i: usize) -> &[f64] {
+        &self.values[self.offsets[i]..self.offsets[i + 1]]
+    }
+}
+
+fn storage_extremum(start: f64, stage: f64, finish: f64, rule: Collocation) -> Option<(f64, f64)> {
+    let change = finish - start;
+    let quadratic = rule.curvature(start, stage, finish);
+    if quadratic == 0.0 { return None; }
+    let linear = change - quadratic;
+    let fraction = -0.5 * linear / quadratic;
+    (fraction > 0.0 && fraction < 1.0).then(|| (fraction, start + 0.5 * fraction * linear))
+}
+
 // Integrate C v dv or L i di along the accepted linear or Radau trajectory.
-fn storage_work(scale: f64, start: f64, stage: Option<f64>, finish: f64)
+fn storage_work(scale: f64, start: f64, stage: Option<f64>, finish: f64, rule: Collocation)
     -> Result<(f64, f64), Diagnostic>
 {
     let mut previous = start;
@@ -46,16 +78,8 @@ fn storage_work(scale: f64, start: f64, stage: Option<f64>, finish: f64)
         }
         previous = next;
     };
-    if let Some(first) = stage {
-        let change = finish - start;
-        let quadratic = 1.5 * change - 4.5 * (first - start);
-        let linear = change - quadratic;
-        if quadratic != 0.0 {
-            let turn = -0.5 * linear / quadratic;
-            if turn > 0.0 && turn < 1.0 {
-                segment(start + 0.5 * turn * linear);
-            }
-        }
+    if let Some((_, peak)) = stage.and_then(|stage| storage_extremum(start, stage, finish, rule)) {
+        segment(peak);
     }
     segment(finish);
     if !absorbed.is_finite() || !returned.is_finite() {
@@ -911,7 +935,14 @@ impl TransientCircuit {
             return Err(super::SolveError::Subdivide(rejected("Resolve initial bridge winding transient")));
         }
         let linear_storage = self.linear_storage_plan().await?.is_some();
-        if (linear_storage || heavy && radau::enabled(open_bridge)) && self.layout.size <= super::sparse::BITSET_MAX_ROWS / 2
+        let stage_limit = if radau::reference_replay() && radau::enabled(false) {
+            // Explicit full-transient references also exercise the general sparse
+            // solver. Both stages must fit the same matrix resource limit.
+            4 * em_protocol::contract::MAX_BRANCHES
+        } else {
+            super::sparse::BITSET_MAX_ROWS / 2
+        };
+        if (linear_storage || heavy && radau::enabled(open_bridge)) && self.layout.size <= stage_limit
             && !self.constant_electrical()
             && self.branches.iter().all(|b| !matches!(b.element, Element::Broadcast(_) | Element::Impulse { .. } | Element::Audio(_) | Element::RadioTransmitter { .. } | Element::Arc(_))) {
             match self.radau_pair(end, middle, accuracy).await {
@@ -1075,7 +1106,7 @@ impl TransientCircuit {
         let phases = [self.phases_after(seed, h / 3.0).await?, self.phases_after(seed, h).await?];
         let [a, b] = self.full_radau_stages(seed, h, [stage_time, end], &phases).await?;
         let [pa,pb] = phases;
-        let (crossing, result) = self.settle_radau(seed, end, h, a, b, pa, pb, sample, false, true).await?;
+        let (crossing, result) = self.settle_radau(seed, end, h, a, b, pa, pb, sample, false, true, Collocation::Radau).await?;
         if crossing {
             if stage_time <= seed.time_seconds || stage_time >= end {
                 return Err(super::permanent(&super::progress::accuracy_failure("Cannot order interior Radau protection boundary", &self.branches)));
@@ -1466,7 +1497,7 @@ impl TransientCircuit {
         let mut candidate = self
             .observe_stage(accepted, end, h, h, sample, point, source_phases, true, false, false)
             .await?;
-        self.integrate_storage_work(accepted, None, &mut candidate)?;
+        self.integrate_storage_work(accepted, None, &mut candidate, Collocation::Radau)?;
         Ok(candidate)
     }
 
@@ -1475,6 +1506,7 @@ impl TransientCircuit {
         seed: &AcceptedState,
         stage: Option<&dc::DcOperatingPoint>,
         end: &mut AcceptedState,
+        rule: Collocation,
     ) -> Result<(), Diagnostic> {
         for (i, branch) in self.branches.iter().enumerate() {
             let start = &seed.operating_point.branches[i];
@@ -1482,10 +1514,10 @@ impl TransientCircuit {
             let middle = stage.map(|point| &point.branches[i]);
             let (absorbed, returned) = match branch.element {
                 Element::Capacitor { farads } => storage_work(
-                    farads, start.voltage, middle.map(|p| p.voltage), finish.voltage,
+                    farads, start.voltage, middle.map(|p| p.voltage), finish.voltage, rule,
                 )?,
                 Element::Inductor { henries } => storage_work(
-                    henries, start.current, middle.map(|p| p.current), finish.current,
+                    henries, start.current, middle.map(|p| p.current), finish.current, rule,
                 )?,
                 _ => continue,
             };
@@ -1504,13 +1536,10 @@ impl TransientCircuit {
 
     async fn phases_after(&self, accepted: &AcceptedState, h: f64) -> Result<Phases, super::SolveError> {
         let mut source_phases = accepted.source_phases.clone();
-        let mut advanced_clocks = std::collections::HashSet::new();
-        for branch in self.branches.iter() {
+        for &index in &self.layout.clock_branches {
             super::cooperative::checkpoint().await;
+            let branch = &self.branches[index];
             if let Some((hertz, _)) = branch.element.source_clock() {
-                if !advanced_clocks.insert(branch.clock_id()) {
-                    continue;
-                }
                 let cycles = hertz * h;
                 if !cycles.is_finite() {
                     return Err(rejected("Non-finite source phase interval").into());
@@ -1525,9 +1554,9 @@ impl TransientCircuit {
         Ok(source_phases)
     }
 
-    fn short_step_cutsets(&self, history_charge: &[Vec<f64>], h: f64)
+    fn short_step_cutsets(&self, history_charge: &StorageHistory, h: f64)
         -> Result<Option<std::sync::Arc<Vec<super::newton::InitialVoltageRow>>>, super::SolveError> {
-        if self.branches.iter().zip(history_charge).any(|(b, q)|
+        if self.branches.iter().zip(history_charge.rows()).any(|(b, q)|
             matches!(b.element, Element::Windings(_) | Element::Inductor { .. })
             && q.iter().any(|flux| f64::EPSILON * flux.abs() > h * 1e-10))
         {
@@ -1539,7 +1568,7 @@ impl TransientCircuit {
             } else {
                 use crate::state::InitialStorage;
                 let mut storage = InitialConditions::new();
-                for (branch, q) in self.branches.iter().zip(history_charge) {
+                for (branch, q) in self.branches.iter().zip(history_charge.rows()) {
                     match branch.element {
                         Element::Inductor { .. } => { storage.insert(branch.id, InitialStorage::FluxWebers(-q[2])); }
                         Element::Windings(_) => { storage.insert(branch.id, InitialStorage::WindingFluxes { primary: -q[2], secondary: -q[4] }); }
@@ -1556,35 +1585,41 @@ impl TransientCircuit {
         Ok(None)
     }
 
-    async fn storage_history(&self, accepted: &AcceptedState) -> Result<Vec<Vec<f64>>, super::SolveError> {
-        let mut history_charge = Vec::with_capacity(self.branches.len());
-        for (branch, previous) in self.branches.iter().zip(&accepted.operating_point.branches) {
+    async fn storage_history(&self, accepted: &AcceptedState) -> Result<StorageHistory, super::SolveError> {
+        self.point_storage(&accepted.operating_point, accepted.time_seconds, &accepted.source_phases).await
+    }
+
+    async fn point_storage(&self, point: &dc::DcOperatingPoint, time: f64, phases: &Phases)
+        -> Result<StorageHistory, super::SolveError> {
+        let mut offsets = Vec::with_capacity(self.branches.len() + 1);
+        let mut values = Vec::with_capacity(self.layout.size);
+        offsets.push(0);
+        for (branch, previous) in self.branches.iter().zip(&point.branches) {
             super::cooperative::checkpoint().await;
-            let charge = if matches!(branch.element, Element::DcVoltageSource { .. }
-                | Element::SineVoltageSource { .. } | Element::Resistor { .. }
-                | Element::AcShaft { .. } | Element::ShaftBoundary { .. } | Element::Meter { .. }) {
-                Vec::new()
-            } else if let Element::Capacitor { farads } = branch.element {
-                vec![0.0, 0.0, -farads * previous.voltage]
-            } else if let Element::Inductor { henries } = branch.element {
-                vec![0.0, 0.0, -henries * previous.current]
-            } else if let Some((_, thermal_row)) = branch.element.thermal_node() {
-                // Thermal resistors, tapped conductors and arcs store heat as Cth·θ.
-                let mut charge = vec![0.0; previous.local_values.len()];
-                charge[thermal_row] = previous.stored_joules;
-                charge
-            } else if let Element::Windings(model) = branch.element {
-                let x = &previous.local_values;
-                let (primary, secondary) = model.fluxes(x[2], x[4]);
-                vec![0.0, 0.0, -primary, 0.0, -secondary, 0.0, 0.0]
-            } else {
-                evaluate_at_phase(
-                    branch, &previous.local_values, accepted.time_seconds, &accepted.source_phases,
-                )?.into_charge()
-            };
-            history_charge.push(charge);
+            match branch.element {
+                Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. } | Element::Resistor { .. }
+                | Element::AcShaft { .. } | Element::FieldShaft { .. } | Element::FieldAcShaft { .. }
+                | Element::ShaftBoundary { .. } | Element::Meter { .. } => {}
+                Element::Capacitor { farads } => values.extend([0.0, 0.0, -farads * previous.voltage]),
+                Element::Inductor { henries } => values.extend([0.0, 0.0, -henries * previous.current]),
+                Element::Windings(model) => {
+                    let x = &previous.local_values;
+                    let (primary, secondary) = model.fluxes(x[2], x[4]);
+                    values.extend([0.0, 0.0, -primary, 0.0, -secondary, 0.0, 0.0]);
+                }
+                _ => {
+                    if let Some((_, thermal_row)) = branch.element.thermal_node() {
+                        let start = values.len();
+                        values.resize(start + previous.local_values.len(), 0.0);
+                        values[start + thermal_row] = previous.stored_joules;
+                    } else {
+                        values.extend(evaluate_at_phase(branch, &previous.local_values, time, phases)?.into_charge());
+                    }
+                }
+            }
+            offsets.push(values.len());
         }
-        Ok(history_charge)
+        Ok(StorageHistory { offsets, values })
     }
 
     async fn backward_euler_point(&self, accepted: &AcceptedState, end: f64, h: f64, source_phases: &Phases)
@@ -1603,7 +1638,7 @@ impl TransientCircuit {
         let radio = self.has_radio().then(|| self.held_radio_drives());
         let old = &accepted.operating_point;
         let constant_electrical = self.constant_electrical();
-        let history_charge = if constant_electrical { Vec::new() } else { self.storage_history(accepted).await? };
+        let history_charge = if constant_electrical { StorageHistory::default() } else { self.storage_history(accepted).await? };
         let step_divisor = super::Divisor::new(h);
         let evaluate = |branch: &DcBranch, values: &[f64]| {
             let history = &history_charge[self.layout.branch_indices[&branch.id]];
@@ -1726,10 +1761,10 @@ impl TransientCircuit {
         sample: Option<f64>, point: dc::DcOperatingPoint, source_phases: Phases, backward_euler: bool, dense:bool, window_energy:bool)
         -> Result<AcceptedState, super::SolveError> {
         let old = &accepted.operating_point;
-        let mut energy = if window_energy {
-            EnergyLedger {initial_stored_joules:accepted.energy.stored_joules,..Default::default()}
-        } else {accepted.energy};
-        energy.stored_joules = 0.0;
+        // Sum branch work at the scale of this stage before adding it to lifetime totals.
+        let mut energy = EnergyLedger {
+            initial_stored_joules: accepted.energy.stored_joules, ..Default::default()
+        };
         for (branch, (before, after)) in self
             .branches
             .iter()
@@ -1786,6 +1821,15 @@ impl TransientCircuit {
                 _ => {}
             }
         }
+        let mut integration_budget = accepted.integration_budget.clone();
+        if window_energy {
+            integration_budget.work_roundoff = Default::default();
+        } else {
+            let mut lifetime = accepted.energy;
+            lifetime.stored_joules = energy.stored_joules;
+            integration_budget.work_roundoff.add_transfers(&mut lifetime, &energy);
+            energy = lifetime;
+        }
         if !energy.is_finite() {
             return Err(rejected("Non-finite candidate energy ledger").into());
         }
@@ -1819,7 +1863,7 @@ impl TransientCircuit {
         let mut sampler = accepted.sampler.candidate();
         if !dense { sampler.integrate_step(physical_seconds, sample, old, &point)?; }
         Ok(AcceptedState {
-            integration_budget: accepted.integration_budget.clone(),
+            integration_budget,
             envelope: None,
             time_seconds: end,
             operating_point: point,

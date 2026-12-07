@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeFeBoundary;
+import com.electromagnetism.integration.cee.device.NativeFeBoundary;
 import com.electromagnetism.config.ModConfigs;
 import com.george_vi.electroenergetics.content.converter.ConverterBlockEntity;
 import net.neoforged.neoforge.energy.EnergyStorage;

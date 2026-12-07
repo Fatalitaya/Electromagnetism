@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CeeDeviceIdentity;
+import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;
@@ -21,12 +21,12 @@ public abstract class NativeDevicePersistenceMixin {
     @Inject(method={"addDevice","removeDevice"},at=@At("RETURN"))
     private void electromagnetism$devicesChanged(CallbackInfoReturnable<com.george_vi.electroenergetics.devices.device.SimulatedDevice> cir) {
         var device=cir.getReturnValue();
-        if(device!=null)com.electromagnetism.integration.cee.nativebridge.CircuitChanges.deviceChanged(level,device.pos);
+        if(device!=null)com.electromagnetism.integration.cee.world.CircuitChanges.deviceChanged(level,device.pos);
     }
     @Inject(method="save",at=@At("HEAD"))
     private void electromagnetism$freezePhysics(CompoundTag tag,HolderLookup.Provider provider,CallbackInfoReturnable<CompoundTag> cir) {
-        ((com.electromagnetism.integration.cee.nativebridge.NativeSableTransfers)this).electromagnetism$completeTransfers();
-        ((com.electromagnetism.integration.cee.nativebridge.CeeSimulationAccess)
+        ((com.electromagnetism.integration.cee.world.NativeSableTransfers)this).electromagnetism$completeTransfers();
+        ((com.electromagnetism.integration.cee.CeeSimulationAccess)
                 com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData.load(level).ticker).electromagnetism$saveNative();
     }
     @Inject(method = "save", at = @At("RETURN"))
@@ -53,7 +53,7 @@ public abstract class NativeDevicePersistenceMixin {
             var device = devices.getDevice(DevicesSavedData.readBlockPos(envelope, "Pos"));
             if (device instanceof CeeDeviceIdentity identity)
                 identity.electromagnetism$restoreIdentity(saved);
-            if(device instanceof com.electromagnetism.integration.cee.nativebridge.NativeEnergyMeter meter)
+            if(device instanceof com.electromagnetism.integration.cee.NativeEnergyMeter meter)
                 meter.electromagnetism$validatePersistedCounter(envelope.getCompound("Data"));
         }
     }

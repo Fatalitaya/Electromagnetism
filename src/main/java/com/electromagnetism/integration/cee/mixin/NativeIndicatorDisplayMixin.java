@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeIndicatorDisplay;
+import com.electromagnetism.integration.cee.display.NativeIndicatorDisplay;
 import com.george_vi.electroenergetics.content.indicator_bulb.IndicatorBulbBlockEntity;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.core.HolderLookup;

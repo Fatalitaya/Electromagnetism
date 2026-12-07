@@ -1,7 +1,7 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CeeSimulationAccess;
-import com.electromagnetism.integration.cee.nativebridge.CeeInputInventory;
+import com.electromagnetism.integration.cee.CeeSimulationAccess;
+import com.electromagnetism.integration.cee.CeeInputInventory;
 import com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData;
 import com.electromagnetism.simulation.NativeSimulation;
 import com.electromagnetism.simulation.SimulationProtocol.Diagnostic;
@@ -23,10 +23,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class NativeSimulationTickerMixin implements CeeSimulationAccess {
     @Shadow @Final public InfrastructureSavedData sd;
     @Override public boolean electromagnetism$exchangeEnergy(java.util.UUID branch,double joules,double maximumJoules,boolean commit){return electromagnetism$world().exchangeEnergy(branch,joules,maximumJoules,commit);}
-    @Unique private com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld electromagnetism$world;
+    @Unique private com.electromagnetism.integration.cee.world.CeeNativeWorld electromagnetism$world;
     @Unique private String electromagnetism$reported;
-    @Unique private com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld electromagnetism$world() {
-        if(electromagnetism$world==null) electromagnetism$world=new com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld(sd);
+    @Unique private com.electromagnetism.integration.cee.world.CeeNativeWorld electromagnetism$world() {
+        if(electromagnetism$world==null) electromagnetism$world=new com.electromagnetism.integration.cee.world.CeeNativeWorld(sd);
         return electromagnetism$world;
     }
     @Override public com.electromagnetism.simulation.SimulationProtocol.PortId electromagnetism$terminal(com.george_vi.electroenergetics.foundation.nodes.InWorldNode node) {return electromagnetism$world().terminal(node);}

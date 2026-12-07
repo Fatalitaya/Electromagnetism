@@ -9,7 +9,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "native/crates/em-core/examples/fixtures"
+FIXTURES = ROOT / "native/crates/em-ffi/examples/fixtures"
 
 
 def replay(binary, capture, env, timeout):

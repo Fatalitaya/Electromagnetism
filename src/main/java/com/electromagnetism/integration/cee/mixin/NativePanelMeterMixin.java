@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeEnergyMeter;
+import com.electromagnetism.integration.cee.NativeEnergyMeter;
 import com.george_vi.electroenergetics.content.electrical_panel.attachments.BaseEnergyMeterAttachment;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;

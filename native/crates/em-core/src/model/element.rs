@@ -138,7 +138,35 @@ pub(crate) struct InternalState {
     pub reconstruct_always: bool,
 }
 
+pub(crate) struct PassiveStamp {
+    pub(crate) constraint: f64,
+    pub(crate) derivatives: [f64; 3],
+    pub(crate) charge: f64,
+    pub(crate) charge_derivatives: [f64; 3],
+    pub(crate) stored_joules: f64,
+    pub(crate) dissipated_watts: f64,
+}
+
 impl Element {
+    /// Scalar constitutive and storage row for an R, L or C. Converged
+    /// readings use the same law without assembling a local Jacobian.
+    pub(crate) fn passive_stamp(&self, volts: f64, amps: f64) -> Option<Result<PassiveStamp, Diagnostic>> {
+        let (constraint, derivatives, charge, charge_derivatives, stored_joules, dissipated_watts) = match *self {
+            Self::Resistor { ohms } => (volts - ohms * amps, [1.0, -1.0, -ohms], 0.0,
+                [0.0; 3], 0.0, ohms * amps * amps),
+            Self::Inductor { henries } => (volts, [1.0, -1.0, 0.0], -henries * amps,
+                [0.0, 0.0, -henries], 0.5 * henries * amps * amps, 0.0),
+            Self::Capacitor { farads } => (amps, [0.0, 0.0, 1.0], -farads * volts,
+                [-farads, farads, 0.0], 0.5 * farads * volts * volts, 0.0),
+            _ => return None,
+        };
+        Some(if [constraint, charge, stored_joules, dissipated_watts].iter().all(|x| x.is_finite()) {
+            Ok(PassiveStamp { constraint, derivatives, charge, charge_derivatives, stored_joules, dissipated_watts })
+        } else {
+            Err(rejected("Non-finite constitutive evaluation"))
+        })
+    }
+
     /// Union of static, storage, and initialization derivatives. Include
     /// coefficients that can vanish at a particular operating point.
     pub(crate) fn has_derivative(&self, row: usize, col: usize) -> bool {
@@ -1042,12 +1070,6 @@ impl DeviceModel for Element {
                 let ohms = station.resistance();
                 (voltage - ohms * current, [1.0,-1.0,-ohms], 0.0, ohms * current * current)
             }
-            Self::Resistor { ohms } => (
-                voltage - ohms * current,
-                [1.0, -1.0, -ohms],
-                0.0,
-                ohms * current * current,
-            ),
             Self::ShaftBoundary {
                 newton_metres_per_ampere: k,
                 radians_per_second: omega,
@@ -1099,26 +1121,11 @@ impl DeviceModel for Element {
                     voltage * conduction,
                 )
             }
-            Self::Capacitor { farads } => {
-                charge[2] = -farads * voltage;
-                charge_jacobian[6] = -farads;
-                charge_jacobian[7] = farads;
-                (
-                    current,
-                    [0.0, 0.0, 1.0],
-                    0.5 * farads * voltage * voltage,
-                    0.0,
-                )
-            }
-            Self::Inductor { henries } => {
-                charge[2] = -henries * current;
-                charge_jacobian[8] = -henries;
-                (
-                    voltage,
-                    [1.0, -1.0, 0.0],
-                    0.5 * henries * current * current,
-                    0.0,
-                )
+            Self::Resistor { .. } | Self::Capacitor { .. } | Self::Inductor { .. } => {
+                let stamp = self.passive_stamp(voltage, current).expect("linear passive element")?;
+                charge[2] = stamp.charge;
+                charge_jacobian[6..9].copy_from_slice(&stamp.charge_derivatives);
+                (stamp.constraint, stamp.derivatives, stamp.stored_joules, stamp.dissipated_watts)
             }
         };
         let residual = vec![current, -current, constraint];

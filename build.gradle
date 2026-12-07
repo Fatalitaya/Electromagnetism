@@ -76,7 +76,6 @@ dependencies {
     runtimeOnly "curse.maven:rhino-416294:8463898"
     runtimeOnly 'com.sighs.autojs:AutoJS-neoforge-1.21.1:1.0.1'
 
-    // Runtime dependencies for observing interactions with other mods.
     runtimeOnly "curse.maven:create-cyber-goggles-1233804:9986240"
     implementation "curse.maven:sable-1312371:9043865"
     runtimeOnly "curse.maven:create-aeronautics-676721:9711672"

@@ -25,7 +25,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import java.util.List;
 
 @Mixin(value = ElectricGaugeBlockEntity.class, remap = false)
-public abstract class ElectricGaugeRangeMixin implements com.electromagnetism.integration.cee.nativebridge.NativeGauge {
+public abstract class ElectricGaugeRangeMixin implements com.electromagnetism.integration.cee.display.NativeGauge {
     @Unique private GaugeModeBehaviour electromagnetism$mode;
     @Unique private Reading electromagnetism$lastReading;
     @Unique private RmsDisplayWindow.Sample electromagnetism$rms;

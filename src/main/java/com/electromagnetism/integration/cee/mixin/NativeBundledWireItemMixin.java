@@ -37,7 +37,7 @@ public abstract class NativeBundledWireItemMixin {
         if(!Double.isFinite(length) || length<=0 || length>CEEWireTypes.DUPLEX.get().getMaxLength())return;
         if(level instanceof ServerLevel server) {
             var sd=InfrastructureSavedData.load(server);
-            // Validate all endpoints before committing the world change.
+            // A missing terminal on either end would leave the cable only partly connected.
             for(int conductor=0;conductor<=2;conductor++) {
                 var first=BundledWireNodeConfigurator.getWireNodeFor(a.sourcePos(),selected.roll(),selected.flip(),conductor);
                 var second=BundledWireNodeConfigurator.getWireNodeFor(b.sourcePos(),state.getValue(BundledWireTerminationBlock.ROLL),state.getValue(BundledWireTerminationBlock.FLIP),conductor);

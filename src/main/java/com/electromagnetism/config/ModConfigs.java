@@ -8,10 +8,6 @@ import org.apache.commons.lang3.tuple.Pair;
 
 import java.util.function.Supplier;
 
-/**
- * Bind server parameters to Create's config specification for device registration and world
- * adapters.
- */
 public class ModConfigs {
     private static CServer server;
 
@@ -19,7 +15,6 @@ public class ModConfigs {
         return server;
     }
 
-    /** Build field definitions and the NeoForge specification with the same builder. */
     private static <T extends ConfigBase> T register(Supplier<T> factory) {
         Pair<T, ModConfigSpec> specPair = new ModConfigSpec.Builder().configure(builder -> {
             T config = factory.get();

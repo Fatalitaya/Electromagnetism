@@ -2,7 +2,7 @@ package com.electromagnetism.integration.cee.mixin;
 
 import com.simibubi.create.foundation.utility.CreateLang;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeSynchroscopeDisplay;
+import com.electromagnetism.integration.cee.display.NativeSynchroscopeDisplay;
 import com.george_vi.electroenergetics.content.synchroscope.SynchroscopeBlockEntity;
 import net.createmod.catnip.animation.LerpedFloat;
 import net.minecraft.core.HolderLookup;

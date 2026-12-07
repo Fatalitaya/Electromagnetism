@@ -1,10 +1,9 @@
 //! JNI batches use little-endian encoding. Decoding enforces length limits and consumes the entire
 //! request. Compatibility follows mod metadata.
-use crate::contract::{Advance, DeviceId, Id, PortId, Revision};
+use crate::contract::{Advance, DeviceId, Id, MAX_BRANCHES, PortId, Revision};
 
 pub const MAGIC: u32 = 0x424e4d45; // EMNB identifies a batch request.
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_BRANCHES: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct BranchInput {

@@ -470,7 +470,7 @@ impl TransientCircuit {
                 state.energy.dissipated_joules += h * p.dissipated_watts;
                 state.energy.stored_joules += p.stored_joules;
                 let work = match b.element {
-                    Element::Capacitor { farads } => Some(storage_work(farads, old.voltage, None, p.voltage)?),
+                    Element::Capacitor { farads } => Some(storage_work(farads, old.voltage, None, p.voltage, super::Collocation::Radau)?),
                     _ => None,
                 };
                 state.measurements.branches[i].integrate_stage(old, p, h, h, work)?;

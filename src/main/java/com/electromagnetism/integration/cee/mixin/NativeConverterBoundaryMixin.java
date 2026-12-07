@@ -1,5 +1,7 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.*;
+
+import com.electromagnetism.integration.cee.device.NativeConverterBoundary;
+import com.electromagnetism.integration.cee.device.NativeConverterEscrow;
 import com.george_vi.electroenergetics.content.converter.ConverterBlockEntity;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;

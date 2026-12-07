@@ -131,7 +131,7 @@ impl Sampler {
         }
     }
 
-    /// Append samples to history only after accepting the trajectory.
+    /// A rejected trial may cover the same sample times again, so only accepted samples enter history.
     pub fn commit_samples(&mut self, previous: &mut Self) {
         for (next, old) in self.channels.iter_mut().zip(&mut previous.channels) {
             std::mem::swap(&mut next.samples, &mut old.samples);
@@ -222,6 +222,7 @@ impl Sampler {
         start: f64,
         end: f64,
         points: [&DcOperatingPoint; 3],
+        rule: crate::solver::transient::Collocation,
     ) -> Result<f64, crate::solver::SolveError> {
         if self.channels.is_empty() {
             return Ok(0.0);
@@ -232,7 +233,7 @@ impl Sampler {
         for channel in &self.channels {
             let [old, stage, last] = points.map(|p| probe(&channel.channel, p));
             let (old, stage, last) = (old?, stage?, last?);
-            let curvature = 4.5 * ((last - old) / 3.0 - (stage - old));
+            let curvature = rule.curvature(old, stage, last);
             error = error.max(0.25 * curvature.abs() / (0.01 + 0.01 * last.abs().max(old.abs())));
             curves.push((old, last - old, curvature));
         }

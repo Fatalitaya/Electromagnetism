@@ -1,5 +1,5 @@
 package com.electromagnetism.content.instruments;
-import com.electromagnetism.integration.cee.nativebridge.NativeElectricalDevice;
+import com.electromagnetism.integration.cee.device.NativeElectricalDevice;
 import com.george_vi.electroenergetics.devices.device.*;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;

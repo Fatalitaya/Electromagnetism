@@ -9,12 +9,9 @@ use crate::solver::{
 };
 use std::sync::{Arc, Mutex};
 
-const BUTCHER: [[f64; 2]; 2] = [[5.0 / 12.0, -1.0 / 12.0], [0.75, 0.25]];
+mod windings;
 
-struct Transition {
-    symbolic: Symbolic,
-    matrix: PreparedMatrix,
-}
+const BUTCHER: [[f64; 2]; 2] = [[5.0 / 12.0, -1.0 / 12.0], [0.75, 0.25]];
 
 // Compile each possible coefficient into its row and column once. Multiple
 // devices contributing to one slot retain their original addition order.
@@ -54,11 +51,14 @@ fn compile_stages(size: usize, stamps: Vec<(usize, usize, f64, f64)>,
 
 pub(crate) struct Plan {
     stage_terms: Vec<StageTerm>,
+    static_terms: Vec<(usize, usize, f64)>,
     storage_terms: Vec<(usize, usize, f64)>,
     size: usize,
+    symbolic: Symbolic,
+    winding_equations: Option<windings::Equations>,
     source_rows: Vec<(usize, usize, f64)>,
     segment_currents: Vec<Option<usize>>,
-    windows: Mutex<Vec<(u64, Arc<Transition>)>>,
+    windows: Mutex<Vec<(u64, Arc<PreparedMatrix>)>>,
 }
 
 impl TransientCircuit {
@@ -68,13 +68,19 @@ impl TransientCircuit {
         }
         let ports = self.layout.series.as_ref().filter(|p| p.reduces_linear_stages());
         let coordinates = ports.map_or(&self.layout.coordinates, |p| &p.coordinates);
-        let supported = coordinates.size <= 128
+        let winding_network = self.branches.iter().any(|b| matches!(b.element, Element::FieldShaft { .. }))
+            && !self.branches.iter().any(|b| matches!(b.element, Element::Capacitor { .. } | Element::Inductor { .. }));
+        let shunts = ports.filter(|_| winding_network).map_or(&[][..], |p| p.shunts.as_slice());
+        let size = coordinates.size + shunts.len();
+        let max_size = if winding_network { crate::solver::sparse::BITSET_MAX_ROWS / 2 } else { 128 };
+        let supported = size <= max_size
             && self.branches.iter().all(|b| {
                 matches!(
                     b.element,
                     Element::Resistor { .. }
                         | Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
                         | Element::AcShaft { .. } | Element::ShaftBoundary { .. }
+                        | Element::FieldShaft { .. }
                         | Element::Capacitor { .. }
                         | Element::Inductor { .. }
                         | Element::Windings(_)
@@ -133,13 +139,26 @@ impl TransientCircuit {
                         continue;
                     }
                     if let Element::Resistor { ohms } = b.element && map[2].is_none() {
-                        for (r, row_sign) in map[..2].iter().zip([1.0, -1.0]) {
-                            for (c, col_sign) in map[..2].iter().zip([1.0, -1.0]) {
-                                if let (Some(r), Some(c)) = (r, c) {
-                                    stamps.push((*r, *c, row_sign * col_sign / ohms, 0.0));
+                        if !winding_network {
+                            for (r, row_sign) in map[..2].iter().zip([1.0, -1.0]) {
+                                for (c, col_sign) in map[..2].iter().zip([1.0, -1.0]) {
+                                    if let (Some(r), Some(c)) = (r, c) {
+                                        stamps.push((*r, *c, row_sign * col_sign / ohms, 0.0));
+                                    }
                                 }
                             }
+                            continue;
                         }
+                        // Retain the shunt current in the stage equations. Recovering it
+                        // as a difference of nearby rail potentials amplifies roundoff by 1/R.
+                        let current = coordinates.size + shunts.binary_search(&i).unwrap();
+                        for (&node, sign) in map[..2].iter().zip([1.0, -1.0]) {
+                            if let Some(row) = node {
+                                stamps.push((row, current, sign, 0.0));
+                                stamps.push((current, row, sign, 0.0));
+                            }
+                        }
+                        stamps.push((current, current, -ohms, 0.0));
                         continue;
                     }
                     let mut e = b.element.evaluate(&vec![0.0; map.len()], 0.0)?;
@@ -160,13 +179,28 @@ impl TransientCircuit {
                         }
                     }
                 }
+                let static_terms = stamps.iter().filter(|term| term.2 != 0.0)
+                    .map(|&(row, col, g, _)| (row, col, g)).collect();
+                let storage_terms = stamps.iter().filter(|term| term.3 != 0.0)
+                    .map(|&(row, col, _, q)| (row, col, q)).collect();
+                let stage_terms = compile_stages(size, stamps, inverse_farads);
+                let mut pattern = Matrix::new(2 * size)?;
+                for slot in stage_terms.chunk_by(|a, b| a.row == b.row && a.col == b.col) {
+                    pattern.append(slot[0].row, slot[0].col, 1.0)?;
+                }
+                let winding_equations = if winding_network {
+                    Some(windings::Equations::compile(self)?)
+                } else { None };
                 CACHE.publish(
                     key,
                     Plan {
-                        storage_terms: stamps.iter().filter(|term| term.3 != 0.0)
-                            .map(|&(row, col, _, q)| (row, col, q)).collect(),
-                        stage_terms: compile_stages(coordinates.size, stamps, inverse_farads),
-                        size:coordinates.size,source_rows,
+                        storage_terms,
+                        static_terms,
+                        stage_terms,
+                        size,
+                        symbolic: pattern.analyze()?,
+                        winding_equations,
+                        source_rows,
                         segment_currents,
                         windows: Default::default(),
                     },
@@ -181,9 +215,11 @@ impl TransientCircuit {
 }
 
 impl Plan {
-    async fn transition(&self, h: f64) -> Result<Arc<Transition>, SolveError> {
+    pub(super) fn supports_winding_forcing(&self) -> bool { self.winding_equations.is_some() }
+
+    async fn transition(&self, h: f64) -> Result<Arc<PreparedMatrix>, SolveError> {
         let key = h.to_bits();
-        let lookup = |windows: &Vec<(u64, Arc<Transition>)>| {
+        let lookup = |windows: &Vec<(u64, Arc<PreparedMatrix>)>| {
             windows
                 .iter()
                 .find(|entry| entry.0 == key)
@@ -201,8 +237,7 @@ impl Plan {
             }).sum();
             matrix.append(slot[0].row, slot[0].col, coefficient)?;
         }
-        let symbolic = matrix.analyze()?;
-        let matrix = PreparedMatrix::new(matrix, &symbolic).await?;
+        let matrix = PreparedMatrix::new(matrix, &self.symbolic).await?;
         let mut windows = self.windows.lock().unwrap();
         if let Some(hit) = lookup(&windows) {
             return Ok(hit);
@@ -210,7 +245,7 @@ impl Plan {
         if windows.len() >= 4 {
             windows.remove(0);
         }
-        let transition = Arc::new(Transition { symbolic, matrix });
+        let transition = Arc::new(matrix);
         windows.push((key, transition.clone()));
         Ok(transition)
     }
@@ -221,14 +256,15 @@ impl Plan {
         seed: &AcceptedState,
         h: f64,
         phases: &[Phases; 2],
-    ) -> Result<Vec<f64>, SolveError> {
+        forcing: Option<&[[[f64; 2]; 2]]>,
+    ) -> Result<(Vec<f64>, Option<bool>), SolveError> {
         let n = self.size;
         let mut initial = vec![0.0; n];
         let ports = c.layout.series.as_ref().filter(|p| p.reduces_linear_stages());
         let coordinates = ports.map_or(&c.layout.coordinates, |p| &p.coordinates);
         let mut rhs=vec![0.0;2*n];
         let mut source_volts = Vec::new();
-        if ports.is_some() && !self.source_rows.is_empty() {
+        if (ports.is_some() || self.supports_winding_forcing()) && !self.source_rows.is_empty() {
             source_volts.resize(c.branches.len(), [0.0; 2]);
         }
         for &(row, i, sign) in &self.source_rows {
@@ -253,6 +289,13 @@ impl Plan {
             .zip(&seed.operating_point.branches)
             .enumerate()
         {
+            if let Some(forcing) = forcing && matches!(c.branches[i].element, Element::Windings(_)) {
+                for s in 0..2 {
+                    for (winding, local) in [2, 4].into_iter().enumerate() {
+                        rhs[s * n + map[local].unwrap()] -= forcing[i][s][winding];
+                    }
+                }
+            }
             if let Some((p, j)) = ports.and_then(|p| p.path_for[i].map(|j| (p, j))) {
                 let path = &p.paths[j];
                 let r = map[2].unwrap();
@@ -271,27 +314,66 @@ impl Plan {
                             };
                     }
                 }
-                continue;
             }
-            for (row, &value) in map.iter().zip(&point.local_values) {
-                if let Some(r) = row {
-                    initial[*r] = value;
+            // A projected sense current can have the opposite orientation to its
+            // winding current. Read accepted history from original coordinates.
+            for (&row, &value) in c.layout.mappings[i].iter().zip(&point.local_values) {
+                if let Some(full) = row {
+                    let compact = ports.map_or(Some(full), |p| p.rows[full]);
+                    if let Some(r) = compact && ports.is_none_or(|p| p.kept[r] == full) {
+                        initial[r] = value;
+                    }
                 }
             }
         }
-        let mut charge = vec![0.0; n];
-        for &(r, col, q) in &self.storage_terms {
-            charge[r] += q * initial[col];
-        }
-        for (stage, weights) in super::radau::INVERSE.iter().enumerate() {
-            for (r, q) in charge.iter().enumerate() {
-                rhs[stage * n + r] += weights.iter().sum::<f64>() * q / h;
+        if self.supports_winding_forcing() {
+            if let Some(ports) = ports {
+                for (j, &i) in ports.shunts.iter().enumerate() {
+                    initial[coordinates.size + j] = seed.operating_point.branches[i].current;
+                }
+            }
+            // Solve for stage increments. Q*x_old / h would swamp a small
+            // winding voltage when an edited network requires a very short step.
+            let mut applied = vec![0.0; n];
+            for &(r, col, g) in &self.static_terms {
+                applied[r] += g * initial[col];
+            }
+            for stage in rhs.chunks_exact_mut(n) {
+                for (b, gx) in stage.iter_mut().zip(&applied) { *b -= gx; }
+            }
+        } else {
+            let mut charge = vec![0.0; n];
+            for &(r, col, q) in &self.storage_terms {
+                charge[r] += q * initial[col];
+            }
+            for (stage, weights) in super::radau::INVERSE.iter().enumerate() {
+                for (r, q) in charge.iter().enumerate() {
+                    rhs[stage * n + r] += weights.iter().sum::<f64>() * q / h;
+                }
             }
         }
         let transition = self.transition(h).await?;
-        let x = transition.matrix.solve(&rhs, &transition.symbolic).await?;
+        let mut x = transition.solve(&rhs, &self.symbolic).await?;
+        let mut flux = Vec::new();
+        if self.supports_winding_forcing() {
+            flux.resize(c.branches.len(), [[0.0; 2]; 2]);
+            for (i, branch) in c.branches.iter().enumerate() {
+                if let Element::Windings(m) = branch.element {
+                    let map = &coordinates.mappings[i];
+                    for (s, stage) in x.chunks_exact(n).enumerate() {
+                        let (a, b) = m.fluxes(stage[map[2].unwrap()], stage[map[4].unwrap()]);
+                        flux[i][s] = [-a, -b];
+                    }
+                }
+            }
+            for stage in x.chunks_exact_mut(n) {
+                for (value, old) in stage.iter_mut().zip(&initial) { *value += old; }
+            }
+        }
         let Some(ports) = ports else {
-            return Ok(x);
+            let verified = self.winding_equations.as_ref().map(|equations|
+                equations.balanced(&x, h, &source_volts, &[], &flux, forcing));
+            return Ok((x, verified));
         };
         let mut full = Vec::with_capacity(c.layout.size * 2);
         for s in 0..2 {
@@ -334,15 +416,29 @@ impl Plan {
                 })
                 .await
                 .ok_or_else(|| rejected("Series voltage recovery lost precision"))?;
-            ports.restore_shunts(&c.layout.mappings, &mut recovered, |i, volts| {
-                let Element::Resistor { ohms } = c.branches[i].element else {
-                    unreachable!("linear storage shunts are resistors")
-                };
-                volts / ohms
-            });
+            if self.supports_winding_forcing() {
+                for (j, &i) in ports.shunts.iter().enumerate() {
+                    recovered[c.layout.mappings[i][2].unwrap()] = stage[coordinates.size + j];
+                }
+            } else {
+                ports.restore_shunts(&c.layout.mappings, &mut recovered, |i, volts| {
+                    let Element::Resistor { ohms } = c.branches[i].element else {
+                        unreachable!("linear storage shunts are resistors")
+                    };
+                    volts / ohms
+                });
+            }
             full.extend(recovered);
         }
-        if !ports.thermal.is_empty() { c.recover_stage_heat(seed, h, &mut full)?; }
-        Ok(full)
+        let mut heat = Vec::new();
+        if !ports.thermal.is_empty() && self.supports_winding_forcing() {
+            heat.resize(c.branches.len(), [0.0; 2]);
+            c.recover_stage_heat_into(seed, h, &mut full, |i, rise| heat[i] = rise)?;
+        } else if !ports.thermal.is_empty() {
+            c.recover_stage_heat(seed, h, &mut full)?;
+        }
+        let verified = self.winding_equations.as_ref().map(|equations|
+            equations.balanced(&full, h, &source_volts, &heat, &flux, forcing));
+        Ok((full, verified))
     }
 }

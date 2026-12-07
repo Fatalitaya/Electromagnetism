@@ -597,19 +597,18 @@ impl Binding {
                 }
                 drop(_iteration);
                 let times = [old.time_seconds + h / 3.0, end];
-                if self.loaded()
-                    && (!balanced
-                        || !c
-                            .verify_stage_residual(
-                                old,
-                                [&stage_values[0], &stage_values[1]],
-                                times,
-                                phases,
-                                h,
-                                1.0,
-                            )
-                            .await
-                            .ok()?)
+                if !balanced
+                    || !c
+                        .verify_stage_residual(
+                            old,
+                            [&stage_values[0], &stage_values[1]],
+                            times,
+                            phases,
+                            h,
+                            1.0,
+                        )
+                        .await
+                        .ok()?
                 {
                     // Reconstructing high-gain junctions from node voltages can lose
                     // digits. Correct the recovered points against the original MNA.

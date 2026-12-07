@@ -81,7 +81,6 @@ public class ModDeviceTypes {
                     ElectromagnetismMod.rl("npn_transistor"),
                     (type, level, pos, sd) -> new com.electromagnetism.content.electronics.bjt.TransistorDevice(level, pos, sd, type)));
 
-    /** The PNP factory sets polarity on the shared device implementation. */
     public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<com.electromagnetism.content.electronics.bjt.TransistorDevice>> PNP_TRANSISTOR =
             DEVICES.register("pnp_transistor", () -> new SimulatedDeviceType<>(
                     ElectromagnetismMod.rl("pnp_transistor"),
@@ -97,7 +96,6 @@ public class ModDeviceTypes {
                     ElectromagnetismMod.rl("n_mosfet"),
                     (type, level, pos, sd) -> new com.electromagnetism.content.electronics.mosfet.MosfetDevice(level, pos, sd, type)));
 
-    /** The P-channel factory sets the channel flag explicitly. */
     public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<com.electromagnetism.content.electronics.mosfet.MosfetDevice>> P_MOSFET =
             DEVICES.register("p_mosfet", () -> new SimulatedDeviceType<>(
                     ElectromagnetismMod.rl("p_mosfet"),

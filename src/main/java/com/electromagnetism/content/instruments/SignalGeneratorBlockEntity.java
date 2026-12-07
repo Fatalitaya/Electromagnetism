@@ -21,7 +21,7 @@ public class SignalGeneratorBlockEntity extends InstrumentBlockEntity {
             case 7 -> new SignalGenerator(s.wave(),s.frequency(),s.amplitude(),s.offset(),!s.enabled());
             default -> s;
         };
-        if (!settings.equals(s)) com.electromagnetism.integration.cee.nativebridge.CircuitChanges.settingsChanged(level,worldPosition);
+        if (!settings.equals(s)) com.electromagnetism.integration.cee.world.CircuitChanges.settingsChanged(level,worldPosition);
         notifyUpdate();
     }
     @Override protected void write(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket) {
@@ -36,6 +36,6 @@ public class SignalGeneratorBlockEntity extends InstrumentBlockEntity {
         settings=new SignalGenerator(SignalGenerator.Wave.values()[Math.clamp(wave,0,3)],
                 tag.contains("Frequency")?tag.getDouble("Frequency"):2,
                 tag.contains("Amplitude")?tag.getDouble("Amplitude"):1,tag.getDouble("Offset"),tag.getBoolean("Enabled"));
-        if (!settings.equals(previous)) com.electromagnetism.integration.cee.nativebridge.CircuitChanges.settingsChanged(level,worldPosition);
+        if (!settings.equals(previous)) com.electromagnetism.integration.cee.world.CircuitChanges.settingsChanged(level,worldPosition);
     }
 }

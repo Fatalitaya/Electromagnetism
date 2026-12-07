@@ -96,16 +96,6 @@ final class WorldInputHistory {
         return installed;
     }
 
-    SimulationCoordinator.Frame restoreTickBoundary(NativeWireCodec.Reader r,Revision revision,double clock) {
-        var frame=r.count(1)==0?null:decodeFrame(r.blob());
-        var effects=r.count(1)==0?null:NativeWireCodec.savedObservations(new NativeWireCodec.Reader(r.blob()));
-        if(effects!=null && (frame==null || !effects.accepted().revision().equals(revision) || effects.accepted().end()!=clock))
-            throw new IllegalArgumentException("Pending effects differ from saved physical state");
-        awaitingEffects=effects;
-        target=clock;
-        return frame;
-    }
-
     byte[] save(SimulationCoordinator.Frame installed) {
         var w=new NativeWireCodec.Writer(CHECKPOINT_BYTES);
         w.number(target).number(excludedSeconds).number(missingStart).number(missingEnd).string(pause);
@@ -179,7 +169,7 @@ final class WorldInputHistory {
         var branches=new ArrayList<Branch>();int branchHeader=r.integer();
         boolean audioWindows=branchHeader<0;
         count=audioWindows ? ~branchHeader : branchHeader;
-        if (count>4096) throw new IllegalArgumentException("Historical branch limit exceeded");
+        if (count>MAX_BRANCHES) throw new IllegalArgumentException("Historical branch limit exceeded");
         for(int n=0;n<count;n++) {
             var id=r.uuid(); var positive=r.port(); var negative=r.port(); var model=r.string();
             var parameters=parameters(r); var extra=ports(r);

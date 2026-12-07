@@ -4,8 +4,10 @@ use crate::solver::{SolveError, cooperative::checkpoint};
 
 #[derive(Clone, Copy)]
 pub(crate) enum RetryBoundary {
+    CollocationError,
     ProtectionPrefix(f64),
     SmoothRectifier(f64),
+    StorageExtremum(f64),
 }
 
 fn interpolate_smooth_crossings() -> bool {
@@ -30,7 +32,7 @@ impl GameStepPolicy {
     }
 
     pub(crate) fn retry_end(&mut self, anchor: f64, end: f64, result: Result<&Trial, &SolveError>) -> Option<f64> {
-        super::super::progress::rejection(if self.backward_euler() { "backward Euler" } else { "Radau" },
+        super::super::progress::rejection(if self.backward_euler() { "backward Euler" } else { "adaptive collocation" },
             anchor, end, result);
         if let Self::BackwardEuler { retry_end } = *self {
             // Resume collocation once the BE controller can grow its step (0.9 / sqrt(error) > 1),
@@ -41,10 +43,22 @@ impl GameStepPolicy {
             }
             return None;
         }
+        let previous = match *self {
+            Self::FirstRejection { anchor: start, end } if start == anchor => Some(end),
+            _ => None,
+        };
         if let Ok(trial) = result && trial.error > 1.0 && let Some(boundary) = trial.retry_boundary {
+            // First try the ordinary adaptive controller. On a repeated rejection
+            // the stored-energy extremum separates returned and absorbed work.
+            if matches!(boundary, RetryBoundary::StorageExtremum(_)) && previous.is_none() {
+                *self = Self::FirstRejection { anchor, end };
+                return None;
+            }
             *self = Self::Radau;
             let split = match boundary {
-                RetryBoundary::ProtectionPrefix(time) | RetryBoundary::SmoothRectifier(time) => time,
+                RetryBoundary::CollocationError => return None,
+                RetryBoundary::ProtectionPrefix(time) | RetryBoundary::SmoothRectifier(time)
+                    | RetryBoundary::StorageExtremum(time) => time,
             };
             if split > anchor && split < end {
                 if matches!(boundary, RetryBoundary::SmoothRectifier(_)) {
@@ -54,10 +68,6 @@ impl GameStepPolicy {
             }
             return None;
         }
-        let previous = match *self {
-            Self::FirstRejection { anchor: start, end } if start == anchor => Some(end),
-            _ => None,
-        };
         match result {
             Err(SolveError::RadauNewton(_)) => {}
             Ok(trial) if trial.game_stage && trial.error > 1.0 => {
@@ -77,8 +87,12 @@ impl GameStepPolicy {
     }
 }
 
-fn dense_bounds(v: f64, u: f64, w: f64) -> (f64, f64) {
-    let quadratic = 4.5 * ((w - v) / 3.0 - (u - v));
+pub(super) fn dense_bounds(v: f64, u: f64, w: f64) -> (f64, f64) {
+    dense_bounds_with(Collocation::Radau, v, u, w)
+}
+
+fn dense_bounds_with(rule: Collocation, v: f64, u: f64, w: f64) -> (f64, f64) {
+    let quadratic = rule.curvature(v, u, w);
     let linear = w - v - quadratic;
     let vertex = -0.5 * linear / quadratic;
     let mut low = v.min(u).min(w);
@@ -93,7 +107,7 @@ fn dense_bounds(v: f64, u: f64, w: f64) -> (f64, f64) {
 
 impl TransientCircuit {
     pub(crate) fn supports_game_stage(&self) -> bool {
-        self.layout.size <= 4 * em_protocol::wire::MAX_BRANCHES
+        self.layout.size <= 4 * em_protocol::contract::MAX_BRANCHES
             && self.branches.iter().all(|b| {
                 !matches!(
                     b.element,
@@ -148,7 +162,7 @@ impl TransientCircuit {
                 let error = (value - reference).abs() / tolerance;
                 if error > second.error {
                     second.error = error;
-                    super::super::progress::physical_error("Radau endpoints", start, end-start,
+                    super::super::progress::physical_error("collocation endpoints", start, end-start,
                         Some(point.id), quantity, error, Some((value-reference, tolerance, point.voltage, point.current)));
                 }
             }
@@ -164,7 +178,7 @@ impl TransientCircuit {
                 let ratio = difference / allowance;
                 if ratio > second.error {
                     second.error = ratio;
-                    super::super::progress::physical_error("Radau half steps", start, end - start,
+                    super::super::progress::physical_error("collocation half steps", start, end - start,
                         Some(branch.id), quantity, ratio, Some((a - b, allowance, a, b)));
                 }
             };
@@ -197,7 +211,7 @@ impl TransientCircuit {
                 if error > second.error {
                     second.error = error;
                     let quantity = ["absorbed work (J)", "returned work (J)", "dissipation (J)", "torque impulse (N m s)"][slot];
-                    super::super::progress::physical_error("Radau half steps", start, end - start,
+                    super::super::progress::physical_error("collocation half steps", start, end - start,
                         Some(self.branches[i].id), quantity, error, Some((a - b, allowance, a, b)));
                 }
                 credit.work[slot] = (allowance - difference).max(0.0);
@@ -212,7 +226,7 @@ impl TransientCircuit {
                 if error > second.error {
                     second.error = error;
                     let quantity = ["window voltage moments", "window current moments"][channel];
-                    super::super::progress::physical_error("Radau half steps", start, end - start,
+                    super::super::progress::physical_error("collocation half steps", start, end - start,
                         Some(self.branches[i].id), quantity, error, None);
                 }
             }
@@ -229,6 +243,18 @@ impl TransientCircuit {
     async fn collocation_trial(&self, end: f64, accuracy: Accuracy) -> Result<Trial, SolveError> {
         let start = self.accepted.time_seconds;
         let h = end - start;
+        if !cfg!(feature = "bdf-window-observations") && self.use_lobatto(h) {
+            let phases = [self.phases_after(&self.accepted,h*0.5).await?, self.phases_after(&self.accepted,h).await?];
+            let times = [start+h*0.5,end];
+            if start < times[0] && times[0] < end {
+                let result = self.lobatto_stages(&self.accepted,h,times,&phases).await;
+                match result {
+                    Ok(points) => return self.finish_game_stage(end,accuracy,points,phases,true,Collocation::Lobatto).await,
+                    Err(error) if error.retryable() => {},
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         let stage_time = start + h / 3.0;
         if stage_time <= start || stage_time >= end {
             return Err(SolveError::Subdivide(rejected("Unrepresentable game stage")));
@@ -242,7 +268,7 @@ impl TransientCircuit {
             return self.bdf_trial([stage_time, end], phases, accuracy).await;
         }
         let points = self.full_radau_stages(&self.accepted, h, [stage_time, end], &phases).await?;
-        self.finish_game_stage(end, accuracy, points, phases, true).await
+        self.finish_game_stage(end, accuracy, points, phases, true, Collocation::Radau).await
     }
 
     // A gigaohm meter return can discharge a winding in picoseconds. Keep the
@@ -315,6 +341,7 @@ impl TransientCircuit {
         points: [dc::DcOperatingPoint; 2],
         phases: [Phases; 2],
         radau: bool,
+        rule: Collocation,
     ) -> Result<Trial, SolveError> {
         let start = self.accepted.time_seconds;
         let h = end - start;
@@ -330,7 +357,27 @@ impl TransientCircuit {
         let mut error = 0.0_f64;
         // Compare collocation quadrature with the embedded endpoint trapezoid.
         let mut limiter = (None, "none");
+        let mut storage_retry = None;
         let mut physical = None;
+        let mut oscillatory = false;
+        if radau {
+            for mode in &self.layout.chokes.modes {
+                if !self.underdamped_choke(mode) { continue; }
+                oscillatory = true;
+                let i = mode.inductor;
+                let old = self.accepted.operating_point.branches[i].voltage;
+                let last = b.branches[i].voltage;
+                if let Some((defect,allowance)) = self.choke_propagation_error(mode, rule, h,
+                    [old, a.branches[i].voltage, last]) {
+                    let score = defect / allowance;
+                    if score > error {
+                        error = score;
+                        limiter = (Some(self.branches[i].id),"oscillatory voltage (V)");
+                        physical = Some((defect,allowance,old,last));
+                    }
+                }
+            }
+        }
         for (i, branch) in self.branches.iter().enumerate() {
             checkpoint().await;
             let old = &self.accepted.operating_point.branches[i];
@@ -342,11 +389,12 @@ impl TransientCircuit {
                     limiter = (Some(branch.id), quantity);
                     physical = Some((low - high, floor + relative*high.abs(), old.voltage, old.current));
                 }
+                score
             };
             let first = &a.branches[i];
             let last = &b.branches[i];
             let peak = |v, u, w| {
-                let (min, max) = dense_bounds(v, u, w);
+                let (min, max) = dense_bounds_with(rule, v, u, w);
                 min.abs().max(max.abs())
             };
             peaks.push((
@@ -373,7 +421,7 @@ impl TransientCircuit {
             ].into_iter().enumerate() {
                 #[cfg(feature = "window-observations")]
                 {
-                    let (estimates, square) = credit.moments[_channel].advance(h, credit.seconds, [v, u, w], floor, moment_relative);
+                    let (estimates, square) = credit.moments[_channel].advance(h, credit.seconds, [v, u, w], floor, moment_relative, rule);
                     square_seconds[_channel] = square;
                     for (quantity, (defect, remaining)) in [mean, rms].into_iter().zip(estimates) {
                         if remaining < 0.0 || !remaining.is_finite() {
@@ -385,9 +433,9 @@ impl TransientCircuit {
                 }
                 #[cfg(not(feature = "window-observations"))]
                 {
-                    compare(mean, 0.5 * (v + w), 0.25 * (3.0 * u + w), floor, moment_relative);
+                    compare(mean, 0.5 * (v + w), rule.mean(v,u,w), floor, moment_relative);
                     compare(rms, ((v*v + v*w + w*w) / 3.0).sqrt(),
-                        (0.25 * (3.0*u*u + w*w)).sqrt(), floor, moment_relative);
+                        (rule.mean(v*v,u*u,w*w)).sqrt(), floor, moment_relative);
                 }
                 compare(crest, v.abs().max(w.abs()), peak(v, u, w), floor, peak_relative);
             }
@@ -404,11 +452,12 @@ impl TransientCircuit {
                 // through subsequent accepted intervals.
                 let allowance = credit.work[slot] + 0.03 * magnitude
                     + absolute_share * absolute_floor;
-                compare(quantity, defect, 0.0, allowance.max(f64::MIN_POSITIVE), 0.0);
+                let score = compare(quantity, defect, 0.0, allowance.max(f64::MIN_POSITIVE), 0.0);
                 credit.work[slot] = (allowance - defect).max(0.0);
+                score
             };
             let quadrature = |v: f64, u: f64, w: f64| (
-                h * 0.5 * (v + w), h * 0.25 * (3.0 * u + w), h * 0.25 * (3.0 * u.abs() + w.abs())
+                h * 0.5 * (v + w), h * rule.mean(v,u,w), h * rule.mean(v.abs(),u.abs(),w.abs())
             );
             let storage = match branch.element {
                 Element::Capacitor { farads } => Some((farads, old.voltage, first.voltage, last.voltage)),
@@ -416,10 +465,15 @@ impl TransientCircuit {
                 _ => None,
             };
             if let Some((scale, start, stage, end)) = storage {
-                let linear = storage_work(scale, start, None, end)?;
-                let dense = storage_work(scale, start, Some(stage), end)?;
-                integral(0, "absorbed work (J)", linear.0, dense.0, dense.0, accuracy.energy);
-                integral(1, "returned work (J)", linear.1, dense.1, dense.1, accuracy.energy);
+                let linear = storage_work(scale, start, None, end, rule)?;
+                let dense = storage_work(scale, start, Some(stage), end, rule)?;
+                let absorbed = integral(0, "absorbed work (J)", linear.0, dense.0, dense.0, accuracy.energy);
+                let returned = integral(1, "returned work (J)", linear.1, dense.1, dense.1, accuracy.energy);
+                let score = absorbed.max(returned);
+                if score > 1.0 && storage_retry.is_none_or(|(old, _)| score > old)
+                    && let Some((fraction, _)) = storage_extremum(start, stage, end, rule) {
+                    storage_retry = Some((score, fraction));
+                }
             } else {
                 for (slot, sign, quantity) in [(0, 1.0, "absorbed work (J)"), (1, -1.0, "returned work (J)")] {
                     let [v,u,w] = [old,first,last].map(|p| (sign * p.observed_watts).max(0.0));
@@ -497,7 +551,7 @@ impl TransientCircuit {
                 if let Some(trip)=m.trip_kelvin {
                     let limit=trip-m.ambient_kelvin;
                     let closest=[old,first,last].iter().map(|p|(limit-p.local_values[row]).abs()).fold(f64::INFINITY,f64::min);
-                    let curvature=(first.local_values[row]-old.local_values[row])-rise/3.0;
+                    let curvature=(first.local_values[row]-old.local_values[row])-rise*rule.node();
                     compare("temperature (K)", 0.0,curvature,accuracy.energy/m.heat_capacity_joules_per_kelvin + 0.01*closest,0.0);
                 }
             }
@@ -518,7 +572,7 @@ impl TransientCircuit {
             }
             if let Element::Regulator(m)=branch.element {
                 let row=branch.element.detector_row().unwrap();
-                let predicted=old.local_values[row]+(last.local_values[row]-old.local_values[row])/3.0;
+                let predicted=old.local_values[row]+(last.local_values[row]-old.local_values[row])*rule.node();
                 compare("gain", m.gain(predicted).0,m.gain(first.local_values[row]).0,accuracy.relative,0.01);
             }
             if let Element::Arc(gap) = branch.element
@@ -530,8 +584,8 @@ impl TransientCircuit {
                     first.local_values[3],
                     last.local_values[3],
                 ];
-                let (vmin, vmax) = dense_bounds(v0, v1, v2);
-                let (tmin, tmax) = dense_bounds(t0, t1, t2);
+                let (vmin, vmax) = dense_bounds_with(rule, v0, v1, v2);
+                let (tmin, tmax) = dense_bounds_with(rule, t0, t1, t2);
                 let min_abs = if vmin <= 0.0 && vmax >= 0.0 {
                     0.0
                 } else {
@@ -570,7 +624,7 @@ impl TransientCircuit {
                 }),
             };
             if let Some(([v, u, w], threshold, dropout)) = protected {
-                let (low, high) = dense_bounds(v, u, w);
+                let (low, high) = dense_bounds_with(rule, v, u, w);
                 let crossed = if dropout {
                     low <= threshold && high >= -threshold
                 } else if matches!(branch.element, Element::Relay { .. }) {
@@ -589,7 +643,7 @@ impl TransientCircuit {
         }
         let mut sampler = self.accepted.sampler.candidate();
         let wave_error = sampler
-            .collocation_interval(start, end, [&self.accepted.operating_point, &a, &b])
+            .collocation_interval(start, end, [&self.accepted.operating_point, &a, &b],rule)
             .await?;
         // Both parts of the continuous junction law meet with the same current and
         // conductance. Only the comparison replay needs the old interpolation rule.
@@ -606,7 +660,7 @@ impl TransientCircuit {
                 let stage = a.branches[i].voltage;
                 let last = b.branches[i].voltage;
                 for (kind, boundary) in [("polarity", 0.0), ("breakdown", -(model.knee_volts + 0.04))] {
-                    for (left, right, v0, v1) in [(0.0, 1.0/3.0, old, stage), (1.0/3.0, 1.0, stage, last)] {
+                    for (left, right, v0, v1) in [(0.0, rule.node(), old, stage), (rule.node(), 1.0, stage, last)] {
                         let fraction = (boundary - v0) / (v1 - v0);
                         if (0.0..1.0).contains(&fraction) {
                             let offset = h * (left + (right - left) * fraction);
@@ -624,7 +678,7 @@ impl TransientCircuit {
         }
         let [pa, pb] = phases;
         let (_, mut point) = self
-            .settle_radau(&self.accepted, end, h, a, b, pa, pb, None, true, radau)
+            .settle_radau(&self.accepted, end, h, a, b, pa, pb, None, true, radau, rule)
             .await?;
         let old = self.accepted.energy;
         let mut new = point.energy;
@@ -636,14 +690,9 @@ impl TransientCircuit {
         }
         let work = new.source_supplied_joules + new.source_absorbed_joules + new.dissipated_joules;
         let defect = new.balance_residual_joules().abs();
-        point.energy = EnergyLedger {
-            stored_joules: new.stored_joules,
-            source_supplied_joules: old.source_supplied_joules + new.source_supplied_joules,
-            source_absorbed_joules: old.source_absorbed_joules + new.source_absorbed_joules,
-            dissipated_joules: old.dissipated_joules + new.dissipated_joules,
-            numerical_damping_joules: old.numerical_damping_joules + new.numerical_damping_joules,
-            ..old
-        };
+        point.energy = old;
+        point.energy.stored_joules = new.stored_joules;
+        budget.work_roundoff.add_transfers(&mut point.energy, &new);
         if !point.energy.is_finite() {
             return Err(rejected("Non-finite accepted energy total").into());
         }
@@ -667,10 +716,20 @@ impl TransientCircuit {
         let energy_error = defect / (accuracy.energy + 0.01 * work);
         if wave_error > error { error = wave_error; limiter = (None, "waveform"); physical = None; }
         if energy_error > error { error = energy_error; limiter = (None, "energy (J)"); physical = None; }
-        super::super::progress::physical_error(if radau { "Radau collocation" } else { "BDF observations" }, start, h, limiter.0, limiter.1, error, physical);
+        super::super::progress::physical_error(if rule == Collocation::Lobatto { "Lobatto collocation" } else if radau { "Radau collocation" } else { "BDF observations" }, start, h, limiter.0, limiter.1, error, physical);
         let mut trial = Trial::single(point,error);
-        if interpolate {
-            trial.retry_boundary = earliest.map(RetryBoundary::SmoothRectifier);
+        if interpolate && let Some(time) = earliest {
+            trial.retry_boundary = Some(RetryBoundary::SmoothRectifier(time));
+        } else if let Some((score, fraction)) = storage_retry && score == error && score.is_finite() {
+            let time = start + h * fraction;
+            if time - start >= accuracy.minimum_step && time < end {
+                trial.retry_boundary = Some(RetryBoundary::StorageExtremum(time));
+            }
+        }
+        if error > 1.0 && trial.retry_boundary.is_none() && oscillatory {
+            // Shrink a resolved collocation trajectory on its physical error.
+            // BE would add first-order damping to another mode in the same network.
+            trial.retry_boundary = Some(RetryBoundary::CollocationError);
         }
         if error > 1.0 {
             for (id, kind, rising, low, high, offset, time) in crossings {

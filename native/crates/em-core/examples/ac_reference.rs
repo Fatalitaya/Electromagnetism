@@ -1,4 +1,3 @@
-//! Print peak phasors for the AC reference circuit.
 use em_core::{
     model::element::Element,
     solver::{

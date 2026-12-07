@@ -1,7 +1,7 @@
 package com.electromagnetism.content.instruments;
 
 import com.electromagnetism.ElectromagnetismMod;
-import com.electromagnetism.integration.cee.nativebridge.CeeDeviceIdentity;
+import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.RegistryFriendlyByteBuf;

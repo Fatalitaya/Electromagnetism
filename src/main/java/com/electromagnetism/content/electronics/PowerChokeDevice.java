@@ -1,6 +1,6 @@
 package com.electromagnetism.content.electronics;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeElectricalDevice;
+import com.electromagnetism.integration.cee.device.NativeElectricalDevice;
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
 import net.minecraft.core.BlockPos;

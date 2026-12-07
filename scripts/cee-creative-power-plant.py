@@ -207,7 +207,7 @@ var ceeWiringSamples, ceeLiftedWires;
     var Wire=Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.WireData');
     var Types=Java.loadClass('com.george_vi.electroenergetics.CEEWireTypes');
     var Scroll=Java.loadClass('com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour');
-    var World=Java.loadClass('com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld');
+    var BranchIds=Java.loadClass('com.electromagnetism.integration.cee.BranchIds');
     var server=Java.loadClass('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer();
     if (!server) throw new Error('Run this script on the server side');
     var level=server.overworld(), data=Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level);
@@ -438,7 +438,7 @@ var ceeWiringSamples, ceeLiftedWires;
     function reading(name,role){
         var owner=device(byName[name]);
         if(!owner)return null;
-        var id=name==='meter' ? World.meterBranchId(owner,0) : World.branchId(owner,role);
+        var id=name==='meter' ? BranchIds.meterBranchId(owner,0) : BranchIds.branchId(owner,role);
         if(summary.branchDomains){
             var domain=data.ticker.electromagnetism$solvingDomain(id);
             summary.branchDomains[name+'/'+role]=domain.isPresent()?String(domain.get()):null;

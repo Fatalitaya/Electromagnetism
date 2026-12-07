@@ -42,8 +42,9 @@
     function coords(at) {return [at.getX(),at.getY(),at.getZ()];}
     function secure(body,axle) {
         var center=body.getPlot().getCenterBlock();
-        var container=type('dev.ryanhcode.sable.api.sublevel.SubLevelContainer').getContainer(level);
-        var pipeline=type('dev.ryanhcode.sable.api.command.SableCommandHelper').requireSubLevelPhysicsSystem(container).getPipeline();
+        var helper=type('dev.ryanhcode.sable.api.command.SableCommandHelper');
+        var container=helper.requireSubLevelContainer(server.createCommandSourceStack().withLevel(level));
+        var pipeline=helper.requireSubLevelPhysicsSystem(container).getPipeline();
         var Vec=type('org.joml.Vector3d'), Quat=type('org.joml.Quaterniond');
         var fix=type('dev.ryanhcode.sable.api.physics.constraint.FixedConstraintConfiguration');
         pipeline.addConstraint(null,body,new fix(new Vec(axle.getX()+0.5,axle.getY()+0.5,axle.getZ()+0.5),

@@ -103,7 +103,11 @@ impl Reduced {
                 reduced.add_solver(i, inverse[col], value)?;
             }
         }
-        if changing.is_some() && reduced.entries.saturating_mul(n)>original.entries.saturating_mul(kept.len()) {
+        // Eliminating many singleton equations increases the mean row length even
+        // when both the factor dimension and its stored coefficients shrink sharply.
+        let much_smaller = kept.len() <= n / 2 && reduced.entries <= original.entries / 2;
+        if changing.is_some() && !much_smaller
+            && reduced.entries.saturating_mul(n) > original.entries.saturating_mul(kept.len()) {
             return Ok(None);
         }
         let blocks = symbolic.blocks.iter().filter_map(|block| {
@@ -117,7 +121,7 @@ impl Reduced {
     pub(super) async fn solve(&self, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>)
         -> Result<Option<Vec<f64>>, SolveError>
     {
-        self.solve_with(&self.matrix, original, rhs, cache).await
+        self.solve_with(&self.matrix, original, rhs, cache, false).await
     }
 
     pub(crate) async fn solve_stage(
@@ -143,6 +147,19 @@ impl Reduced {
                 }
             }
         }
+        // On larger interfaces, the previous Newton factors can sometimes
+        // resolve the new Jacobian by defect correction. The original rows
+        // certify the result before we skip the new factorization.
+        if boundary.rows.len() > 64 {
+            let previous = self.boundary_factors.lock().unwrap().last()
+                .filter(|(matrix, _)| matrix.as_ref() != &boundary).cloned();
+            if let Some((matrix, factors)) = previous
+                && let Some(lu) = factors.get()
+                && lu.contracts_update(&matrix, &boundary).await
+                && let Some(x) = self.solve_with(&matrix, jacobian, rhs, Some(&factors), true).await? {
+                return Ok(Some(x));
+            }
+        }
         let (boundary, factors) = {
             let mut cached = self.boundary_factors.lock().unwrap();
             // Different nonlinear states can revisit the same complete left matrix.
@@ -157,20 +174,22 @@ impl Reduced {
             cached.push(entry.clone());
             entry
         };
-        self.solve_with(&boundary, jacobian, rhs, Some(&factors))
+        self.solve_with(&boundary, jacobian, rhs, Some(&factors), false)
             .await
     }
 
-    async fn solve_with(&self, matrix: &Matrix, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>)
+    async fn solve_with(&self, matrix: &Matrix, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>, preconditioned: bool)
         -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() { return Err(crate::solver::permanent("Invalid series system dimension")); }
         let Some(mut x) = self.substitute(matrix, rhs, cache).await? else { return Ok(None) };
-        let Some(error) = Self::first_backward_error(original, rhs, &x).await else { return Ok(Some(x)) };
-
-        // Near the row tolerance, the same factors can recover lost digits.
-        // With fewer than half the significand bits accurate in the failing
-        // equation, go directly to full pivoted LU.
-        if error <= f64::EPSILON.sqrt() && cache.is_some_and(|factors| factors.get().is_some()) {
+        // Cancellation in the recovered branch currents can give a small KCL
+        // equation a large componentwise relative error. Refine against the full
+        // Jacobian using the existing factors, checking every original row again.
+        for attempt in 0..=2 {
+            let Some(error) = Self::first_backward_error(original, rhs, &x).await else { return Ok(Some(x)) };
+            if attempt == 2 || !error.is_finite() || !cache.is_some_and(|factors| factors.get().is_some()) {
+                break;
+            }
             let mut defect = Vec::with_capacity(rhs.len());
             for (row, &value) in rhs.iter().enumerate() {
                 if row % 64 == 0 { checkpoint().await; }
@@ -180,12 +199,11 @@ impl Reduced {
                 && let Some(correction) = self.substitute(matrix, &defect, cache).await?
             {
                 for (value, change) in x.iter_mut().zip(correction) { *value += change; }
-                if Self::first_backward_error(original, rhs, &x).await.is_none() {
-                    return Ok(Some(x));
-                }
+            } else {
+                break;
             }
         }
-        crate::solver::progress::recovery_failed();
+        if !preconditioned { crate::solver::progress::recovery_failed(); }
         Ok(None)
     }
 

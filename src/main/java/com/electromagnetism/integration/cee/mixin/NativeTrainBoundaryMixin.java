@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeTrainBoundary;
+import com.electromagnetism.integration.cee.train.NativeTrainBoundary;
 import com.electromagnetism.simulation.AcceptedImpulse;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;

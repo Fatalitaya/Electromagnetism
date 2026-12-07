@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CeeMechanicalSource;
+import com.electromagnetism.integration.cee.CeeMechanicalSource;
 import com.george_vi.electroenergetics.content.rotor.AlternatorRotorBlockEntity;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import org.spongepowered.asm.mixin.Mixin;
@@ -16,7 +16,7 @@ import org.spongepowered.asm.mixin.Unique;
 
 /** Feed accepted torque back into Create's stress system. */
 @Mixin(value = AlternatorRotorBlockEntity.class, remap = false)
-public abstract class NativeRotorAccessMixin extends KineticBlockEntity implements com.electromagnetism.integration.cee.nativebridge.NativeRotorBoundary {
+public abstract class NativeRotorAccessMixin extends KineticBlockEntity implements com.electromagnetism.integration.cee.device.NativeRotorBoundary {
     @Unique private java.util.UUID electromagnetism$rotorId=java.util.UUID.randomUUID();
     @Unique private double electromagnetism$torque;
     @Unique private boolean electromagnetism$available;
@@ -40,7 +40,7 @@ public abstract class NativeRotorAccessMixin extends KineticBlockEntity implemen
         float previousLoad=((KineticBlockEntityAccessor)(Object)this).electromagnetism$getLastStressApplied();
         electromagnetism$torque=torque;electromagnetism$available=available;
         float load=calculateStressApplied();
-        var metrics=com.electromagnetism.integration.cee.nativebridge.CircuitMetrics.of(level);
+        var metrics=com.electromagnetism.integration.cee.world.CircuitMetrics.of(level);
         if(available)metrics.torque(torque);
         if(hasNetwork()) {
             getOrCreateNetwork().updateStressFor(this,load);

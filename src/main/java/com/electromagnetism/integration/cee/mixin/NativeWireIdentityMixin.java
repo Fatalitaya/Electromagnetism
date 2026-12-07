@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.CeeWireIdentity;
+import com.electromagnetism.integration.cee.wire.CeeWireIdentity;
 import com.george_vi.electroenergetics.simulation.infrastructure.WireData;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;

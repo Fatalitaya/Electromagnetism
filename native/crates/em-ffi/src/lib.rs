@@ -1,5 +1,3 @@
-//! The Java 21 JNI batch entry point serves both the world coordinator and standalone checks.
-
 pub mod bridge;
 
 use jni::{
@@ -60,5 +58,5 @@ pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_e
 // SAFETY: The unique export name and C ABI match electromagnetism_native.h.
 #[unsafe(no_mangle)]
 pub extern "C" fn em_native_capabilities() -> u64 {
-    1 // Bit 0 selects the circuit batch capability.
+    1
 }

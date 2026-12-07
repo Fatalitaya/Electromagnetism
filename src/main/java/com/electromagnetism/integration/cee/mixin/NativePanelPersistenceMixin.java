@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativePanelPart;
+import com.electromagnetism.integration.cee.device.NativePanelPart;
 import com.george_vi.electroenergetics.content.electrical_panel.ElectricalPanelDevice;
 import net.minecraft.nbt.CompoundTag;
 import org.spongepowered.asm.mixin.Mixin;

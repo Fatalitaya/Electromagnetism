@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CeeDeviceIdentity;
+import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.simulation.SimulationProtocol.DeviceId;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import org.spongepowered.asm.mixin.Mixin;

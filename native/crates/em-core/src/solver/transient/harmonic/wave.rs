@@ -29,6 +29,9 @@ impl Phasor {
     pub(super) fn peak(self) -> f64 {
         self.real.hypot(self.imaginary)
     }
+    pub(super) fn matches_at(self, value: f64, phase: (f64, f64)) -> bool {
+        (value - self.at(phase)).abs() <= 1024.0 * f64::EPSILON * (1.0 + self.peak())
+    }
     pub(super) fn minus(self, other: Self) -> Self {
         Self {
             real: self.real - other.real,

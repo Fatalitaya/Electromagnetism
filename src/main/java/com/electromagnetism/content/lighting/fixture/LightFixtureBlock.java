@@ -37,7 +37,6 @@ import java.util.Map;
 /** The fixture handles bulbs, dye and wiring. Brightness levels drive world lighting and rendering. */
 public class LightFixtureBlock extends DirectionalRolledDeviceBlock<LightFixtureDevice> implements IBE<LightFixtureBlockEntity> {
     public static final IntegerProperty POWER = IntegerProperty.create("power", 0, 2);
-    /** Offset the bulb model 3/16 of a block outward from the base. */
     public static final Vec3 BULB_MODEL_OFFSET = new Vec3(0, 3 / 16f, 0);
 
     private static final VoxelShaper SHAPE = VoxelShaper.forDirectional(box(3.5, 0, 3.5, 12.5, 3, 12.5), Direction.UP);
@@ -105,7 +104,6 @@ public class LightFixtureBlock extends DirectionalRolledDeviceBlock<LightFixture
         };
     }
 
-    /** Add the block origin to the local terminal offset for callers that need world coordinates. */
     public static Vec3 absoluteNodePosition(BlockPos pos, BlockState state, int id) {
         return nodeOffset(state.getValue(FACING), state.getValue(ROLL), id)
                 .add(pos.getX(), pos.getY(), pos.getZ());

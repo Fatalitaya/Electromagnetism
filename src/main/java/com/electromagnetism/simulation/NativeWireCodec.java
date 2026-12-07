@@ -11,7 +11,6 @@ import static com.electromagnetism.simulation.SimulationProtocol.*;
 final class NativeWireCodec {
     static final int MAGIC = 0x424e4d45;
     static final int MAX_BYTES = 2 * 1024 * 1024;
-    static final int MAX_BRANCHES = 4096;
     private NativeWireCodec() {}
 
     static SimulationFailure rejected(String reason) { return new SimulationFailure(Status.REJECTED, reason); }

@@ -3,7 +3,7 @@ package com.electromagnetism.content.lighting.fixture;
 import com.electromagnetism.content.lighting.bulb.ILightBulb;
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
-import com.electromagnetism.integration.cee.nativebridge.NativeElectricalDevice;
+import com.electromagnetism.integration.cee.device.NativeElectricalDevice;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.particles.ParticleTypes;
@@ -19,7 +19,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import org.jetbrains.annotations.Nullable;
 
-public class LightFixtureDevice extends NativeElectricalDevice implements com.electromagnetism.integration.cee.nativebridge.NativeLamp {
+public class LightFixtureDevice extends NativeElectricalDevice implements com.electromagnetism.integration.cee.device.NativeLamp {
 
 
     public static final float AMBIENT_TEMPERATURE = 22f;

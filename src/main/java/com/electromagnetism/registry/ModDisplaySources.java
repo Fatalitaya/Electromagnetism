@@ -11,7 +11,6 @@ import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 
 import static com.electromagnetism.ElectromagnetismMod.REGISTRATE;
 
-/** Expose CEE frequency meter and synchroscope readings to Create display links. */
 public class ModDisplaySources {
     public static final RegistryEntry<DisplaySource, FrequencyMeterDisplaySource> FREQUENCY_METER =
             REGISTRATE.displaySource("frequency_meter", FrequencyMeterDisplaySource::new).register();

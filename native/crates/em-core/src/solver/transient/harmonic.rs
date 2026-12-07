@@ -5,6 +5,7 @@ use std::f64::consts::{PI, TAU};
 
 mod mixed;
 mod wave;
+mod windings;
 use wave::{PhaseWindow, Power};
 
 struct BranchWave {
@@ -282,8 +283,7 @@ impl Response {
             }
             wave.local.iter().enumerate().all(|(i, value)| {
                 thermal.is_some_and(|(_, row)| row == i)
-                    || (value.at(phase) - point.local_values[i]).abs()
-                        <= 1024.0 * f64::EPSILON * (1.0 + value.peak())
+                    || value.matches_at(point.local_values[i], phase)
             })
         })
     }
@@ -541,8 +541,8 @@ impl RadauForcing<'_> {
 
 impl TransientCircuit {
     pub(super) fn radau_forcing(&self, seed: &AcceptedState, h: f64) -> Option<RadauForcing<'_>> {
-        // The independently factored linear-storage path has its own stage RHS.
-        if radau::reference_replay() || !self.linear_plan.get().is_some_and(Option::is_none) {
+        if radau::reference_replay()
+            || !self.linear_plan.get().is_some_and(|plan| plan.as_ref().is_none_or(|p| p.supports_winding_forcing())) {
             return None;
         }
         let response = &self.harmonic.get()?.as_ref()?.reference;
@@ -566,6 +566,25 @@ impl Plan {
     fn due(&self, c: &TransientCircuit) -> bool {
         let now = c.accepted.time_seconds;
         if self.reference.requires_cycle_validation {
+            // Similar waveforms over several cycles do not establish continuity
+            // of magnetic flux or capacitor charge at the switch to a phasor.
+            // Retain the homogeneous transient until the storage coordinates
+            // coincide with the periodic solution to floating-point precision.
+            let phase = (self.reference.direction
+                * c.accepted.source_phases[&c.branches[self.reference.source].clock_id()])
+                .sin_cos();
+            for ((branch, wave), point) in c.branches.iter().zip(&self.reference.waves)
+                .zip(&c.accepted.operating_point.branches)
+            {
+                let continuous = match branch.element {
+                    Element::Capacitor { .. } => wave.voltage.matches_at(point.voltage, phase),
+                    Element::Inductor { .. } => wave.local[2].matches_at(point.current, phase),
+                    Element::Windings(_) => wave.local[2].matches_at(point.current, phase)
+                        && wave.local[4].matches_at(point.local_values[4], phase),
+                    _ => true,
+                };
+                if !continuous { return false; }
+            }
             return now >= *self.retry_after.lock().unwrap()
                 && (c.qualification.cycles >= 3
                     || *self.admissible.get_or_init(|| self.reference.matches_periodic_state(c))
@@ -642,11 +661,29 @@ impl TransientCircuit {
         sums.fill([0.0; 3]);
     }
 
+    fn cold_winding_window(&self) -> bool {
+        !radau::reference_replay()
+            && self.accepted.sampler.channels.is_empty()
+            && self.layout.size <= 1024
+            && self.branches.iter().any(|b| matches!(b.element, Element::FieldShaft { .. }))
+            && self.branches.iter().any(|b| matches!(b.element, Element::Windings(_)))
+            && self.branches.iter().any(|b| b.element.source_clock().is_some_and(|(hz, _)| hz != 0.0))
+            && self.branches.iter().all(|b| {
+                matches!(b.element, Element::SineVoltageSource { offset: 0.0, .. }
+                    | Element::AcShaft { .. } | Element::FieldShaft { .. }
+                    | Element::Windings(_) | Element::Resistor { .. } | Element::Meter { .. })
+                    || matches!(b.element, Element::ThermalResistor(m) if m.coefficient_per_kelvin == 0.0)
+            })
+    }
+
     pub(crate) fn harmonic_ready(&self) -> bool {
+        // Give the first window the same coupled trajectory and observation
+        // quadrature as subsequent windows, including after a topology edit.
+        if self.harmonic.get().is_none() && self.cold_winding_window() { return true; }
         self.harmonic
             .get()
             .and_then(Option::as_ref)
-            .is_some_and(|plan| plan.due(self))
+            .is_some_and(|plan| plan.due(self) || plan.winding_ready(self))
     }
 
     pub(super) async fn harmonic_trial(
@@ -680,6 +717,9 @@ impl TransientCircuit {
         let plan = self.harmonic.get().and_then(Option::as_ref);
         super::super::progress::harmonic_plan(if plan.is_some() { "enabled" } else { "ineligible-circuit" });
         if let Some(plan) = plan {
+            if self.linear_plan.get().is_none() && self.cold_winding_window() {
+                self.linear_storage_plan().await?;
+            }
             if plan.due(self) {
                 if let Ok(Some(trial)) = plan.candidate(self, end, accuracy).await {
                     super::super::progress::harmonic_trial();
@@ -693,6 +733,19 @@ impl TransientCircuit {
                 *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
                 if end - self.accepted.time_seconds > self.source_step_limit() {
                     return Err(rejected("Periodic candidate requires transient resolution").into());
+                }
+            } else if plan.winding_ready(self) && (end - self.accepted.time_seconds) * plan.reference.omega >= PI / 2.0 {
+                match plan.winding_window(self, end, accuracy).await {
+                    Ok(Some(trial)) => {
+                        super::super::progress::mixed_interval();
+                        return Ok(Some(trial));
+                    }
+                    Err(error) if !error.retryable() => return Err(error),
+                    _ => {}
+                }
+                *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
+                if end - self.accepted.time_seconds > self.source_step_limit() {
+                    return Err(rejected("Winding window requires transient subdivision").into());
                 }
             }
         }

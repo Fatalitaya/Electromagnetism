@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeRunningRails;
+import com.electromagnetism.integration.cee.train.NativeRunningRails;
 import com.electromagnetism.registry.ModDeviceTypes;
 import com.george_vi.electroenergetics.content.wire_spool.HangingWireSpoolItem;
 import com.george_vi.electroenergetics.content.wire_spool.WireSpoolItem;

@@ -13,7 +13,7 @@ var MachineNode = Java.loadClass('com.george_vi.electroenergetics.foundation.nod
 var MachineWire = Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.WireData');
 var MachineWireTypes = Java.loadClass('com.george_vi.electroenergetics.CEEWireTypes');
 var MachineScroll = Java.loadClass('com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour');
-var MachineWorld = Java.loadClass('com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld');
+var MachineBranchIds = Java.loadClass('com.electromagnetism.integration.cee.BranchIds');
 var machineServer = Java.loadClass('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer();
 if (!machineServer) throw new Error('No active server');
 var machineLevel = machineServer.overworld();
@@ -167,7 +167,7 @@ for (var mx = 78; mx <= 100; mx++) for (var mz = firstZ; mz <= lastZ; mz++) {
 }
 machineItems.forEach(function(item) {
     if (!MachineRegistry.BLOCK.containsKey(MachineId.parse(item.kind))) throw new Error('Missing registry entry: ' + item.kind);
-    item.state = machineState(item); // Validate all target block states before placing the first block.
+    item.state = machineState(item); // An invalid state must leave the site available for a clean setup retry.
     if (machineAction !== 'setup') {
         var actual = machineLevel.getBlockState(machinePos(item));
         if (!actual.is(item.state.getBlock()) || !item.electrical && !machineEntity(item) && item.role !== 'stator') throw new Error('Fixture mismatch: ' + machinePos(item));
@@ -286,7 +286,7 @@ if (machineAction === 'setup') {
 }
 if (machineAction !== 'observe' && machineAction !== 'verify-machines') { machineData.deviceSD.setDirty(); machineData.setDirty(); }
 function machineReading(device, role) {
-    var optional = machineData.ticker.electromagnetism$reading(MachineWorld.branchId(device, role));
+    var optional = machineData.ticker.electromagnetism$reading(MachineBranchIds.branchId(device, role));
     if (!optional.isPresent()) return null;
     var r = optional.get();
     return {meanVolts: r.meanVoltage(), rmsVolts: r.rmsVoltage(), peakVolts: r.peakVoltage(),
@@ -339,7 +339,7 @@ JSON.stringify({action: machineAction, fixture: circuitBench ? 'bench' : 'machin
         if (item.role === 'lamps') roles = ['main','indicator/1'];
         if (item.role === 'divider') roles = ['main','track/1'];
         if (item.kind === 'electroenergetics:voltage_regulator') roles = ['regulator/input-voltage', 'regulator/output-voltage', 'regulator/input-power', 'regulator/output-copper'];
-        if (item.role === 'brush') roles = []; // Look up source branches by rotor assembly UUID.
+        if (item.role === 'brush') roles = []; // Brush branches belong to the rotor assembly UUID.
         if (item.role === 'synchroscope') roles = ['sync/0', 'sync/1', 'sync/2', 'sync/3', 'sync/4', 'sync/5'];
         if (item.role === 'source') roles = item.ac
             ? ['source/ac/' + Java.loadClass('java.lang.Double').toHexString(Math.PI / 2)] : ['source/dc'];

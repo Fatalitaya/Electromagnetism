@@ -9,7 +9,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "native/crates/em-core/examples/fixtures"
+FIXTURES = ROOT / "native/crates/em-ffi/examples/fixtures"
 BINARY = ROOT / "native/target/release/examples" / ("scale_benchmark.exe" if os.name == "nt" else "scale_benchmark")
 
 # Absolute floor in the field's units, then relative allowance against the reference.
@@ -23,6 +23,10 @@ LIMITS = {
 }
 EVENT_FIELDS = {"time", "temperature_K", "stored_J"}
 READING_FIELDS = LIMITS.keys() - {"start", "end", "time", "stored_J"}
+WINDOW_FIELDS = {"start", "end", "supplied_J", "absorbed_J", "dissipated_J", "storage_change_J",
+                 "damping_J", "parameter_work_J", "removed_J", "balance_change_J"}
+ENERGY_TRANSFERS = WINDOW_FIELDS - {"start", "end", "damping_J", "balance_change_J"}
+LIMITS.update(dict.fromkeys(WINDOW_FIELDS - LIMITS.keys(), LIMITS["stored_J"]))
 
 
 def observations(output):
@@ -36,7 +40,7 @@ def observations(output):
             if window is not None or outcome not in ("complete", "protection_event"):
                 raise ValueError("invalid or duplicate window")
             window = outcome
-            key, fields = ("window", outcome), {"start", "end"}
+            key, fields = ("window", outcome), WINDOW_FIELDS
         elif "event" in row:
             key, fields = ("event", row.pop("event")), EVENT_FIELDS
             events += 1
@@ -60,6 +64,15 @@ def observations(output):
     return values
 
 
+def check_energy_balance(values):
+    window = next(key[1] for key in values if key[0] == "window")
+    energy_scale = max(abs(values["window", window, field]) for field in ENERGY_TRANSFERS)
+    floor, relative = LIMITS["balance_change_J"]
+    residual = values["window", window, "balance_change_J"]
+    if abs(residual) > floor + relative * energy_scale:
+        raise ValueError(f"window energy imbalance {residual:g} J with {energy_scale:g} J exchanged")
+
+
 def difference(reference, actual):
     if reference.keys() != actual.keys():
         key = min(reference.keys() ^ actual.keys())
@@ -73,7 +86,12 @@ def difference(reference, actual):
             return math.inf, f"{key} reference={expected} actual={value}"
         floor, relative = LIMITS[key[-1]]
         delta = abs(value - expected)
-        ratio = delta / (floor + relative * abs(expected))
+        scale = abs(expected)
+        if key[0] == "window" and key[-1] in ("damping_J", "balance_change_J"):
+            # Integration damping and roundoff approach zero under refinement.
+            # Measure their size against the physical work in this window.
+            scale = max(abs(reference[key[0], key[1], field]) for field in ENERGY_TRANSFERS)
+        ratio = delta / (floor + relative * scale)
         if ratio > worst[0]:
             worst = ratio, f"{key} reference={expected:.10g} actual={value:.10g} abs_error={delta:.6g}"
     return worst
@@ -99,7 +117,9 @@ def check(args, fixture, env):
         previous = reference
     else:
         raise ValueError("reference did not converge")
+    check_energy_balance(reference)
     actual = replay(args.binary, fixture, env, args.timeout)
+    check_energy_balance(actual)
     ratio, detail = difference(reference, actual)
     print(f"{fixture.name} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
     return ratio <= 1

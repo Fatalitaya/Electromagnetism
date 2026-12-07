@@ -22,7 +22,7 @@ public final class SimulationCoordinator implements AutoCloseable {
             devices=List.copyOf(devices);branches=List.copyOf(branches);blockers=List.copyOf(blockers);
             waveforms=List.copyOf(waveforms);
             Objects.requireNonNull(removalDisposition);Objects.requireNonNull(recipients);
-            if (devices.size()>4096 || branches.size()>4096 || blockers.size()>4096 || waveforms.size()>32)
+            if (devices.size()>4096 || branches.size()>MAX_BRANCHES || blockers.size()>4096 || waveforms.size()>32)
                 throw new IllegalArgumentException("World capture resource limit exceeded");
             if(devices.stream().anyMatch(d->d.ports().size()>4096 || d.parameters().size()>4096)
                     || branches.stream().anyMatch(b->b.additionalPorts().size()>4096 || b.parameters().size()>4096))
@@ -84,7 +84,7 @@ public final class SimulationCoordinator implements AutoCloseable {
     private void rememberFault(Frame input) {
         failedInput = input;
         lastFault = diagnostic;
-        lastFaultNanos = request == null ? lastSolveNanos : (request.exited == 0
+        lastFaultNanos = request == null ? statistics.lastSolveNanos() : (request.exited == 0
                 ? System.nanoTime() : request.exited) - request.submitted;
         retryTick = worldTick + (1L << Math.min(++failureCount, 6));
     }
@@ -117,12 +117,8 @@ public final class SimulationCoordinator implements AutoCloseable {
     UUID solvingSession(UUID branch) {
         return measuredFrame != null && measuredFrame.branches().stream().anyMatch(b -> b.id().equals(branch)) ? revision.session() : null;
     }
-    private volatile long lastSolveNanos;
-    private volatile long queueNanos,nativeNanos;
-    private long waitNanos, deliveryNanos;
-    private volatile long lastSolveStartNanos;
-    private volatile long lastWorkerId;
-    long lastSolveNanos() { return lastSolveNanos; }
+    private final TickStatistics statistics = new TickStatistics();
+    long lastSolveNanos() { return statistics.lastSolveNanos(); }
     private long lastCapturedTick=Long.MIN_VALUE;
     private boolean refreshAfterConfirmation;
     private List<EffectReceipt> acknowledgements=List.of();
@@ -133,32 +129,25 @@ public final class SimulationCoordinator implements AutoCloseable {
     private boolean checkpointing;
     private boolean tickFailed;
     private long worldTick;
-    private long lastCompletedTick=-1;
     private double measuredWindowEnd=Double.NaN;
-    private long windowStartedNanos,lastWindowWallNanos;
-    private long attemptedTicks,completedTicks;
-    private int consecutiveSkips;
     private boolean liveTick;
     public record TickProgress(UUID session,long tick,long lastCompletedTick,long completedTicks,long attemptedTicks,
                                int consecutiveSkips,Diagnostic diagnostic,long lastSolveStartNanos,long lastSolveNanos,long lastWorkerId,long lastWindowWallNanos,long queueNanos,long nativeNanos,long waitNanos,long deliveryNanos,Progress inputProgress,Diagnostic lastFault,long lastFaultNanos) {}
     TickProgress tickProgress(){
-        return new TickProgress(revision.session(),worldTick,lastCompletedTick,completedTicks,attemptedTicks,consecutiveSkips,status(),lastSolveStartNanos,lastSolveNanos,lastWorkerId,lastWindowWallNanos,queueNanos,nativeNanos,waitNanos,deliveryNanos,progress(),lastFault,lastFaultNanos);
+        return statistics.snapshot(revision.session(), worldTick, status(), progress(), lastFault, lastFaultNanos);
     }
     void startWorldTick(long tick) {
         owner();
         liveTick=true;
         reapExpired();
-        if(attemptedTicks>0 && worldTick==tick)return;
+        if (statistics.hasStarted() && worldTick == tick) return;
         if(history.awaitingEffects==null && acknowledgements.isEmpty()) {
             tickFailed=false;
             history.pause="";
         }
         measuredFrame=null;
-        waitNanos=deliveryNanos=0;
-        if (expiredTask == null) queueNanos=nativeNanos=0;
+        statistics.startTick(expiredTask != null);
         worldTick=tick;
-        attemptedTicks++;
-        consecutiveSkips++;
     }
     private Diagnostic diagnostic;
     private boolean closed;
@@ -184,22 +173,11 @@ public final class SimulationCoordinator implements AutoCloseable {
                 acceptedTime=restored.acceptedTime();history.target=acceptedTime;
                 if(inputHistory!=null) {
                     if(tickBoundary) {
-                        var reader=new NativeWireCodec.Reader(inputHistory,WorldInputHistory.CHECKPOINT_BYTES);
-                        installed=history.restoreTickBoundary(reader,restored.revision(),acceptedTime);
-                        if(reader.hasRemaining()) {
-                            var ids=readIds(reader);
-                            acknowledgements=ids.stream().map(id -> new EffectReceipt(id,EffectOutcome.LEGACY_SETTLED)).toList();
-                            destroyedBranches=readIds(reader);
-                            if (ids.isEmpty() || new HashSet<>(ids).size()!=ids.size() || history.awaitingEffects!=null)
-                                throw new IllegalArgumentException("Invalid saved protection receipts");
-                            if(reader.hasRemaining()) {
-                                if (!restored.revision().equals(reader.revision()) || reader.number()!=acceptedTime)
-                                    throw new IllegalArgumentException("Saved protection receipts differ from native boundary");
-                                acknowledgements=ids.stream().map(id -> new EffectReceipt(id,
-                                        EffectOutcome.values()[reader.count(EffectOutcome.values().length-1)])).toList();
-                            }
-                        }
-                        reader.finish();
+                        var boundary = AcceptedWorldBoundary.decode(inputHistory, restored.revision(), acceptedTime);
+                        installed = boundary.installed();
+                        history.awaitingEffects = boundary.awaitingEffects();
+                        acknowledgements = boundary.acknowledgements();
+                        destroyedBranches = boundary.destroyedBranches();
                     } else if(worldRestore) {
                         installed=history.restoreAcceptedPrefix(inputHistory);
                     } else {
@@ -213,8 +191,6 @@ public final class SimulationCoordinator implements AutoCloseable {
                                 || history.awaitingEffects.accepted().end()!=acceptedTime)
                             throw new IllegalArgumentException(
                                     "Pending effects revision differs from native checkpoint");
-
-
                     }
                 }
 
@@ -354,8 +330,8 @@ public final class SimulationCoordinator implements AutoCloseable {
                 failureCount = 0;
             }
             measuredWindowEnd=captureTick*0.05+0.05;
-            windowStartedNanos=System.nanoTime();
-            liveWindowCaptureNanos = audit == null ? windowStartedNanos : audit.captureStartedNanos;
+            long startedNanos = statistics.startWindow();
+            liveWindowCaptureNanos = audit == null ? startedNanos : audit.captureStartedNanos;
             startLiveSolve(frozen,captureTick);
             return;
         }
@@ -385,12 +361,10 @@ public final class SimulationCoordinator implements AutoCloseable {
                     if (backend.stagesTicks() && start - work.deadline >= 0)
                         throw new SimulationFailure(Status.REJECTED, "Deadline expired in solver queue");
                     work.started = start;
-                    queueNanos += start - work.submitted;
+                    statistics.recordQueue(start - work.submitted);
                     return execute(base,time,target,previous,frozen,refresh,true,tick, backend.stagesTicks() ? work.deadline : Long.MAX_VALUE);
                 } finally {
-                    lastSolveStartNanos = start;
-                    lastWorkerId = Thread.currentThread().threadId();
-                    lastSolveNanos = System.nanoTime() - start;
+                    statistics.finishSolve(start);
                     work.exited = System.nanoTime();
                 }
             }, executor);
@@ -477,7 +451,7 @@ public final class SimulationCoordinator implements AutoCloseable {
         startWorldTick(tick);
         measuredWindowEnd=tick*0.05+0.05;
         lastCapturedTick=tick;
-        if(windowStartedNanos==0)windowStartedNanos=System.nanoTime();
+        statistics.resumeWindow();
         startLiveSolve(live,tick);
     }
 
@@ -528,13 +502,6 @@ public final class SimulationCoordinator implements AutoCloseable {
         reportFailure(null);
     }
 
-    private static List<UUID> readIds(NativeWireCodec.Reader reader) {
-        int count=reader.count(4096);
-        var ids=new ArrayList<UUID>(count);
-        for(int index=0;index<count;index++)ids.add(reader.uuid());
-        return List.copyOf(ids);
-    }
-
     Snapshot acceptedSnapshot() {
         owner();
         if(pendingDecision!=null) {
@@ -559,20 +526,8 @@ public final class SimulationCoordinator implements AutoCloseable {
     }
 
     byte[] acceptedBoundary() {
-        var writer=new NativeWireCodec.Writer(WorldInputHistory.CHECKPOINT_BYTES);
-        writer.integer(installed==null?0:1);
-        if(installed!=null)writer.blob(WorldInputHistory.encodeFrame(installed));
-        writer.integer(history.awaitingEffects==null?0:1);
-        if(history.awaitingEffects!=null)writer.blob(NativeWireCodec.encodeObservations(history.awaitingEffects));
-        if(!acknowledgements.isEmpty()) {
-            writer.integer(acknowledgements.size());
-            acknowledgements.forEach(receipt -> writer.uuid(receipt.event()));
-            writer.integer(destroyedBranches.size());
-            destroyedBranches.forEach(writer::uuid);
-            writer.revision(revision).number(acceptedTime);
-            acknowledgements.forEach(receipt -> writer.integer(receipt.outcome().ordinal()));
-        }
-        return writer.bytes();
+        return new AcceptedWorldBoundary(installed, history.awaitingEffects, acknowledgements, destroyedBranches)
+                .encode(revision, acceptedTime);
     }
 
     void awaitNumericalWork() {
@@ -613,7 +568,7 @@ public final class SimulationCoordinator implements AutoCloseable {
             } catch (CompletionException failed) { /* endTick collects the diagnostic. */ }
             finally {
                 long elapsed = System.nanoTime() - start;
-                waitNanos += elapsed;
+                statistics.recordWait(elapsed);
                 if (audit != null) audit.waitNanos += elapsed;
             }
         }
@@ -684,9 +639,7 @@ public final class SimulationCoordinator implements AutoCloseable {
                 try {
                     return execute(base,time,requestedEnd,previous,head.frame(),refresh,false,tickNumber,Long.MAX_VALUE);
                 } finally {
-                    lastSolveStartNanos = start;
-                    lastWorkerId = Thread.currentThread().threadId();
-                    lastSolveNanos = System.nanoTime() - start;
+                    statistics.finishSolve(start);
                 }
             }, executor);
         } catch(SimulationFailure failed){diagnostic=failed.diagnostic();reportFailure(failed);}
@@ -772,7 +725,7 @@ public final class SimulationCoordinator implements AutoCloseable {
         long started=System.nanoTime();
         try {
             do {result=backend.prepareTick(request, deadlineNanos);} while(result.isEmpty());
-        } finally {nativeNanos+=System.nanoTime()-started;}
+        } finally { statistics.recordNative(System.nanoTime() - started); }
         var observations=result.get();
         var boundary=observations.accepted();
         if (backend.stagesTicks() && boundary.diagnostic().status() != Status.READY
@@ -1001,7 +954,7 @@ public final class SimulationCoordinator implements AutoCloseable {
             reportFailure(failure);
             return false;
         } finally {
-            deliveryNanos+=System.nanoTime()-deliveryStart;
+            statistics.recordDelivery(System.nanoTime() - deliveryStart);
             applying = false;
         }
 
@@ -1063,13 +1016,8 @@ public final class SimulationCoordinator implements AutoCloseable {
 
 
     private void recordCompletedWindow(double end) {
-        if(liveTick && end!=measuredWindowEnd)return;
-        long deliveredTick=Math.round(end/0.05)-1;
-        if(lastCompletedTick==deliveredTick)return;
-        if(measuredWindowEnd==end)lastWindowWallNanos=System.nanoTime()-windowStartedNanos;
-        lastCompletedTick=deliveredTick;
-        completedTicks++;
-        consecutiveSkips=(int)Math.clamp(worldTick-deliveredTick,0,Integer.MAX_VALUE);
+        if (liveTick && end != measuredWindowEnd) return;
+        statistics.completeWindow(worldTick, end, end == measuredWindowEnd);
     }
 
     /** Deliver mechanical control only when the branch's input and dependencies still match. */
@@ -1171,7 +1119,6 @@ public final class SimulationCoordinator implements AutoCloseable {
         submitHead();
     }
 
-    /** Gap-handling entry point for existing callers. */
     public void resumeMissingInputs() {
         owner();
 

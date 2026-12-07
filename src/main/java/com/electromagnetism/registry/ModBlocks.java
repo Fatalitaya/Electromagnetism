@@ -31,7 +31,6 @@ import static com.simibubi.create.foundation.data.CreateRegistrate.casingConnect
 import static com.simibubi.create.foundation.data.CreateRegistrate.connectedTextures;
 import static com.simibubi.create.foundation.data.TagGen.pickaxeOnly;
 
-/** Register blocks, state models and associated items under the same namespace. */
 public class ModBlocks {
     static {
         // The custom creative tab determines item display order.
@@ -62,7 +61,6 @@ public class ModBlocks {
                         case 2 -> 15;
                         default -> 0;
                     }))
-            // Transform wall and ceiling models according to FACING and ROLL.
             .blockstate((c, p) -> p.getVariantBuilder(c.getEntry()).forAllStates(state -> {
                 Direction facing = state.getValue(LightFixtureBlock.FACING);
                 boolean roll = state.getValue(DirectionalRolledDeviceBlock.ROLL);

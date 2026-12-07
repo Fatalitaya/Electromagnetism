@@ -45,12 +45,12 @@ impl MomentBudget {
     /// quadratic trajectory. Charge only the new defect against the remaining
     /// prefix allowance so a small accepted step can grow again.
     pub(crate) fn advance(&mut self, h: f64, duration: f64, [v, u, w]: [f64; 3],
-        floor: f64, relative: f64) -> ([(f64, f64); 2], f64) {
-        let mean = (3.0 * u + w) * 0.25;
+        floor: f64, relative: f64, rule: crate::solver::transient::Collocation) -> ([(f64, f64); 2], f64) {
+        let mean = rule.mean(v,u,w);
         // In normalized time the interpolant is v + b*t + c*t^2. Radau
         // integrates its mean exactly. Only the cubic and quartic terms of
         // its square contribute to the difference from exact integration.
-        let curvature = 1.5 * ((w - v) - 3.0 * (u - v));
+        let curvature = rule.curvature(v,u,w);
         let slope = w - v - curvature;
         // The polynomial's mean is exact, but the sampled trajectory can still
         // curve away from the true solution. Use the endpoint trapezoid when
@@ -60,7 +60,10 @@ impl MomentBudget {
         } else {
             h * (curvature / 6.0).abs()
         };
-        let square_defect = (h * curvature * (slope / 18.0 + curvature * (8.0 / 135.0))).abs();
+        let square_defect = match rule {
+            crate::solver::transient::Collocation::Radau => (h * curvature * (slope / 18.0 + curvature * (8.0 / 135.0))).abs(),
+            crate::solver::transient::Collocation::Lobatto => h * curvature * curvature / 120.0,
+        };
         // Squared norm in the shifted Legendre basis. Every contribution
         // is nonnegative, even when voltage or current changes sign.
         let linear_mode = (w - v) * 0.5;
@@ -129,7 +132,39 @@ pub(crate) struct IntegrationBudget {
     #[cfg(feature = "bdf-window-observations")]
     pub bdf: Option<std::sync::Arc<crate::solver::transient::bdf::History>>,
     pub end_seconds: f64,
+    pub work_roundoff: WorkRoundoff,
     credits: Option<std::sync::Arc<Vec<BranchBudget>>>,
+}
+
+/// Remainders from adding stage work to the lifetime counters in this request.
+/// A rejected candidate drops its own remainders. A completed request publishes
+/// the rounded counters, which are also the starting point after snapshot restore.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WorkRoundoff {
+    supplied: f64,
+    absorbed: f64,
+    dissipated: f64,
+    damping: f64,
+}
+
+impl WorkRoundoff {
+    fn add(sum: &mut f64, remainder: &mut f64, work: f64) {
+        let increment = work - *remainder;
+        let total = *sum + increment;
+        *remainder = (total - *sum) - increment;
+        *sum = total;
+    }
+
+    pub(crate) fn add_damping(&mut self, ledger: &mut EnergyLedger, joules: f64) {
+        Self::add(&mut ledger.numerical_damping_joules, &mut self.damping, joules);
+    }
+
+    pub(crate) fn add_transfers(&mut self, ledger: &mut EnergyLedger, step: &EnergyLedger) {
+        Self::add(&mut ledger.source_supplied_joules, &mut self.supplied, step.source_supplied_joules);
+        Self::add(&mut ledger.source_absorbed_joules, &mut self.absorbed, step.source_absorbed_joules);
+        Self::add(&mut ledger.dissipated_joules, &mut self.dissipated, step.dissipated_joules);
+        self.add_damping(ledger, step.numerical_damping_joules);
+    }
 }
 
 impl IntegrationBudget {
@@ -149,6 +184,7 @@ impl IntegrationBudget {
             #[cfg(feature = "bdf-window-observations")]
             bdf: None,
             end_seconds: self.end_seconds,
+            work_roundoff: Default::default(),
             credits: self.credits.as_ref().map(|all|
                 std::sync::Arc::new(indices.iter().map(|&i| all[i]).collect())),
         }

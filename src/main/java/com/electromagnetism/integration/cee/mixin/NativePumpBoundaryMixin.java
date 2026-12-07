@@ -1,6 +1,8 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.*;
+import com.electromagnetism.integration.cee.device.NativeFluidPump;
+import com.electromagnetism.integration.cee.device.NativePumpBoundary;
+
 import com.george_vi.electroenergetics.content.electric_pump.ElectricPumpBlockEntity;
 import com.george_vi.electroenergetics.foundation.CEELang;
 import net.minecraft.ChatFormatting;

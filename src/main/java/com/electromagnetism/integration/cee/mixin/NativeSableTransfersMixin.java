@@ -1,6 +1,9 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.*;
+import com.electromagnetism.integration.cee.CeeDeviceIdentity;
+import com.electromagnetism.integration.cee.world.CircuitChanges;
+import com.electromagnetism.integration.cee.world.NativeSableTransfers;
+
 import com.george_vi.electroenergetics.devices.device.*;
 import com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData;
 import it.unimi.dsi.fastutil.longs.*;

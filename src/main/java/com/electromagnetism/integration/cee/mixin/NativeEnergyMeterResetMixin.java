@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeEnergyMeter;
+import com.electromagnetism.integration.cee.NativeEnergyMeter;
 import com.george_vi.electroenergetics.content.energy_meter.*;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.*;

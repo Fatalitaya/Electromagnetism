@@ -59,7 +59,7 @@ impl Plan {
             }
         }
         mid.operating_point = predictor;
-        c.integrate_storage_work(old, None, &mut mid)?;
+        c.integrate_storage_work(old, None, &mut mid, crate::solver::transient::Collocation::Radau)?;
         mid.time_seconds = stage_time;
         mid.source_phases.insert(
             c.branches[self.reference.source].clock_id(),
@@ -139,7 +139,7 @@ impl Plan {
         Ok(self.trajectories_agree(c, &fine, &finer, energy_floor).then(|| Trial::single(finer, 0.)))
     }
 
-    fn trajectories_agree(
+    pub(super) fn trajectories_agree(
         &self,
         c: &TransientCircuit,
         coarse: &AcceptedState,

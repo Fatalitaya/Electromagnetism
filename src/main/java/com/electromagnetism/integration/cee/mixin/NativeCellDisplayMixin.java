@@ -1,7 +1,7 @@
 package com.electromagnetism.integration.cee.mixin;
 
 import com.llamalad7.mixinextras.sugar.Local;
-import com.electromagnetism.integration.cee.nativebridge.NativeCellDisplay;
+import com.electromagnetism.integration.cee.display.NativeCellDisplay;
 import com.george_vi.electroenergetics.content.accumulator.AccumulatorBlockEntity;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.CompoundTag;

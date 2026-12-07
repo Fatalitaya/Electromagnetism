@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CeeMechanicalSource;
+import com.electromagnetism.integration.cee.CeeMechanicalSource;
 import com.george_vi.electroenergetics.content.rotor.AlternatorBrushesBlockEntity;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import com.simibubi.create.content.kinetics.base.IRotate;
@@ -21,7 +21,7 @@ import java.util.List;
  * voltage and stress.
  */
 @Mixin(value = AlternatorBrushesBlockEntity.class, remap = false)
-public abstract class NativeBrushesAccessMixin extends KineticBlockEntity implements CeeMechanicalSource,com.electromagnetism.integration.cee.nativebridge.NativeBrushAssembly {
+public abstract class NativeBrushesAccessMixin extends KineticBlockEntity implements CeeMechanicalSource,com.electromagnetism.integration.cee.device.NativeBrushAssembly {
     @org.spongepowered.asm.mixin.Shadow java.util.List<com.george_vi.electroenergetics.content.rotor.AlternatorRotorBlockEntity> rotors;
     @org.spongepowered.asm.mixin.Shadow BlockPos otherBrush;
     @org.spongepowered.asm.mixin.Unique private String electromagnetism$problem="";

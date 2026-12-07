@@ -6,8 +6,8 @@ use crate::{
     solver::dc::{BranchOperatingPoint, DcBranch, DcOperatingPoint},
 };
 use em_protocol::{
-    contract::{Id, PortId},
-    wire::{MAX_BRANCHES, Reader, Writer},
+    contract::{Id, MAX_BRANCHES, PortId},
+    wire::{Reader, Writer},
 };
 use std::collections::{HashMap, HashSet};
 

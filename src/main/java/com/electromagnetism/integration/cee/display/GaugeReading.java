@@ -1,7 +1,7 @@
 package com.electromagnetism.integration.cee.display;
 
 import com.electromagnetism.core.model.GaugeRange;
-import com.electromagnetism.integration.cee.nativebridge.NativeGauge;
+import com.electromagnetism.integration.cee.display.NativeGauge;
 import com.george_vi.electroenergetics.content.gauge.ElectricGaugeBlockEntity;
 import com.electromagnetism.core.model.MeterUnits;
 import net.minecraft.network.chat.MutableComponent;

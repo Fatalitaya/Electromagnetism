@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.NativeFuseHolderDisplay;
+import com.electromagnetism.integration.cee.display.NativeFuseHolderDisplay;
 import com.george_vi.electroenergetics.content.fuse.FuseHolderBlockEntity;
 import com.george_vi.electroenergetics.content.fuse.fuse_held.FuseHoldable;
 import net.createmod.catnip.data.Pair;
@@ -23,7 +23,7 @@ public abstract class NativeFuseHolderDisplayMixin implements NativeFuseHolderDi
     private void electromagnetism$commitCommands(CallbackInfo ci) {
         var be=(FuseHolderBlockEntity)(Object)this;
         if(be.getLevel() instanceof net.minecraft.server.level.ServerLevel level
-                && com.george_vi.electroenergetics.devices.device.DevicesSavedData.load(level).getDevice(be.getBlockPos()) instanceof com.electromagnetism.integration.cee.nativebridge.NativeFuseHolder holder)
+                && com.george_vi.electroenergetics.devices.device.DevicesSavedData.load(level).getDevice(be.getBlockPos()) instanceof com.electromagnetism.integration.cee.device.NativeFuseHolder holder)
             holder.electromagnetism$replaceSlotCommands();
     }
     @Unique private static void electromagnetism$identify(Pair<FuseHoldable,CompoundTag> slot) {

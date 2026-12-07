@@ -54,7 +54,6 @@ public class TransistorBlock extends DirectionalRolledDeviceBlock<TransistorDevi
         return ModDeviceTypes.NPN_TRANSISTOR.get();
     }
 
-    /** Read user settings from the block entity when creating the device. */
     @Override
     public CompoundTag getDefaultDeviceData(Level level, BlockPos pos, BlockState state) {
         CompoundTag tag = new CompoundTag();

@@ -10,7 +10,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import java.util.*;
 
 /** Keep instrument history in memory and send it to nearby subscribed players. */
-public class InstrumentBlockEntity extends SmartBlockEntity implements com.electromagnetism.integration.cee.nativebridge.CeeWaveformConsumer {
+public class InstrumentBlockEntity extends SmartBlockEntity implements com.electromagnetism.integration.cee.CeeWaveformConsumer {
     @Override public void onLoad() {
         super.onLoad();
         if (level instanceof ServerLevel server && getBlockState().getBlock() instanceof RadioBlock radio) {

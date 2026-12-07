@@ -28,18 +28,20 @@ var motorContacts=(function(pairs) {
     var Wire=type('com.george_vi.electroenergetics.simulation.infrastructure.WireData');
     var standard=type('com.george_vi.electroenergetics.CEEWireTypes').STANDARD.get();
     var data=type('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level);
-    var World=type('com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld');
+    var BranchIds=type('com.electromagnetism.integration.cee.BranchIds');
     function pos(a) {return new Pos(a[0],a[1],a[2]);}
     var cars=pairs.map(function(pair) {
         var a=pair[0],motor=pos(a.motor),front=pos(a.coupler),rear=pos(pair[1].coupler);
         var sources=[2,4,6].map(function(dx) {
             var source=data.deviceSD.getDevice(motor.offset(dx,0,0));
             if (!source) throw Error('Missing phase source');
-            return World.branchId(source,'main');
+            return BranchIds.branchId(source,'main');
         });
         if (!level.getBlockEntity(front) || !level.getBlockEntity(rear)) throw Error('Missing coupler');
+        var motorDevice=data.deviceSD.getDevice(motor);
+        if (!motorDevice) throw Error('Missing motor');
         return {motor:motor,front:front,rear:rear,track:a.track && pos(a.track),
-            sources:sources};
+            sources:sources,motorBranches:[0,1,2].map(function(phase){return BranchIds.branchId(motorDevice,'copper/'+phase);})};
     });
     function stamp() {return [Number(level.getGameTime()),Number(clock.nanoTime())/1e6];}
     function change(mode,ids,closed) {
@@ -71,8 +73,14 @@ var motorContacts=(function(pairs) {
     }
     function observe(ids) {
         var r=data.ticker.electromagnetism$nativeProgress().get();
+        var selected={},bound=true;
         var samples=ids.map(function(i) {
             var car=cars[i],be=level.getBlockEntity(car.front);
+            car.sources.concat(car.motorBranches).forEach(function(id){
+                var owner=data.ticker.electromagnetism$solvingDomain(id);
+                if (owner.isPresent()) selected[String(owner.get())]=false;
+                else bound=false;
+            });
             var readings=car.sources.map(function(id){
                 var line=data.ticker.electromagnetism$reading(id);
                 return line.isPresent()?[Number(line.get().rmsCurrent()),Number(line.get().windowEnd())]:[null,null];
@@ -80,11 +88,16 @@ var motorContacts=(function(pairs) {
             return [car.rear.equals(be.getCouplerPartner()),Number(level.getBlockEntity(car.motor).getSpeed()),
                 readings];
         });
-        var rejected=[];
+        var rejected=[],otherRejected=[];
         r.domains().forEach(function(domain) {
-            if (String(domain.diagnostic().status())==='REJECTED') rejected.push(String(domain.session()));
+            var id=String(domain.session()),status=String(domain.diagnostic().status());
+            if (id in selected) {
+                selected[id]=status==='READY' && domain.tick()===r.tick() && domain.lastCompletedTick()===domain.tick();
+                if (status==='REJECTED') rejected.push(id);
+            } else if (status==='REJECTED') otherRejected.push(id);
         });
-        return JSON.stringify([stamp(),String(r.diagnostic().status()),samples,rejected]);
+        var ready=bound && Object.keys(selected).every(function(id){return selected[id];});
+        return JSON.stringify([stamp(),ready,samples,rejected,otherRejected]);
     }
     return {change:change,observe:observe};
 })(PAIRS);JSON.stringify(true)
@@ -108,16 +121,18 @@ def main():
         groups.append(list(range(len(pairs))))
     outside = 0
     maximum = [0, 0]
+    other_rejected = set()
     for repeat in range(args.repeat):
         for group in groups:
             for closed in (False, True):
                 tick, start = evaluate(args.port, f"motorContacts.change({json.dumps(args.mode)},{group},{json.dumps(closed)})")
                 next_ms = None
                 while True:
-                    (now, ms), status, samples, rejected = evaluate(args.port, f"motorContacts.observe({group})")
+                    (now, ms), ready, samples, rejected, others = evaluate(args.port, f"motorContacts.observe({group})")
+                    other_rejected.update(others)
                     if now > tick and next_ms is None:
                         next_ms = ms - start
-                    if status == "REJECTED" or rejected:
+                    if rejected:
                         raise RuntimeError(f"Candidate rejected after {args.mode} at tick {now}: {rejected}")
                     settled = all(all(amps is not None and end is not None and abs(end-now*.05) < .052
                                       for amps, end in phases)
@@ -125,19 +140,20 @@ def main():
                                   and (phases[0][0] > .001 and abs(rpm) > 0 if closed else phases[0][0] < 1e-5)
                                   and (args.mode != "coupler" or paired == closed)
                                   for paired, rpm, phases in samples)
-                    if next_ms is not None and now >= tick+3 and settled:
+                    if ready and next_ms is not None and now >= tick+3 and settled:
                         break
                     # Create and SimuRail reacquire a rebuilt graph on game ticks.
                     # Measure the first advancing tick independently of wheel recovery.
                     if now-tick > 100 or ms-start > 60000:
-                        raise RuntimeError(f"{args.mode} closed={closed} cars={group} failed to settle: {samples}, {status}")
+                        raise RuntimeError(f"{args.mode} closed={closed} cars={group} failed to settle: "
+                                           f"{samples}, fixture_domains_ready={ready}, other_rejected={sorted(other_rejected)}")
                     time.sleep(.015)
                 maximum[closed] = max(maximum[closed], next_ms)
                 if next_ms > 1000:
                     outside += 1
                     print(f"Exceeded 1 s at tick {tick}, cars {group}, closed={closed}, {next_ms:.1f} ms", flush=True)
         print(json.dumps(dict(mode=args.mode, repetitions=repeat+1, max_open_ms=maximum[0],
-                              max_close_ms=maximum[1], outside_limit=outside)), flush=True)
+                              max_close_ms=maximum[1], outside_limit=outside, other_rejected=sorted(other_rejected))), flush=True)
     return int(outside != 0)
 
 

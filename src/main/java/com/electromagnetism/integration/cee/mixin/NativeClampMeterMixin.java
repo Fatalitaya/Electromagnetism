@@ -1,7 +1,7 @@
 package com.electromagnetism.integration.cee.mixin;
 
 import com.electromagnetism.integration.cee.display.MeterReading;
-import com.electromagnetism.integration.cee.nativebridge.NativeClampMeter;
+import com.electromagnetism.integration.cee.display.NativeClampMeter;
 import com.george_vi.electroenergetics.CEEDataComponents;
 import com.george_vi.electroenergetics.content.clamp_meter.ClampMeterItem;
 import com.george_vi.electroenergetics.content.linemans_stick.LinemansStickItem;

@@ -17,10 +17,6 @@ import com.tterrag.registrate.util.entry.BlockEntityEntry;
 
 import static com.electromagnetism.ElectromagnetismMod.REGISTRATE;
 
-/**
- * Bind block entity types to the blocks that share them and register renderers for dynamic
- * displays.
- */
 public class ModBlockEntityTypes {
     public static final BlockEntityEntry<AcMotorBlockEntity> AC_MOTOR =
             REGISTRATE.blockEntity("ac_motor", AcMotorBlockEntity::new)

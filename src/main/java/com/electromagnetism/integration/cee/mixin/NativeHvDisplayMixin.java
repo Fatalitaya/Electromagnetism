@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeHvDisplay;
+import com.electromagnetism.integration.cee.display.NativeHvDisplay;
 import com.george_vi.electroenergetics.content.transmission_distribution.hv_switch.HVSwitchBlockEntity;
 import org.spongepowered.asm.mixin.*;
 @Mixin(value=HVSwitchBlockEntity.class,remap=false)

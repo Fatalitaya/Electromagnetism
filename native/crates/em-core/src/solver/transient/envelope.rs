@@ -312,7 +312,7 @@ impl TransientCircuit {
                 };
                 let values = points.each_ref().map(|p| self.coordinates_of(p));
                 let mut trial = self
-                    .finish_game_stage(next, accuracy, points, phases, true)
+                    .finish_game_stage(next, accuracy, points, phases, true, super::Collocation::Radau)
                     .await?;
                 trial.game_stage = solved_stages;
                 Ok::<_, SolveError>((values, trial))

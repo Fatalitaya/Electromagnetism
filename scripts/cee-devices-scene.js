@@ -15,7 +15,7 @@ var SceneNode=Java.loadClass('com.george_vi.electroenergetics.foundation.nodes.I
 var SceneWire=Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.WireData');
 var SceneWireType=Java.loadClass('com.george_vi.electroenergetics.CEEWireTypes');
 var SceneScroll=Java.loadClass('com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour');
-var SceneWorld=Java.loadClass('com.electromagnetism.integration.cee.nativebridge.CeeNativeWorld');
+var SceneBranchIds=Java.loadClass('com.electromagnetism.integration.cee.BranchIds');
 var SceneTag=Java.loadClass('net.minecraft.nbt.CompoundTag');
 var sceneServer=Java.loadClass('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer();
 if(!sceneServer)throw new Error('No active server');
@@ -87,13 +87,12 @@ sceneRows.forEach(function(row){
     sceneLink(row,60,0,68,0);sceneLink(row,60,1,68,1);
     if(row.name==='relay'){sceneLink(row,52,0,56,0);sceneLink(row,52,1,56,1);}
 });
-// Check every registry entry and loaded chunk before modifying the world.
+// A missing block type or unloaded chunk would leave the scene partly built.
 sceneItems.forEach(function(item){
     if(!SceneRegistry.BLOCK.containsKey(SceneId.parse('electroenergetics:'+item.kind)))throw new Error('Missing registry entry '+item.kind);
     if(!sceneLevel.isLoaded(scenePosition(item.x,item.z)))throw new Error('Scene chunk is not loaded: '+item.x+','+item.z);
 });
 if(sceneAction==='setup'){
-    // Use observe for an occupied site. Setup requires an empty volume.
     var firstZ=loadFixture?64:8,lastZ=loadFixture?100:60;
     for(var sx=46;sx<=70;sx++)for(var sz=firstZ;sz<=lastZ;sz++)for(var sy=-60;sy<=-58;sy++){
         var check=new ScenePos(sx,sy,sz);
@@ -105,7 +104,7 @@ if(sceneAction==='setup'){
     sceneItems.forEach(function(item){
         var at=scenePosition(item.x,item.z),block=sceneBlock(item.kind),state=block.defaultBlockState();
         sceneLevel.setBlockAndUpdate(at.south(),floor);sceneLevel.setBlockAndUpdate(at,state);
-        // CEE records the placer as the device owner during placement.
+        // The energy meter needs a placer because CEE records its owner during placement.
         var placer=item.kind==='energy_meter'
             ?Java.loadClass('net.neoforged.neoforge.common.util.FakePlayerFactory').getMinecraft(sceneLevel):null;
         block.setPlacedBy(sceneLevel,at,state,placer,new SceneStack(block.asItem()));
@@ -122,7 +121,7 @@ if(sceneAction==='setup'){
         }
     });
 }else{
-    // Validate the whole fixture before changing sources or contacts.
+    // A mismatched fixture could apply the requested voltage to a different circuit.
     sceneItems.forEach(function(item){
         var at=scenePosition(item.x,item.z);
         if(!sceneLevel.getBlockState(at).is(sceneBlock(item.kind))||!sceneDevice(item.x,item.z))throw new Error('Fixture mismatch: '+at);
@@ -184,7 +183,7 @@ JSON.stringify({action:sceneAction,fixture:sceneFixture,dimension:'minecraft:ove
     note:sceneAction==='observe'?'Accepted readings':'Readings may precede this mutation; run observe on a subsequent game tick',
     devices:sceneItems.map(function(item){
         var device=sceneDevice(item.x,item.z),role=item.role==='source'||item.role==='coil_source'?'source/dc':'main';
-        var id=item.kind==='energy_meter'?SceneWorld.meterBranchId(device,0):SceneWorld.branchId(device,role);
+        var id=item.kind==='energy_meter'?SceneBranchIds.meterBranchId(device,0):SceneBranchIds.branchId(device,role);
         var tag=new SceneTag();device.write(tag);
         var at=scenePosition(item.x,item.z),be=sceneLevel.getBlockEntity(at),details=null;
         if(item.kind==='energy_meter'){
@@ -192,7 +191,7 @@ JSON.stringify({action:sceneAction,fixture:sceneFixture,dimension:'minecraft:ove
                 displayedWatts:be.activePower,displayedKwh:be.totalEnergy};
         }else if(item.kind==='redstone_potentiometer'){
             details={trackOhms:device.resistance,wiperPosition:device.progress,redstone:sceneLevel.getBestNeighborSignal(at),
-                secondTrack:sceneReading(SceneWorld.branchId(device,'track/1'))};
+                secondTrack:sceneReading(SceneBranchIds.branchId(device,'track/1'))};
         }else if(item.kind==='bulb'||item.kind==='buzzer'){
             var saved=be.saveWithoutMetadata(sceneLevel.registryAccess());
             details=item.kind==='bulb'?{lightFraction:saved.getFloat('Light')}:{deliveredVolts:saved.getDouble('Voltage')};

@@ -1,6 +1,6 @@
 package com.electromagnetism.integration.cee.mixin;
 
-import com.electromagnetism.integration.cee.nativebridge.CircuitChanges;
+import com.electromagnetism.integration.cee.world.CircuitChanges;
 import com.george_vi.electroenergetics.simulation.infrastructure.WireSimulationState;
 import net.minecraft.world.level.Level;
 import com.george_vi.electroenergetics.foundation.nodes.InWorldNodeConnection;

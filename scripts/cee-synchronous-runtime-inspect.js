@@ -1,11 +1,10 @@
-// Read advancement progress from the server without player interaction.
 var syncServer = Java.loadClass('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer();
 var syncData = Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(syncServer.overworld());
 var syncProgress = syncData.ticker.electromagnetism$nativeProgress();
 var syncResult = {status: String(syncData.ticker.electromagnetism$nativeStatus()), caughtUp: false,
     playerModified: false, domains: [], maxConcurrentSolves: 0, totalSolveMs: 0, slowestSolveMs: 0};
 if (syncProgress.isPresent()) {
-    var metrics = Java.loadClass('com.electromagnetism.integration.cee.nativebridge.CircuitMetrics').of(syncServer.overworld()).snapshot();
+    var metrics = Java.loadClass('com.electromagnetism.integration.cee.world.CircuitMetrics').of(syncServer.overworld()).snapshot();
     syncResult.captureAndMechanical = {capturedDevices:Number(metrics.capturedDevices()), fullWireCaptures:Number(metrics.fullWireCaptures()),
         rebuiltWires:Number(metrics.rebuiltWires()), lastTorqueNewtonMetres:Number(metrics.lastTorqueNewtonMetres()),
         rotationUpdates:Number(metrics.rotationUpdates()), capacityUpdates:Number(metrics.capacityUpdates()), stressUpdates:Number(metrics.stressUpdates())};

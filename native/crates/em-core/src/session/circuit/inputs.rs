@@ -13,7 +13,7 @@ impl CircuitSession {
         if r.session != self.revision.session || r.topology != self.revision.topology
             || r.parameters != self.revision.parameters || self.revision.sequence.checked_add(1) != Some(r.sequence)
             || input.start != self.accepted().time_seconds || !input.end.is_finite() || input.end <= input.start
-            || input.inputs.len() > em_protocol::wire::MAX_BRANCHES || !self.pending_events.is_empty()
+            || input.inputs.len() > em_protocol::contract::MAX_BRANCHES || !self.pending_events.is_empty()
         { return Err(rejected("Interval input revision, time or resource conflict")); }
         // A new tick may replace the unaccepted suffix of a failed tick. Check accepted time,
         // revision and pending effects before accepting the input.

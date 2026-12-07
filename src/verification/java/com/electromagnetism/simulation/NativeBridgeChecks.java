@@ -5,7 +5,6 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.concurrent.*;
 
-/** Solve an RC circuit in Rust through the JVM and DLL. */
 public final class NativeBridgeChecks {
     private static final int MAGIC = 0x424e4d45;
     private static ByteBuffer header(int operation, long handle) {
@@ -117,7 +116,7 @@ public final class NativeBridgeChecks {
         response(bytes(header(4,handle)),false); response(bytes(header(3,handle)),false);
         long resumed=response(create,true).getLong();
         byte[] clean=state(resumed);
-        byte[] corrupt=checkpoint.clone();corrupt[8]^=1; // Damage the inner format identifier.
+        byte[] corrupt=checkpoint.clone();corrupt[8]^=1; // Keep the outer envelope intact to exercise validation of the embedded snapshot.
         response(restore(resumed,corrupt),false);require(Arrays.equals(clean,state(resumed)),"failed restore changed state");
         response(restore(resumed,checkpoint),true);require(Arrays.equals(before,state(resumed)),"restored state differs");
         response(advance(resumed,1,0,1,2000),false); // A restored sequence watermark must reject replay.

@@ -1,6 +1,8 @@
 //! These domain types correspond to Java SimulationProtocol. The wire module defines their binary
 //! layout.
 
+pub const MAX_BRANCHES: usize = 4096;
+
 /// Reserve room for a full 16 kHz game tick and headroom on each of 32 channels.
 pub const MAX_WAVEFORM_SAMPLES: usize = 32 * 1024;
 
@@ -106,7 +108,7 @@ impl Advance {
     }
 }
 
-/// Record work counts per request. Duplicate requests return the original counts.
+/// Retries return the original counts so replaying a response reports the work of the same solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdvanceWork {
     pub attempted_steps: u32,

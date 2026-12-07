@@ -26,7 +26,8 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 CLASSIC = "9e8697466d96b2340ee546e5ba631c07c44cefe1"
-EXAMPLES = Path("native/crates/em-core/examples")
+EXAMPLES = Path("native/crates/em-ffi/examples")
+CLASSIC_EXAMPLES = Path("native/crates/em-core/examples")
 FIELDS = (
     ("mean V", .01, .01), ("RMS V", .01, .01), ("peak V", .01, .05),
     ("mean A", 1e-6, .01), ("RMS A", 1e-6, .01), ("peak A", 1e-6, .05),
@@ -42,8 +43,8 @@ def positive(value):
     return n
 
 
-def build(root, target, env):
-    command = [os.environ.get("CARGO", "cargo"), "build", "--release", "--locked", "-p", "em-core",
+def build(root, package, target, env):
+    command = [os.environ.get("CARGO", "cargo"), "build", "--release", "--locked", "-p", package,
                "--example", "scale_benchmark", "--target-dir", str(target), "--message-format=json-render-diagnostics"]
     output = subprocess.check_output(command, cwd=root / "native", env=env, text=True)
     artifacts = [json.loads(line) for line in output.splitlines()]
@@ -135,17 +136,19 @@ def prepare_replays(temp):
     with ZipFile(archive) as source:
         source.extractall(classic_root)
     driver = Path("comparison/bridge.rs")
-    (classic_root / EXAMPLES / driver.parent).mkdir()
-    shutil.copyfile(ROOT / EXAMPLES / driver, classic_root / EXAMPLES / driver)
+    (classic_root / CLASSIC_EXAMPLES / driver.parent).mkdir()
+    shutil.copyfile(ROOT / EXAMPLES / driver, classic_root / CLASSIC_EXAMPLES / driver)
     # Only replace the classic example's CLI. Both executables use the identical replay driver.
-    (classic_root / EXAMPLES / "scale_benchmark.rs").write_text(
+    (classic_root / CLASSIC_EXAMPLES / "scale_benchmark.rs").write_text(
         '#[path="comparison/bridge.rs"] mod bridge;\nfn main() {\n'
         '    let mut args = std::env::args_os().skip(1);\n'
         '    assert_eq!(args.next().unwrap(), "--bridge-comparison");\n'
         '    em_core::solver::with_helper(false, || bridge::run(args, |bytes, _| em_core::session::circuit::CircuitSession::from_snapshot(bytes).unwrap(), || 0));\n}\n', encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith("EM_")}
-    binaries = {name: build(root, temp / f"target-{name}", env)
-                for name, root in (("classic", classic_root), ("baked", ROOT))}
+    binaries = {
+        "classic": build(classic_root, "em-core", temp / "target-classic", env),
+        "baked": build(ROOT, "em-ffi", temp / "target-baked", env),
+    }
     seed = temp / "one-rpm.bin"
     subprocess.run([binaries["classic"], "--bridge-comparison", "prepare", seed], env=env, check=True)
     return binaries, seed, env

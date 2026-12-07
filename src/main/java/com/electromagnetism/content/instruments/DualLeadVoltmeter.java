@@ -1,6 +1,6 @@
 package com.electromagnetism.content.instruments;
 
-import com.electromagnetism.integration.cee.nativebridge.CeeSimulationAccess;
+import com.electromagnetism.integration.cee.CeeSimulationAccess;
 import com.electromagnetism.simulation.SimulationProtocol.*;
 import com.george_vi.electroenergetics.foundation.device.ElectricalDeviceBlock;
 import com.george_vi.electroenergetics.foundation.nodes.InWorldNode;

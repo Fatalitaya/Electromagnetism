@@ -9,7 +9,6 @@ import com.simibubi.create.content.kinetics.fan.processing.FanProcessingType;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.registries.DeferredRegister;
 
-/** Register fan processing types for the coil's smoking and blasting ranges. */
 public class ModFanProcessingTypes {
     private static final DeferredRegister<FanProcessingType> TYPES =
             DeferredRegister.create(CreateRegistries.FAN_PROCESSING_TYPE, ElectromagnetismMod.ID);

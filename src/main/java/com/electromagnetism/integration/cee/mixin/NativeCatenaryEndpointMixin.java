@@ -1,5 +1,5 @@
 package com.electromagnetism.integration.cee.mixin;
-import com.electromagnetism.integration.cee.nativebridge.NativeCatenaryEndpoint;
+import com.electromagnetism.integration.cee.wire.NativeCatenaryEndpoint;
 import com.george_vi.electroenergetics.content.railway_electrification.catenary.CatenaryHolderBlockEntity;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.nbt.*;

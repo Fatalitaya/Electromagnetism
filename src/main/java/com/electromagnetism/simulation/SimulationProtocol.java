@@ -10,6 +10,7 @@ import java.util.UUID;
 
 /** Immutable transaction types use SI units. NativeWireCodec defines the JNI byte layout. */
 public final class SimulationProtocol {
+    public static final int MAX_BRANCHES = 4096;
     public static final int MAX_WAVEFORM_SAMPLES = 32 * 1024;
     private SimulationProtocol() {}
 
@@ -274,7 +275,7 @@ public final class SimulationProtocol {
     public record IntervalInputs(Revision revision,double start,double end,List<IntervalValue> inputs) implements TickEdit {
         public IntervalInputs {
             Objects.requireNonNull(revision);inputs=List.copyOf(inputs);
-            if(!Double.isFinite(start)||!Double.isFinite(end)||start<0||end<=start||inputs.size()>4096)throw new IllegalArgumentException("Invalid input interval");
+            if(!Double.isFinite(start)||!Double.isFinite(end)||start<0||end<=start||inputs.size()>MAX_BRANCHES)throw new IllegalArgumentException("Invalid input interval");
         }
     }
 }
