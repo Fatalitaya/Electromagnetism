@@ -452,10 +452,12 @@ impl Matrix {
         // The stage reduction already failed its original-equation check.
         // Try the full pivoted system before compiling a second reduction.
         let full = self.permute(symbolic).await?;
-        match full.solve_permuted(rhs, symbolic, None).await {
-            Err(error) if error.retryable() => self.solve_newton_async(rhs, symbolic).await,
-            result => result,
+        if let Ok(solution) = full.solve_permuted(rhs, symbolic, None).await {
+            return Ok(solution);
         }
+        // Full elimination can also exhaust its fill/work budget on a
+        // system that the ordinary static condensation can still solve.
+        self.solve_newton_async(rhs, symbolic).await
     }
 
     async fn permute(&self, symbolic: &Symbolic) -> Result<Self, super::SolveError> {

@@ -1,8 +1,7 @@
 //! Statically condense series nodes while keeping observations, probes and checkpoints in full MNA
 //! coordinates.
-use crate::solver::progress::FactorUpdate;
 use super::{ColumnRows, FactorCache, Matrix, Row, Symbolic, MAX_ENTRIES, spend};
-use crate::solver::{SolveError, cooperative::checkpoint};
+use crate::solver::{SolveError, cooperative::checkpoint, progress::FactorUpdate};
 
 struct Pivot {
     row: usize,
@@ -58,7 +57,7 @@ impl Reduced {
             let kcl = &matrix.rows[node];
             let diagonal_pivot = node == current;
             if diagonal_pivot {
-                if kcl.get(&current).is_none() { continue; }
+                if removed[current] || kcl.get(&current).is_none() { continue; }
             } else if kcl.get(&current).is_none_or(|v| v.abs() != 1.0)
                 || kcl.get(&node).is_some()
                 || matrix.rows[current].get(&node).is_none_or(|v| v.abs() != 1.0)
