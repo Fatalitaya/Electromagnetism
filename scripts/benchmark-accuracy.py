@@ -127,6 +127,8 @@ def check(args, label, options, env):
         if args.ringing_boundary is not None:
             options.extend(["--boundary", args.ringing_boundary])
     candidate_env = dict(env, EM_BRIDGE_REDUCED="1") if args.reduced_bridge else env
+    if args.choke_predict:
+        candidate_env = dict(candidate_env, EM_CHOKE_PREDICT="1")
     actual = replay(args.binary, options, candidate_env, args.timeout)
     check_energy_balance(actual)
     ratio, detail = difference(reference, actual)
@@ -148,6 +150,8 @@ def main():
     parser.add_argument("--reference-binary", type=Path, help="reference executable (default: candidate in full-transient mode)")
     parser.add_argument("--plant-after-event", action="store_true",
                         help="check both intervals of the 560.1 s plant snapshot, including protection acknowledgement")
+    parser.add_argument("--choke-predict", action="store_true",
+                        help="enable pre-Newton choke step prediction only for candidate runs")
     parser.add_argument("--max-level", type=int, default=6, help="last reference refinement level")
     parser.add_argument("--timeout", type=float, default=300, help="maximum seconds per replay")
     args = parser.parse_args()

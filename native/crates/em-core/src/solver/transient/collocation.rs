@@ -39,7 +39,7 @@ impl Collocation {
 }
 
 impl TransientCircuit {
-    fn resistance(&self, i: usize) -> f64 {
+    pub(super) fn resistance(&self, i: usize) -> f64 {
         match self.branches[i].element {
             Element::Resistor { ohms } => ohms,
             Element::ThermalResistor(m) => {
@@ -96,7 +96,7 @@ impl TransientCircuit {
             })
     }
 
-    pub(super) fn choke_propagation_error(
+    pub(super) fn choke_swing(
         &self,
         mode: &ChokeMode,
         rule: Collocation,
@@ -120,6 +120,12 @@ impl TransientCircuit {
         let swing = ((last - old) / theta)
             .hypot(2.0 * curvature / (theta * theta))
             .max(0.5 * curvature.abs() * node * (1.0 - node));
+        Some((swing, theta))
+    }
+
+    pub(super) fn choke_propagation_error(
+        &self, rule: Collocation, h: f64, theta: f64, swing: f64,
+    ) -> Option<(f64, f64)> {
         let voltage_tolerance = 0.01 + 0.01 * swing;
         // Even opposite phases differ by at most twice the AC amplitude.
         if 2.0 * swing <= voltage_tolerance {
@@ -148,5 +154,36 @@ impl TransientCircuit {
             .max(h);
         let allowance = voltage_tolerance * h / window_seconds;
         Some((swing * propagation, allowance))
+    }
+
+    /// Predict the ordinary trial limit from the last accepted AC swing. This
+    /// history is discarded along with the integration budget at discontinuities.
+    pub(crate) fn choke_step_limit(&self, proposed: f64, minimum: f64) -> f64 {
+        if !super::choke_mode::predicting() || self.layout.chokes.modes.is_empty() {
+            return proposed;
+        }
+        let mut limit = proposed;
+        let credits = self.accepted.integration_budget.credits();
+        for mode in &self.layout.chokes.modes {
+            let Some(credit) = credits.get(mode.inductor) else { continue };
+            let swing = credit.choke_swing_volts;
+            if swing <= 0.0 || !swing.is_finite() || !self.underdamped_choke(mode) { continue; }
+            let Element::Inductor { henries } = self.branches[mode.inductor].element else { continue };
+            let Element::Capacitor { farads } = self.branches[mode.capacitor].element else { continue };
+            let period_scale = (henries * farads).sqrt();
+            let score = |h: f64| {
+                let rule = if self.use_lobatto(h) { Collocation::Lobatto } else { Collocation::Radau };
+                self.choke_propagation_error(rule, h, h / period_scale, swing)
+                    .map_or(0.0, |(defect, allowance)| defect / allowance)
+            };
+            if score(limit) <= 1.0 { continue; }
+            // Reuse the controller's dyadic ladder to preserve stage-factor cache hits.
+            // An unusually large proposal first returns to the first oscillation lobe.
+            let mut h = 2.0_f64.powf(limit.min(period_scale).log2().floor()).max(minimum);
+            while h > minimum && score(h) > 0.81 { h = (0.5 * h).max(minimum); }
+            if h < limit { super::choke_mode::clamp(self, mode, h); }
+            limit = limit.min(h);
+        }
+        limit
     }
 }

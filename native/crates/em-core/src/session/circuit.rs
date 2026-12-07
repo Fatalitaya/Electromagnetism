@@ -1114,6 +1114,14 @@ impl CircuitSession {
             let anchor = advancing.accepted().time_seconds;
             let restart_end = cursor.restart_end.take();
             let mut end = restart_end.unwrap_or(anchor + h).min(boundary);
+            if restart_end.is_none() && continuation.is_none() && self.localization.is_none()
+                && !exact_interval && !cursor.policy.backward_euler() && world_tick
+                && let Some(accuracy) = self.accuracy.filter(|a| a.gameplay())
+                && !crate::solver::transient::reference_replay()
+            {
+                let limit = advancing.choke_step_limit(end - anchor, accuracy.minimum_step);
+                end = end.min(anchor + limit);
+            }
             if end == anchor && h > 0.0 && boundary > anchor && (world_tick || advancing.game_interval)
                 && self.accuracy.is_some_and(Accuracy::gameplay)
                 && anchor.next_up() - anchor <= self.max_step_seconds

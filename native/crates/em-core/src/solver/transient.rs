@@ -11,6 +11,7 @@ use crate::{
 use em_protocol::contract::Diagnostic;
 
 mod collocation;
+pub(crate) mod choke_mode;
 pub(crate) use collocation::Collocation;
 mod islands;
 mod broadcast;

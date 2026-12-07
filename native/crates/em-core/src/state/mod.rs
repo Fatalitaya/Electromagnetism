@@ -119,6 +119,8 @@ impl MomentBudget {
 pub(crate) struct BranchBudget {
     pub work: [f64; 4],
     pub initialized: bool,
+    /// AC voltage amplitude from the last collocation polynomial in this window.
+    pub choke_swing_volts: f64,
     #[cfg(feature = "window-observations")]
     pub moments: [MomentBudget; 2],
     #[cfg(feature = "window-observations")]

@@ -48,6 +48,11 @@ impl TransientCircuit {
                 suggested.min(seed.source_step_limit())
             };
             let mut next = (start + limit).min(end);
+            if !policy.backward_euler() && !analytic && !sampled_radio && envelope.is_none()
+                && !super::super::reference_replay()
+            {
+                next = next.min(start + seed.choke_step_limit(next - start, accuracy.minimum_step));
+            }
             if !sampled_radio && seed.has_radio() {
                 next = next.min(seed.next_audio_boundary());
             }

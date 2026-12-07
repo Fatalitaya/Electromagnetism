@@ -111,7 +111,9 @@ pub fn profile_advance<T>(advance: impl FnOnce() -> T) -> T {
     struct Reset(bool);
     impl Drop for Reset { fn drop(&mut self) { PROFILE.set(self.0); } }
     let _reset = Reset(PROFILE.replace(true));
-    advance()
+    let result = advance();
+    super::transient::choke_mode::finish_profile();
+    result
 }
 pub fn last_advance_profile() -> AdvanceProfile { LAST.get() }
 
