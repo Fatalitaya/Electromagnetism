@@ -361,9 +361,9 @@ fn replay_details(session: &CircuitSession) -> String {
 // Trial-purpose clocks are disjoint on the replay thread. Matrix and Newton
 // clocks are nested within them and must not be added to the purpose totals.
 fn trial_timing_fields(p: &em_core::solver::replay_profile::ReplayProfile) -> String {
-    format!(r#""advance_trial_us":{},"protection_probe_trial_us":{},"protection_validation_trial_us":{},"ringing_trial_us":{}"#,
+    format!(r#""advance_trial_us":{},"protection_probe_trial_us":{},"protection_validation_trial_us":{},"ringing_trial_us":{},"harmonic_decisions":{:?}"#,
         p.advance_trials.as_micros(), p.probe_trials.as_micros(),
-        p.validation_trials.as_micros(), p.ringing_trials.as_micros())
+        p.validation_trials.as_micros(), p.ringing_trials.as_micros(), p.harmonic_decisions)
 }
 
 // This native snapshot captures the 128 rpm plant immediately before protection operates.

@@ -126,7 +126,8 @@ def check(args, label, options, env):
         options = ["--ringing-accuracy", str(args.ringing_cycles), options[1]]
         if args.ringing_boundary is not None:
             options.extend(["--boundary", args.ringing_boundary])
-    actual = replay(args.binary, options, env, args.timeout)
+    candidate_env = dict(env, EM_BRIDGE_REDUCED="1") if args.reduced_bridge else env
+    actual = replay(args.binary, options, candidate_env, args.timeout)
     check_energy_balance(actual)
     ratio, detail = difference(reference, actual)
     print(f"{label} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
@@ -136,8 +137,11 @@ def check(args, label, options, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: all checked-in .bin and .tick files)")
-    parser.add_argument("--ringing-cycles", type=int, choices=(1, 2, 4, 8),
-                        help="use the candidate macro solver on the loaded bridge tick")
+    bridge_mode = parser.add_mutually_exclusive_group()
+    bridge_mode.add_argument("--ringing-cycles", type=int, choices=(1, 2, 4, 8),
+                             help="use the candidate macro solver on the loaded bridge tick")
+    bridge_mode.add_argument("--reduced-bridge", action="store_true",
+                             help="enable loaded six-pulse bridge reduction only for candidate runs")
     parser.add_argument("--ringing-boundary", choices=("meters", "secondary-local"),
                         help="partition for the candidate ringing replay")
     parser.add_argument("--binary", type=Path, default=BINARY, help="candidate benchmark executable")

@@ -3,14 +3,18 @@ use super::*;
 
 impl Plan {
     pub(super) fn winding_ready(&self, c: &TransientCircuit) -> bool {
-        !radau::reference_replay()
-            && c.accepted.sampler.channels.is_empty()
-            && self.reference.linear_electrical_storage
-            && c.accepted.time_seconds >= *self.retry_after.lock().unwrap()
-            && c.linear_plan
-                .get()
-                .and_then(Option::as_ref)
-                .is_some_and(|p| p.supports_winding_forcing())
+        self.winding_blocker(c).is_none()
+    }
+
+    pub(super) fn winding_blocker(&self, c: &TransientCircuit) -> Option<&'static str> {
+        if radau::reference_replay() { return Some("reference-replay"); }
+        if !c.accepted.sampler.channels.is_empty() { return Some("sampled-winding"); }
+        if !self.reference.linear_electrical_storage { return Some("nonlinear-winding-network"); }
+        if c.accepted.time_seconds < *self.retry_after.lock().unwrap() { return Some("winding-retry-delay"); }
+        if !c.linear_plan.get().and_then(Option::as_ref).is_some_and(|p| p.supports_winding_forcing()) {
+            return Some("no-winding-forcing-plan");
+        }
+        None
     }
 
     pub(super) async fn winding_window(

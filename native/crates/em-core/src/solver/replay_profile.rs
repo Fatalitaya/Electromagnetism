@@ -4,6 +4,8 @@ use std::{cell::RefCell, time::{Duration, Instant}};
 
 #[derive(Default)]
 pub struct ReplayProfile {
+    /// Number of harmonic routing decisions by qualification, candidate path or fallback.
+    pub harmonic_decisions: std::collections::BTreeMap<&'static str, u64>,
     /// Active polling time by outer trial purpose. Includes all nested solver work.
     pub advance_trials: Duration,
     pub probe_trials: Duration,
@@ -70,6 +72,14 @@ pub fn collect<T>(run: impl FnOnce() -> T) -> (T, ReplayProfile) {
     let _reset = Reset;
     let result = run();
     (result, CURRENT.take().unwrap())
+}
+
+pub(crate) fn harmonic_decision(reason: &'static str) {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(profile) = slot {
+            *profile.harmonic_decisions.entry(reason).or_default() += 1;
+        }
+    });
 }
 
 pub fn poll<T>(run: impl FnOnce() -> T) -> T {
