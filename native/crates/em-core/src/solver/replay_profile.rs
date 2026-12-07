@@ -4,8 +4,12 @@ use std::{cell::RefCell, time::{Duration, Instant}};
 
 #[derive(Default)]
 pub struct ReplayProfile {
+    /// Candidate attempts and actual halvings grouped by the junction setting the initial bound.
+    pub line_search: std::collections::BTreeMap<&'static str, [u64; 2]>,
     /// Number of harmonic routing decisions by qualification, candidate path or fallback.
     pub harmonic_decisions: std::collections::BTreeMap<&'static str, u64>,
+    /// Model code of the first unsupported branch seen during each plan compilation.
+    pub harmonic_unsupported: std::collections::BTreeMap<[u64; 2], u32>,
     /// Active polling time by outer trial purpose. Includes all nested solver work.
     pub advance_trials: Duration,
     pub probe_trials: Duration,
@@ -74,10 +78,28 @@ pub fn collect<T>(run: impl FnOnce() -> T) -> (T, ReplayProfile) {
     (result, CURRENT.take().unwrap())
 }
 
+pub(crate) fn line_search(device: &'static str, attempts: u64, halvings: u64) {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(profile) = slot {
+            let counts = profile.line_search.entry(device).or_default();
+            counts[0] += attempts;
+            counts[1] += halvings;
+        }
+    });
+}
+
 pub(crate) fn harmonic_decision(reason: &'static str) {
     CURRENT.with_borrow_mut(|slot| {
         if let Some(profile) = slot {
             *profile.harmonic_decisions.entry(reason).or_default() += 1;
+        }
+    });
+}
+
+pub(crate) fn harmonic_unsupported(branch: &super::dc::DcBranch) {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(profile) = slot {
+            profile.harmonic_unsupported.entry(branch.id.0).or_insert_with(|| branch.element.parameters().0);
         }
     });
 }

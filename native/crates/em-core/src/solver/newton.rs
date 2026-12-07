@@ -27,6 +27,7 @@ thread_local! {
 
 /// Forward-oriented junction voltages use global Newton coordinates. A missing node is ground.
 pub(super) struct Junction {
+    kind: &'static str,
     anode: Option<usize>,
     cathode: Option<usize>,
     thermal_volts: f64,
@@ -36,21 +37,21 @@ pub(super) struct Junction {
 impl Junction {
     pub(super) fn collect(branch: &DcBranch, map: &[Option<usize>], out: &mut Vec<Self>) {
         use crate::model::{element::Element, rectifier::Rectifier};
-        let mut add = |a: usize, c: usize, reverse: bool, vt: f64, saturation: f64| {
+        let mut add = |kind, a: usize, c: usize, reverse: bool, vt: f64, saturation: f64| {
             let (anode, cathode) = if reverse { (map[c], map[a]) } else { (map[a], map[c]) };
             let critical_volts = vt * (vt.ln() - saturation.ln() - std::f64::consts::LN_2 / 2.0);
-            out.push(Self { anode, cathode, thermal_volts: vt, critical_volts });
+            out.push(Self { kind, anode, cathode, thermal_volts: vt, critical_volts });
         };
         match &branch.element {
             Element::Diode { saturation_amperes, thermal_volts, .. } =>
-                add(0, 1, false, *thermal_volts, *saturation_amperes),
+                add("diode", 0, 1, false, *thermal_volts, *saturation_amperes),
             Element::Rectifier(_) =>
-                add(0, 1, false, Rectifier::FORWARD_THERMAL_VOLTS, Rectifier::FORWARD_SATURATION_AMPERES),
+                add("rectifier", 0, 1, false, Rectifier::FORWARD_THERMAL_VOLTS, Rectifier::FORWARD_SATURATION_AMPERES),
             Element::Bipolar(m) => {
-                add(3, 1, m.pnp, m.thermal_volts, m.saturation_amperes);
-                add(3, 0, m.pnp, m.thermal_volts, m.saturation_amperes);
+                add("bipolar", 3, 1, m.pnp, m.thermal_volts, m.saturation_amperes);
+                add("bipolar", 3, 0, m.pnp, m.thermal_volts, m.saturation_amperes);
             }
-            Element::Mosfet(m) => add(1, 0, m.p_channel, m.thermal_volts, m.saturation_amperes),
+            Element::Mosfet(m) => add("mosfet", 1, 0, m.p_channel, m.thermal_volts, m.saturation_amperes),
             _ => {}
         }
     }
@@ -274,7 +275,7 @@ pub(super) async fn solve_compiled_async(
             return dc::point(branches, time, layout, &values).await.map_err(Into::into);
         }
     }
-    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, true, |i, values| evaluate(&branches[i], values)).await?;
+    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, true, |i, values| evaluate(&branches[i], values).map(NewtonRows::Element)).await?;
     dc::point(branches, time, layout, &x).await.map_err(Into::into)
 }
 
@@ -285,10 +286,40 @@ pub(super) fn balanced_local(e: &Evaluation, x: &[f64], row: usize) -> bool {
     magnitude.is_finite() && e.residual[row].abs() <= residual_tolerance(&e.residual_units[row]) + RTOL*magnitude
 }
 
+// Projected affine branches need just three equations, including their current pivot.
+enum NewtonRows {
+    Element(Evaluation),
+    Affine([f64; 3], [f64; 9]),
+}
+
+impl NewtonRows {
+    fn equations(&self) -> (&[f64], &[f64], &[ResidualUnit]) {
+        match self {
+            Self::Element(e) => (&e.residual, &e.residual_jacobian, &e.residual_units),
+            Self::Affine(r, j) => (r, j, &[ResidualUnit::Ampere, ResidualUnit::Ampere, ResidualUnit::Volt]),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LineSearch<'a> {
+    scales: &'a [f64],
+    residual_norm: f64,
+    alpha: f64,
+    chord: bool,
+}
+
+impl LineSearch<'_> {
+    fn accepts(&self, merit: f64) -> bool {
+        (!self.chord || merit <= 0.5 * self.residual_norm)
+            && (merit < self.residual_norm * (1.0 - 1e-4 * self.alpha) || merit <= 1.0)
+    }
+}
+
 async fn iterate(
     branches: &[DcBranch], layout: &Coordinates, initial_voltage_rows: &[InitialVoltageRow],
     step: Option<(&StepPlan, f64)>, mut x: Vec<f64>, full_coordinates: bool,
-    evaluate: impl Fn(usize, &[f64]) -> Result<Evaluation, super::SolveError>,
+    evaluate: impl Fn(usize, &[f64]) -> Result<NewtonRows, super::SolveError>,
 ) -> Result<(Vec<f64>, Vec<f64>), super::SolveError> {
     let n = layout.size;
     // At fixed time and step size, linear rows stay affine within a nonlinear domain. Cache
@@ -326,16 +357,17 @@ async fn iterate(
         let mapping = &layout.mappings[i];
         local.clear();
         local.extend(layout.local_values(i, &anchor));
-        let e = evaluate(i, &local)?;
+        let evaluated = evaluate(i, &local)?;
+        let (local_residual, local_jacobian, local_units) = evaluated.equations();
         for (lr, row) in mapping.iter().enumerate() {
             let Some(row) = *row else { continue };
-            fixed_residual[row] += e.residual[lr];
+            fixed_residual[row] += local_residual[lr];
             if row >= layout.node_count && layout.has_equation(i, lr) {
-                base_scales[row] = residual_tolerance(&e.residual_units[lr]);
+                base_scales[row] = residual_tolerance(&local_units[lr]);
             }
         }
         if step.is_none_or(|(plan, _)| plan.variable_linear[i]) {
-            layout.stamp(i, &e.residual_jacobian, &mut fixed)?;
+            layout.stamp(i, local_jacobian, &mut fixed)?;
         }
     }
     super::progress::assembled(timing);
@@ -346,11 +378,30 @@ async fn iterate(
     }
     let mut delta = Vec::new();
     let mut current_roundoff = vec![0.0; layout.node_count];
-    let mut assemble = async |x: &[f64], system: &mut AssembledSystem, direct: bool| -> Result<(), super::SolveError> {
+    let norm = |values: &[f64], scales: &[f64]| -> f64 {
+        values
+            .iter()
+            .zip(scales)
+            .fold(0.0_f64, |a, (v, s)| a.max((v / s).abs()))
+    };
+    // Constraint coefficients may share a column. Combine them once in the same
+    // order as the full sparse row so candidate residuals use identical arithmetic.
+    let constraint_matrix = if initial_voltage_rows.is_empty() { None } else {
+        let mut matrix = Matrix::new(n)?;
+        for constraint in initial_voltage_rows {
+            for &(col, value) in &constraint.coefficients {
+                matrix.add_solver(constraint.row, col, value)?;
+            }
+        }
+        Some(matrix)
+    };
+    let mut local_jacobians = Vec::new();
+    let mut assemble = async |x: &[f64], system: &mut AssembledSystem, direct: bool, search: Option<LineSearch<'_>>| -> Result<f64, super::SolveError> {
         let timing = super::progress::timer();
         let (residual, jacobian, scales) = system;
         residual.fill(0.0);
-        jacobian.restore_rows(&fixed, changing);
+        local_jacobians.clear();
+        if search.is_none() { jacobian.restore_rows(&fixed, changing); }
         scales.clone_from(&base_scales);
         if !direct {
             // Center affine rows at the initial guess to preserve the precision of balanced
@@ -371,12 +422,13 @@ async fn iterate(
             super::cooperative::checkpoint().await;
             local.clear();
             local.extend(layout.local_values(i, x));
-            let e = evaluate(i, &local)?;
+            let evaluated = evaluate(i, &local)?;
+            let (local_residual, local_jacobian, local_units) = evaluated.equations();
             let nonlinear_branch = nonlinear_row(b, &layout.mappings[i]);
             for (lr, row) in layout.mappings[i].iter().enumerate() {
                 if let Some(row) = *row {
                     let previous = residual[row];
-                    let contribution = e.residual[lr];
+                    let contribution = local_residual[lr];
                     let sum = previous + contribution;
                     // A weakly connected node can turn lost low bits of KCL into
                     // millivolts. Retain the rounding error of each terminal sum.
@@ -390,14 +442,46 @@ async fn iterate(
                     residual[row] = sum;
                     if !nonlinear_branch { continue; }
                     if row >= layout.node_count {
-                        scales[row] = residual_tolerance(&e.residual_units[lr]);
+                        scales[row] = residual_tolerance(&local_units[lr]);
                     }
                 }
             }
-            if nonlinear_branch { layout.stamp(i, &e.residual_jacobian, jacobian)?; }
+            if nonlinear_branch {
+                if search.is_some() {
+                    local_jacobians.extend_from_slice(local_jacobian);
+                } else {
+                    layout.stamp(i, local_jacobian, jacobian)?;
+                }
+            }
         }
         for (row, roundoff) in current_roundoff.iter().enumerate() {
             residual[row] += roundoff;
+        }
+        if let Some(matrix) = &constraint_matrix {
+            for constraint in initial_voltage_rows {
+                residual[constraint.row] = matrix.row_product(constraint.row, x);
+            }
+        }
+        if residual.iter().any(|v| !v.is_finite()) {
+            return Err(rejected("Non-finite Newton residual").into());
+        }
+        let merit = search.as_ref().map_or(0.0, |search| norm(residual, search.scales));
+        if search.is_some_and(|search| !search.accepts(merit)) {
+            super::progress::assembled(timing);
+            return Ok(merit);
+        }
+        // Build the next Jacobian only for an accepted iterate. Local derivative
+        // buffers come from the same constitutive evaluations as the residual.
+        if search.is_some() {
+            jacobian.restore_rows(&fixed, changing);
+            let mut derivatives = local_jacobians.as_slice();
+            for &i in nonlinear {
+                super::cooperative::checkpoint().await;
+                let width = layout.mappings[i].len();
+                let (local, rest) = derivatives.split_at(width * width);
+                layout.stamp(i, local, jacobian)?;
+                derivatives = rest;
+            }
         }
         for constraint in initial_voltage_rows {
             let row = constraint.row;
@@ -405,23 +489,16 @@ async fn iterate(
             for &(column, weight) in &constraint.coefficients {
                 jacobian.add_solver(row, column, weight)?;
             }
-            residual[row] = jacobian.row_product(row, x);
             scales[row] = VOLT_TOL;
         }
         for (row, scale) in scales.iter_mut().enumerate() {
             *scale += RTOL * jacobian.row_magnitude(row, x);
         }
-        if residual.iter().chain(scales.iter()).any(|v| !v.is_finite()) {
+        if scales.iter().any(|v| !v.is_finite()) {
             return Err(rejected("Non-finite Newton system").into());
         }
         super::progress::assembled(timing);
-        Ok(())
-    };
-    let norm = |values: &[f64], scales: &[f64]| -> f64 {
-        values
-            .iter()
-            .zip(scales)
-            .fold(0.0_f64, |a, (v, s)| a.max((v / s).abs()))
+        Ok(merit)
     };
     let mut direct = nonlinear.len() == branches.len();
     // Factor validity depends on time, step size, parameters and storage history. Piecewise
@@ -435,7 +512,7 @@ async fn iterate(
     let mut reuse_count = 0;
     let mut trial = Vec::with_capacity(n);
     let mut rhs = Vec::with_capacity(n);
-    assemble(&x, &mut system, direct).await?;
+    assemble(&x, &mut system, direct, None).await?;
     for _ in 0..ITERATIONS {
         if full_coordinates { super::replay_profile::full_newton_iteration(); }
         let _iteration = super::progress::newton_iteration();
@@ -444,7 +521,7 @@ async fn iterate(
             // Before accepting a candidate, check the residual and undamped correction on the
             // original equations, including storage terms.
             direct = true;
-            assemble(&x, &mut system, direct).await?;
+            assemble(&x, &mut system, direct, None).await?;
             residual_norm = norm(&system.0, &system.2);
         }
         let (residual, jacobian, scales) = &system;
@@ -505,10 +582,11 @@ async fn iterate(
                     let original = local[thermal_row];
                     local[thermal_row] = 0.0;
                     for _ in 0..8 {
-                        let e = evaluate(i, &local)?;
-                        let slope = e.residual_jacobian[thermal_row * local.len() + thermal_row];
+                        let evaluated = evaluate(i, &local)?;
+                        let (local_residual, local_jacobian, _) = evaluated.equations();
+                        let slope = local_jacobian[thermal_row * local.len() + thermal_row];
                         if slope == 0.0 { break; }
-                        let next = local[thermal_row] - e.residual[thermal_row] / slope;
+                        let next = local[thermal_row] - local_residual[thermal_row] / slope;
                         if !next.is_finite() || next == local[thermal_row] { break; }
                         local[thermal_row] = next;
                     }
@@ -518,7 +596,7 @@ async fn iterate(
                 }
             }
             if reconstructed {
-                assemble(&x, &mut system, true).await?;
+                assemble(&x, &mut system, true, None).await?;
                 if norm(&system.0, &system.2) > 1.0 {
                     continue;
                 }
@@ -528,32 +606,43 @@ async fn iterate(
         }
         if chord { reuse_count += 1; }
         let mut alpha = 1.0_f64;
+        let mut damping_device = "unlimited";
         for junction in junctions {
             super::cooperative::checkpoint().await;
-            alpha = alpha.min(junction.damping(&x, &correction));
+            let bound = junction.damping(&x, &correction);
+            if bound < alpha { alpha = bound; damping_device = junction.kind; }
         }
         let mut accepted = false;
+        let mut attempts = 0;
+        let mut halvings = 0;
         for _ in 0..BACKTRACKS {
+            attempts += 1;
             super::progress::backtrack();
             trial.clear();
             trial.extend(x.iter().zip(&correction).map(|(v, d)| v + alpha * d));
             if trial.iter().all(|v| v.is_finite()) {
-                if let Err(error) = assemble(&trial, &mut trial_system, direct).await {
-                    if chord && error.retryable() { break; }
-                    if !error.retryable() { return Err(error); }
-                    alpha *= 0.5;
-                    continue;
-                }
-                let merit = norm(&trial_system.0, scales);
+                let search = LineSearch { scales, residual_norm, alpha, chord };
+                let merit = match assemble(&trial, &mut trial_system, direct, Some(search)).await {
+                    Ok(merit) => merit,
+                    Err(error) => {
+                        if chord && error.retryable() { break; }
+                        if !error.retryable() { return Err(error); }
+                        halvings += 1;
+                        alpha *= 0.5;
+                        continue;
+                    }
+                };
                 if chord && merit > 0.5 * residual_norm { break; }
-                if merit < residual_norm * (1.0 - 1e-4 * alpha) || merit <= 1.0 {
+                if search.accepts(merit) {
                     super::replay_profile::newton_damping(alpha);
                     accepted = true;
                     break;
                 }
             }
+            halvings += 1;
             alpha *= 0.5;
         }
+        super::replay_profile::line_search(damping_device, attempts, halvings);
         if alpha < 1.0 || (chord && !accepted) { cached = None; }
         if !accepted && chord { continue; }
         if !accepted {
@@ -561,7 +650,7 @@ async fn iterate(
                 // Cancellation can hide a decrease in the original equations' residual. Retry from
                 // the same iterate.
                 direct = true;
-                assemble(&x, &mut system, direct).await?;
+                assemble(&x, &mut system, direct, None).await?;
                 continue;
             }
             return Err(residual_details("Newton line search failed",branches,layout,&system.0,&system.2).into());
@@ -570,6 +659,6 @@ async fn iterate(
         // The accepted line-search point carries its exact residual and Jacobian.
         std::mem::swap(&mut system, &mut trial_system);
     }
-    assemble(&x,&mut system,true).await?;
+    assemble(&x,&mut system,true,None).await?;
     Err(residual_details("Newton iteration budget exhausted",branches,layout,&system.0,&system.2).into())
 }

@@ -111,13 +111,16 @@ impl Response {
                 Element::Resistor { .. } | Element::Meter { .. }
                 | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Windings(_)
                 | Element::Regulator(_) | Element::ThermalResistor(_) | Element::TappedWire(_) => {}
-                _ => return Err("unsupported-device"),
+                _ => {
+                    super::super::replay_profile::harmonic_unsupported(branch);
+                    return Err("unsupported-device");
+                }
             }
         }
         let (source, hz) = source.ok_or("missing-clock")?;
         if !requires_cycle_validation && (!circuit.game_interval
             || !matches!(circuit.branches[source].element, Element::AcShaft { .. })) {
-            return Err("source-outside-game-interval");
+            return Err("requires-game-shaft");
         }
         // Symbolic ordering runs synchronously. Send larger systems to the budget-aware general
         // solver.
