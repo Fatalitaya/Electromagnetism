@@ -369,7 +369,7 @@ impl TransientCircuit {
                 let old = self.accepted.operating_point.branches[i].voltage;
                 let last = b.branches[i].voltage;
                 let Some((swing,theta)) = self.choke_swing(mode, rule, h, [old, a.branches[i].voltage, last]) else { continue };
-                credits[i].choke_swing_volts = swing;
+                credits[i].choke_swing_volts[self.choke_terminal(mode)] = swing;
                 super::choke_mode::observe(self, mode, rule, h, theta, swing, &a, &b);
                 if let Some((defect,allowance)) = self.choke_propagation_error(rule, h, theta, swing) {
                     let score = defect / allowance;

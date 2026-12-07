@@ -39,6 +39,12 @@ impl Collocation {
 }
 
 impl TransientCircuit {
+    pub(super) fn choke_terminal(&self, mode: &ChokeMode) -> usize {
+        let negative = self.branches[mode.inductor].negative;
+        let lead = &self.branches[mode.lead];
+        usize::from(lead.positive == negative || lead.negative == negative)
+    }
+
     pub(super) fn resistance(&self, i: usize) -> f64 {
         match self.branches[i].element {
             Element::Resistor { ohms } => ohms,
@@ -159,14 +165,16 @@ impl TransientCircuit {
     /// Predict the ordinary trial limit from the last accepted AC swing. This
     /// history is discarded along with the integration budget at discontinuities.
     pub(crate) fn choke_step_limit(&self, proposed: f64, minimum: f64) -> f64 {
-        if !super::choke_mode::predicting() || self.layout.chokes.modes.is_empty() {
+        if proposed <= minimum || !proposed.is_finite() || !super::choke_mode::predicting()
+            || self.layout.chokes.modes.is_empty()
+        {
             return proposed;
         }
         let mut limit = proposed;
         let credits = self.accepted.integration_budget.credits();
         for mode in &self.layout.chokes.modes {
             let Some(credit) = credits.get(mode.inductor) else { continue };
-            let swing = credit.choke_swing_volts;
+            let swing = credit.choke_swing_volts[self.choke_terminal(mode)];
             if swing <= 0.0 || !swing.is_finite() || !self.underdamped_choke(mode) { continue; }
             let Element::Inductor { henries } = self.branches[mode.inductor].element else { continue };
             let Element::Capacitor { farads } = self.branches[mode.capacitor].element else { continue };
@@ -176,7 +184,8 @@ impl TransientCircuit {
                 self.choke_propagation_error(rule, h, h / period_scale, swing)
                     .map_or(0.0, |(defect, allowance)| defect / allowance)
             };
-            if score(limit) <= 1.0 { continue; }
+            let predicted = score(limit);
+            if !predicted.is_finite() || predicted <= 1.0 { continue; }
             // Reuse the controller's dyadic ladder to preserve stage-factor cache hits.
             // An unusually large proposal first returns to the first oscillation lobe.
             let mut h = 2.0_f64.powf(limit.min(period_scale).log2().floor()).max(minimum);

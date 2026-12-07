@@ -40,11 +40,17 @@ struct Stats {
     max_rms_current_error_a: f64,
     max_peak_voltage_error_v: f64,
     max_stored_energy_error_j: f64,
+    cycle_windows: u64,
+    cycle_windows_within_budget: u64,
+    cycle_max_voltage_error_v: f64,
+    cycle_max_current_error_a: f64,
+    cycle_max_port_work_error_j: f64,
 }
 
 type ModeIds = [[u64; 2]; 4];
 thread_local! {
     static STATS: RefCell<BTreeMap<ModeIds, Stats>> = RefCell::new(BTreeMap::new());
+    static WINDOWS: RefCell<BTreeMap<ModeIds, Vec<Knot>>> = RefCell::new(BTreeMap::new());
 }
 
 fn ids(c: &TransientCircuit, m: &ChokeMode) -> ModeIds {
@@ -53,6 +59,7 @@ fn ids(c: &TransientCircuit, m: &ChokeMode) -> ModeIds {
 
 pub(crate) fn finish_profile() {
     if tracing() {
+        WINDOWS.with_borrow_mut(BTreeMap::clear);
         let all = STATS.with_borrow_mut(std::mem::take);
         eprintln!("choke_modes_observed={}", all.len());
         for (ids, stats) in all {
@@ -170,6 +177,210 @@ impl Signal {
     }
 }
 
+/// Exterior voltage and current are prescribed independently. Current is
+/// positive into the capacitor node. Internal signs follow the L--lead--C path.
+#[derive(Clone, Copy)]
+struct Knot {
+    seconds: f64,
+    lead_ohms: f64,
+    parallel_ohms: f64,
+    i: f64,
+    vc: f64,
+    vi: f64,
+    cap_amps: f64,
+    port_volts: f64,
+    port_amps: f64,
+}
+
+struct Model {
+    l: f64,
+    f: f64,
+    rs: f64,
+    rp: f64,
+    si: f64,
+    sv: f64,
+    matrix: [f64; 4],
+    determinant: f64,
+    decay: f64,
+    omega: f64,
+}
+
+impl Model {
+    fn new(c: &TransientCircuit, m: &ChokeMode) -> Option<Self> {
+        let ind = &c.branches[m.inductor];
+        let cap = &c.branches[m.capacitor];
+        let lead = &c.branches[m.lead];
+        let Element::Inductor { henries: l } = ind.element else {
+            return None;
+        };
+        let Element::Capacitor { farads: f } = cap.element else {
+            return None;
+        };
+        let rs = c.resistance(m.lead);
+        let rp = c.resistance(m.parallel);
+        let private = if c.choke_terminal(m) == 1 {
+            ind.negative
+        } else {
+            ind.positive
+        };
+        let output = if lead.positive == private {
+            lead.negative
+        } else {
+            lead.positive
+        };
+        let si = if ind.negative == private { 1.0 } else { -1.0 };
+        let sv = if cap.positive == output { 1.0 } else { -1.0 };
+        let r = rp / (rp + rs);
+        let matrix = [-r * rs / l, -r / l, r / f, -r / (rp * f)];
+        let determinant = r / (l * f);
+        let decay = -0.5 * (matrix[0] + matrix[3]);
+        let omega = (determinant - decay * decay).sqrt();
+        Some(Self {
+            l,
+            f,
+            rs,
+            rp,
+            si,
+            sv,
+            matrix,
+            determinant,
+            decay,
+            omega,
+        })
+    }
+
+    fn knot(&self, c: &TransientCircuit, m: &ChokeMode) -> Knot {
+        let points = &c.accepted.operating_point.branches;
+        let i = self.si * points[m.inductor].current;
+        let vi = self.si * points[m.inductor].voltage;
+        let vc = self.sv * points[m.capacitor].voltage;
+        let cap_amps = self.sv * points[m.capacitor].current;
+        let lead_amps = i + vi / self.rp;
+        Knot {
+            seconds: c.accepted.time_seconds,
+            lead_ohms: self.rs,
+            parallel_ohms: self.rp,
+            i,
+            vc,
+            vi,
+            cap_amps,
+            port_volts: vi + self.rs * lead_amps + vc,
+            port_amps: cap_amps - lead_amps,
+        }
+    }
+
+    /// With a linear drive, equilibrium moves at a constant rate. Subtract its
+    /// ramp to recover the same homogeneous equations for the derivatives.
+    fn signals(&self, k: Knot, i_slope: f64, vc_slope: f64) -> [Signal; 3] {
+        let [a, b, g, d] = self.matrix;
+        let di = k.vi / self.l - i_slope;
+        let dv = k.cap_amps / self.f - vc_slope;
+        let signal = |initial: f64, slope: f64, cosine: f64| Signal {
+            initial,
+            cosine,
+            sine: (slope + self.decay * cosine) / self.omega,
+        };
+        [
+            signal(k.i, di, (d * di - b * dv) / self.determinant),
+            signal(k.vc, dv, (a * dv - g * di) / self.determinant),
+            signal(k.vi, self.l * (a * di + b * dv), k.vi - self.l * i_slope),
+        ]
+    }
+}
+
+/// Hold out all interior port inputs for an entire observed oscillation.
+/// Each endpoint supplies only the exterior voltage and injection; the
+/// internal state starts from the first accepted knot.
+pub(crate) fn accepted(c: &TransientCircuit) {
+    if !tracing() {
+        return;
+    }
+    for mode in &c.layout.chokes.modes {
+        let Some(model) = Model::new(c, mode) else {
+            continue;
+        };
+        if !(model.omega.is_finite() && model.omega > 0.0) {
+            continue;
+        }
+        let period = std::f64::consts::TAU / model.omega;
+        let k = model.knot(c, mode);
+        let key = ids(c, mode);
+        WINDOWS.with_borrow_mut(|windows| {
+            let knots = windows.entry(key).or_default();
+            if let Some(last) = knots.last() {
+                let dt = k.seconds - last.seconds;
+                if dt <= 0.0
+                    || dt > period / 8.0
+                    || last.lead_ohms != k.lead_ohms
+                    || last.parallel_ohms != k.parallel_ohms
+                {
+                    knots.clear();
+                } else if dt < period / 128.0 {
+                    return;
+                }
+            }
+            knots.push(k);
+            let first = knots[0];
+            let h = k.seconds - first.seconds;
+            if h < period {
+                return;
+            }
+            let i_slope = -(k.port_amps - first.port_amps) / h;
+            let vc_slope = (k.port_volts - first.port_volts) / h - model.rs * i_slope;
+            let [i, vc, vi] = model.signals(first, i_slope, vc_slope);
+            let mut score = 0.0_f64;
+            let mut voltage_error = 0.0_f64;
+            let mut current_error = 0.0_f64;
+            let mut work = 0.0;
+            let mut work_error = 0.0;
+            let mut previous_power =
+                first.port_volts * (first.i + first.vi / model.rp) + first.port_amps * first.vc;
+            let mut previous_error = 0.0;
+            let mut previous_t = 0.0;
+            for actual in &knots[1..] {
+                let t = actual.seconds - first.seconds;
+                let ip = i.at(model.decay, model.omega, t) + i_slope * t;
+                let vcp = vc.at(model.decay, model.omega, t) + vc_slope * t;
+                let vip = vi.at(model.decay, model.omega, t);
+                let id = (ip - actual.i).abs();
+                let vcd = (vcp - actual.vc).abs();
+                let vid = (vip - actual.vi).abs();
+                current_error = current_error.max(id);
+                voltage_error = voltage_error.max(vcd).max(vid);
+                score = score
+                    .max(id / (1e-6 + 0.01 * actual.i.abs()))
+                    .max(vcd / (0.01 + 0.01 * actual.vc.abs()))
+                    .max(vid / (0.01 + 0.01 * actual.vi.abs()));
+                let fraction = t / h;
+                let u = first.port_volts + (k.port_volts - first.port_volts) * fraction;
+                let j = first.port_amps + (k.port_amps - first.port_amps) * fraction;
+                let power = actual.port_volts * (actual.i + actual.vi / model.rp)
+                    + actual.port_amps * actual.vc;
+                let power_error = u * (ip + vip / model.rp) + j * vcp - power;
+                let half_dt = 0.5 * (t - previous_t);
+                work += half_dt * (power + previous_power);
+                work_error += half_dt * (power_error + previous_error);
+                previous_t = t;
+                previous_power = power;
+                previous_error = power_error;
+            }
+            STATS.with_borrow_mut(|all| {
+                let s = all.entry(key).or_default();
+                s.cycle_windows += 1;
+                s.cycle_max_voltage_error_v = s.cycle_max_voltage_error_v.max(voltage_error);
+                s.cycle_max_current_error_a = s.cycle_max_current_error_a.max(current_error);
+                s.cycle_max_port_work_error_j = s.cycle_max_port_work_error_j.max(work_error.abs());
+                if score.is_finite() && score <= 1.0 && work_error.abs() <= 1e-9 + 0.01 * work.abs()
+                {
+                    s.cycle_windows_within_budget += 1;
+                }
+            });
+            knots.clear();
+            knots.push(k);
+        });
+    }
+}
+
 pub(super) fn observe(
     c: &TransientCircuit,
     m: &ChokeMode,
@@ -183,48 +394,20 @@ pub(super) fn observe(
     if !tracing() {
         return;
     }
-    let old = &c.accepted.operating_point.branches;
-    let cap = &c.branches[m.capacitor];
-    let lead = &c.branches[m.lead];
-    let ind = &c.branches[m.inductor];
-    let Element::Inductor { henries: l } = ind.element else {
+    let Some(model) = Model::new(c, m) else {
         return;
     };
-    let Element::Capacitor { farads: f } = cap.element else {
-        return;
-    };
-    let rs = c.resistance(m.lead);
-    let rp = c.resistance(m.parallel);
-    // Orient i from the exterior inductor pin through the private L/R/lead
-    // junction. Orient capacitor voltage from the lead end to its other pin.
-    let junction = if ind.positive == lead.positive || ind.positive == lead.negative {
-        ind.positive
-    } else {
-        ind.negative
-    };
-    let output = if lead.positive == junction {
-        lead.negative
-    } else {
-        lead.positive
-    };
-    let si = if ind.negative == junction { 1.0 } else { -1.0 };
-    let sv = if cap.positive == output { 1.0 } else { -1.0 };
-    let i = si * old[m.inductor].current;
-    let vc = sv * old[m.capacitor].voltage;
-    let vi = si * old[m.inductor].voltage;
-    let di = vi / l;
-    let dv = sv * old[m.capacitor].current / f;
-    let r = rp / (rp + rs);
-    // For constant exterior voltage and external current into the capacitor
-    // node, x''=A*x' for x=[i_L,v_C]. The accepted derivatives account for
-    // both exterior inputs, including any parallel load on the capacitor.
-    let a = -r * rs / l;
-    let b = -r / l;
-    let g = r / f;
-    let d = -r / (rp * f);
-    let det = r / (l * f);
-    let decay = -0.5 * (a + d);
-    let omega = (det - decay * decay).sqrt();
+    let knot = model.knot(c, m);
+    let Knot { i, vc: _, vi, .. } = knot;
+    let Model {
+        l,
+        f,
+        si,
+        sv,
+        decay,
+        omega,
+        ..
+    } = model;
     STATS.with_borrow_mut(|all| {
         let stats = all.entry(ids(c, m)).or_default();
         match rule {
@@ -238,19 +421,13 @@ pub(super) fn observe(
         };
         stats.propagation_over_budget += u64::from(over(swing));
         if let Some(previous) = c.accepted.integration_budget.credits().get(m.inductor) {
-            stats.predicted_over_budget += u64::from(over(previous.choke_swing_volts));
+            stats.predicted_over_budget +=
+                u64::from(over(previous.choke_swing_volts[c.choke_terminal(m)]));
         }
         if !(omega.is_finite() && omega > 0.0) {
             return;
         }
-        let state = |initial: f64, derivative: f64, cosine: f64| Signal {
-            initial,
-            cosine,
-            sine: (derivative + decay * cosine) / omega,
-        };
-        let current = state(i, di, (d * di - b * dv) / det);
-        let voltage = state(vc, dv, (a * dv - g * di) / det);
-        let inductor_voltage = state(vi, l * (a * di + b * dv), vi);
+        let [current, voltage, inductor_voltage] = model.signals(knot, 0.0, 0.0);
         let ir = si * end.branches[m.inductor].current;
         let vr = sv * end.branches[m.capacitor].voltage;
         let predicted_i = current.at(decay, omega, h);
