@@ -320,6 +320,16 @@ impl Matrix {
         self.rows[row].0.clear();
     }
 
+    pub(super) fn principal_block(&self, owned: &[usize]) -> Result<Matrix, super::SolveError> {
+        let mut block = Matrix::new(owned.len())?;
+        for (i, &row) in owned.iter().enumerate() {
+            for (&col, &value) in self.rows[row].iter() {
+                if let Ok(j) = owned.binary_search(&col) { block.append(i,j,value)?; }
+            }
+        }
+        Ok(block)
+    }
+
     pub(super) fn row_product(&self, row: usize, x: &[f64]) -> f64 {
         self.rows[row].iter().map(|(&col, &value)| value * x[col]).sum()
     }

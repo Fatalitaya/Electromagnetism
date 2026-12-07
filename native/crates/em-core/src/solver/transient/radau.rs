@@ -4,8 +4,8 @@ use crate::solver::{SolveError, cooperative::checkpoint, progress, sparse::Matri
 // A⁻¹ converts stage charge increments to time derivatives.
 pub(super) const INVERSE: [[f64; 2]; 2] = [[1.5, 0.5], [-4.5, 2.5]];
 
-#[derive(Clone, Copy, PartialEq)]
-enum StageAssembly<'a> { Full, Lobatto, Automatic, Unforced, RequirePorts, PolishBridge(&'a [Vec<f64>; 2]) }
+#[derive(Clone, Copy)]
+pub(super) enum StageAssembly<'a> { Full, Lobatto, Automatic, Unforced, RequirePorts, PolishBridge(&'a [Vec<f64>; 2]), Partition(ringing::Partition<'a>) }
 
 // Bind both heap-backed models and fixed-size electrothermal stamps to the
 // same stage assembly loop. Both evaluations live through the coupled stamp.
@@ -348,20 +348,23 @@ impl TransientCircuit {
         self.radau_stages(seed,h,t,phases,StageAssembly::Lobatto).await
     }
 
-    async fn radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2],
+    pub(super) async fn radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2],
         phases: &[Phases; 2], mode: StageAssembly<'_>) -> Result<[dc::DcOperatingPoint; 2], SolveError> {
-        let rule = if mode == StageAssembly::Lobatto { Collocation::Lobatto } else { Collocation::Radau };
-        let full_equations = matches!(mode, StageAssembly::Full | StageAssembly::PolishBridge(_));
+        if !matches!(mode, StageAssembly::Partition(_)) {
+            ringing::network_solve(seed.time_seconds);
+        }
+        let rule = if matches!(mode, StageAssembly::Lobatto) { Collocation::Lobatto } else { Collocation::Radau };
+        let full_equations = matches!(mode, StageAssembly::Full | StageAssembly::PolishBridge(_) | StageAssembly::Partition(_));
         progress::game_stage();
         if self.branches.iter().any(|b| matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
             progress::carrier_step(false);
         }
         let end = t[1];
         if !full_equations && rule == Collocation::Radau && let Some(plan) = self.linear_storage_plan().await?
-            && (mode != StageAssembly::RequirePorts || self.layout.series.as_ref()
+            && (!matches!(mode, StageAssembly::RequirePorts) || self.layout.series.as_ref()
                 .is_some_and(|p| p.reduces_linear_stages())) {
             let n = self.layout.size;
-            let forcing = (mode == StageAssembly::Automatic).then(|| self.radau_forcing(seed, h))
+            let forcing = matches!(mode, StageAssembly::Automatic).then(|| self.radau_forcing(seed, h))
                 .flatten().map(|f| f.storage_rows(&self.branches));
             match plan.stages(self, seed, h, phases, forcing.as_deref()).await {
                 Ok((x, verified)) if match verified {
@@ -423,7 +426,7 @@ impl TransientCircuit {
         let symbolic = self.layout.coupled_pattern();
         progress::newton_trial();
         let assembly = progress::timer();
-        let forcing_rows = (mode == StageAssembly::Automatic)
+        let forcing_rows = matches!(mode, StageAssembly::Automatic)
             .then(|| self.radau_forcing(seed, h)).flatten()
             .map(|forcing| forcing.storage_rows(&self.branches));
         let mut local_values = Vec::new();
@@ -522,6 +525,21 @@ impl TransientCircuit {
             }
             Ok(())
         };
+
+        if let StageAssembly::Partition(block) = mode {
+            let cutsets = self.short_step_cutsets(&history, h)?;
+            let stages = block.solve(self, x, cutsets.as_deref().map_or(&[][..], Vec::as_slice),
+                |x, delta, jac, residual, tolerance| {
+                    for i in 0..self.branches.len() {
+                        stamp(i, x, delta, Some(&mut *jac), residual, tolerance)?;
+                    }
+                    Ok(())
+                }).await?;
+            return Ok([
+                dc::point(&self.branches, t[0], &self.layout, &stages[..n]).await?,
+                dc::point(&self.branches, t[1], &self.layout, &stages[n..]).await?,
+            ]);
+        }
 
         // Eliminate i = I(v) from terminal KCL. Neither the junction law nor its
         // differential conductance depends on temperature. Recover current and the
@@ -711,6 +729,7 @@ impl TransientCircuit {
         let iteration_limit = if matches!(mode, StageAssembly::PolishBridge(_)) { 3 } else { 20 };
         while iterations < iteration_limit {
             checkpoint().await;
+            crate::solver::replay_profile::full_newton_iteration();
             let _iteration = progress::newton_iteration();
             let assembly = progress::timer();
             jacobian.restore_rows(&fixed, &changing);
@@ -789,7 +808,7 @@ impl TransientCircuit {
             };
             let dx = match reduced {
                 Some(dx) => dx,
-                None if mode == StageAssembly::RequirePorts => {
+                None if matches!(mode, StageAssembly::RequirePorts) => {
                     return Err(rejected("Port stage comparison requires a successful reduced solve").into());
                 }
                 None if affine.is_some() => affine.as_ref().unwrap().solve(&rhs,symbolic).await.map_err(SolveError::radau_newton)?,

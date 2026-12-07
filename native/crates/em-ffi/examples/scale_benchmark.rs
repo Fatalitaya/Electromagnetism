@@ -19,6 +19,9 @@
 //! before triggering a later contact change. A transaction reaching 100 slices also gets a
 //! separate capture identified by world tick and revision. EM_NATIVE_TICK_LOG selects a file
 //! for cumulative per-domain profiles. The phase-open fixture removes a live motor lead.
+//! plant-reload-a.tick and plant-reload-b.tick are the first slow requests from two
+//! 128 RPM plants on world reload with two loaded railway rigs. Use --profile on each
+//! to replay to the first protection boundary without the game deadline.
 //! The train-power-loss fixture records the thermal roundoff case after disconnecting the line.
 //! The three-phase-bridge fixtures model a 256 RPM alternator feeding six rated rectifiers.
 //! `open` and `loaded` (1 kΩ) start at 0.05 s. `pretrip` starts at 0.55 s after the
@@ -353,6 +356,14 @@ fn replay_details(session: &CircuitSession) -> String {
     format!(r#""local_values":{locals:?},"torque_seconds":{torque_seconds:?},"waveforms":{samples:?},"energy_residual_joules":{balance},"event_branches":{events:?}"#)
 }
 
+// Trial-purpose clocks are disjoint on the replay thread. Matrix and Newton
+// clocks are nested within them and must not be added to the purpose totals.
+fn trial_timing_fields(p: &em_core::solver::replay_profile::ReplayProfile) -> String {
+    format!(r#""advance_trial_us":{},"protection_probe_trial_us":{},"protection_validation_trial_us":{},"ringing_trial_us":{}"#,
+        p.advance_trials.as_micros(), p.probe_trials.as_micros(),
+        p.validation_trials.as_micros(), p.ringing_trials.as_micros())
+}
+
 // This native snapshot captures the 128 rpm plant immediately before protection operates.
 fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
     use em_protocol::contract::{IntervalInputs, WaveformSubscription};
@@ -422,10 +433,14 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
         let mut revision = session.revision();
         revision.sequence += 1;
         let clock = Instant::now();
-        let result = em_core::solver::profile_advance(|| session.advance_tick(Advance {
+        let request = Advance {
             revision, accepted_start: session.accepted().time_seconds, requested_end: end,
             max_steps: i32::MAX as u32, budget_nanos: i64::MAX as u64,
-        }, &AtomicBool::new(false))).expect("advance plant");
+        };
+        let advance = || em_core::solver::profile_advance(|| session.advance_tick(request, &AtomicBool::new(false)));
+        let (result, replay) = em_core::solver::replay_profile::collect(|| em_core::solver::replay_profile::poll(advance));
+        let result = result.expect("advance plant");
+        let trial_timing = trial_timing_fields(&replay);
         assert!(!no_trips || session.pending_events().is_empty(), "Plant control crossed a switching surface");
         let outcome = interval_outcome(&result, session.pending_events().len());
         let elapsed_ms = clock.elapsed().as_secs_f64() * 1e3;
@@ -442,7 +457,7 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
             p.newton_iterations, p.backtracks, p.linear_solves, p.factorizations, p.factor_us,
             p.assembly_us, p.substitution_us, p.max_unknowns, p.max_nonzeros, p.localization_probe_us,
             p.localization_validation_us, p.localization_newton_iterations, p.localization_factorizations);
-        println!(r#"{{"outcome":"{outcome}","sampled":{sampled},"frozen_thresholds":{no_trips},"window_start":{start},"end":{},"elapsed_ms":{elapsed_ms},"window_ms":{window_ms},"accepted_steps":{},"rejected_steps":{},"localization_trials":{},"event_ids":{ids:?},"event_actions":{actions:?},{profile},{details}}}"#,
+        println!(r#"{{"outcome":"{outcome}","sampled":{sampled},"frozen_thresholds":{no_trips},"window_start":{start},"end":{},"elapsed_ms":{elapsed_ms},"window_ms":{window_ms},"accepted_steps":{},"rejected_steps":{},"localization_trials":{},"event_ids":{ids:?},"event_actions":{actions:?},{profile},{trial_timing},{details}}}"#,
             result.end, result.work.accepted_steps, result.work.rejected_steps, result.work.localization_trials);
         if session.pending_events().is_empty() || first_event { break; }
         let ids = session.pending_events().iter().map(|event| event.id).collect();
@@ -726,7 +741,7 @@ fn profile_capture(path: &std::path::Path) {
     use em_core::solver::{profile_advance, replay_profile};
     let bytes = std::fs::read(path).expect("read capture");
     let clock = Instant::now();
-    let ((result, counters, outcome), profile) = replay_profile::collect(|| {
+    let ((result, counters, outcome, setup_us), profile) = replay_profile::collect(|| {
         let mut tick = if path.extension().is_some_and(|ext| ext == "tick") {
             let (header, payload) = bytes.split_at_checked(8).expect("tick header");
             let (snapshot, request) = payload.split_at_checked(u64::from_le_bytes(header.try_into().unwrap()) as usize)
@@ -737,6 +752,7 @@ fn profile_capture(path: &std::path::Path) {
             let inputs = session.interval_inputs().map(|i| i.inputs.clone()).unwrap_or_default();
             snapshot_request(session, inputs)
         };
+        let setup_us = clock.elapsed().as_micros();
         let cancelled = AtomicBool::new(false);
         let result = loop {
             if let Some(result) = replay_profile::poll(|| profile_advance(|| tick.poll(&cancelled))).unwrap() {
@@ -746,7 +762,7 @@ fn profile_capture(path: &std::path::Path) {
         check_replay_result(&result);
         let counters = std::mem::take(&mut tick.profile);
         let outcome = interval_outcome(&result, tick.into_candidate().pending_events().len());
-        (result, counters, outcome)
+        (result, counters, outcome, setup_us)
     });
     let work = result.work;
     let minimum = profile.min_trial_seconds.map_or_else(|| "null".into(), |s| s.to_string());
@@ -756,17 +772,17 @@ fn profile_capture(path: &std::path::Path) {
     let residual = if profile.max_radau_residual_ratio.is_finite() {
         profile.max_radau_residual_ratio.to_string()
     } else { "null".into() };
-    println!(concat!(r#"{{"outcome":"{}","physical_seconds":{},"elapsed_us":{},"topology_us":{},"layouts":{},"#,
-        r#""assembly_us":{},"factor_us":{},"factorizations":{},"substitution_us":{},"newton_us":{},"newton_iterations":{},"#,
+    println!(concat!(r#"{{"outcome":"{}","physical_seconds":{},"elapsed_us":{},"setup_us":{},{},"topology_us":{},"layouts":{},"#,
+        r#""assembly_us":{},"factor_us":{},"factorizations":{},"substitution_us":{},"newton_us":{},"newton_iterations":{},"full_newton_iterations":{},"#,
         r#""integration_us":{},"crossing_search_us":{},"crossing_retries":{},"localization_us":{},"localization_trials":{},"#,
         r#""min_accepted_seconds":{},"max_newton_per_trial":{},"failed_trials":{},"radau_newton_errors":{},"#,
         r#""bridge_solves":{},"bridge_fallbacks":{},"bridge_iterations":{},"max_bridge_iterations":{},"#,
         r#""min_radau_damping":{},"damped_radau_updates":{},"max_radau_residual_ratio":{},"#,
         r#""min_newton_damping":{},"line_search_trials":{},"factor_hits":{},"recovery_failures":{},"#,
         r#""min_trial_seconds":{},"attempted_steps":{},"accepted_steps":{},"rejected_steps":{},"discarded_steps":{}}}"#),
-        outcome, result.end-result.start, clock.elapsed().as_micros(), profile.topology.as_micros(), profile.layouts,
+        outcome, result.end-result.start, clock.elapsed().as_micros(), setup_us, trial_timing_fields(&profile), profile.topology.as_micros(), profile.layouts,
         counters.assembly_us, counters.factor_us, counters.factorizations, counters.substitution_us,
-        profile.nonlinear.as_micros(), counters.newton_iterations, profile.integration.as_micros(),
+        profile.nonlinear.as_micros(), counters.newton_iterations, profile.full_newton_iterations, profile.integration.as_micros(),
         profile.crossing_search.as_micros(), profile.crossing_retries, counters.localization_us, work.localization_trials,
         min_accepted, profile.max_newton_per_trial, profile.failed_trials, profile.radau_newton_errors,
         profile.bridge_solves, profile.bridge_fallbacks, profile.bridge_iterations, profile.max_bridge_iterations,
@@ -869,6 +885,38 @@ fn benchmark() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     let mode_name=mode.as_deref().and_then(|s|s.to_str());
+    if matches!(mode_name, Some("--ringing-replay" | "--ringing-accuracy" | "--ringing-ports")) {
+        use em_core::solver::transient::ringing;
+        em_core::model::catalog::initialize();
+        let cycles: usize = args.next().and_then(|s| s.to_str()?.parse().ok())
+            .expect("expected cycle count 0, 1, 2, 4 or 8");
+        let path = std::path::PathBuf::from(args.next().expect("loaded bridge tick capture"));
+        let bytes = std::fs::read(&path).expect("read tick");
+        let (header, payload) = bytes.split_at_checked(8).expect("tick capture header");
+        let (snapshot, _) = payload.split_at_checked(u64::from_le_bytes(header.try_into().unwrap()) as usize)
+            .expect("complete accepted snapshot");
+        let session = CircuitSession::from_snapshot(snapshot).expect("restore accepted snapshot");
+        let mut options = args.peekable();
+        let boundary = if options.next_if(|s| s == "--boundary").is_some() {
+            match options.next().as_deref().and_then(|s| s.to_str()) {
+                Some("meters") => ringing::Boundary::Meters,
+                Some("secondary-local") => ringing::Boundary::SecondaryLocal,
+                _ => panic!("expected --boundary meters or secondary-local"),
+            }
+        } else { ringing::Boundary::Meters };
+        let trace = options.next().map(Into::into);
+        let ports = mode_name == Some("--ringing-ports");
+        assert!(!ports || cycles == 0 && trace.is_some(), "port screening requires baseline cycles=0 and an output path");
+        assert!(options.next().is_none(), "unexpected ringing option");
+        ringing::configure(session.accepted().time_seconds, cycles, boundary, ports, trace);
+        if mode_name == Some("--ringing-accuracy") {
+            replay_tick_file(&path,true);
+        } else {
+            profile_capture(&path);
+        }
+        ringing::report();
+        return;
+    }
     if matches!(mode_name, Some("--profile" | "--matrix-samples")) {
         em_core::model::catalog::initialize();
         let path = args.next().expect("capture path");

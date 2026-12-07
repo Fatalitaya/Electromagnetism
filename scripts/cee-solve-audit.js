@@ -12,6 +12,7 @@ var ceeSolveAudit;
     if (ceeSceneAction === 'stop') {
         if (!ceeSolveAudit) return JSON.stringify(null);
         bus.unregister(ceeSolveAudit.listener);
+        bus.unregister(ceeSolveAudit.preListener);
         var report = ceeSolveAudit.report;
         ceeSolveAudit = null;
         return JSON.stringify(report);
@@ -23,10 +24,19 @@ var ceeSolveAudit;
         delivered:0, discarded:0, failed:0, timeouts:0, timeoutExits:0, pendingTimeouts:0, isolated:0, backoff:0, skipReasons:{},
         waitMs:0, peakWaitMs:0, peakCancellationMs:0, deliveryOver20ms:0, peakCaptureToDeliveryMs:0, deliveredOver20ms:0, peakDeliveredMs:0,
         peakCaptureMs:0, peakDomainQueueMs:0, peakDomainNativeMs:0, peakDomainDeliveryMs:0};
+    // Pair the longest Post-to-Post interval with the electrical timings from that tick.
+    // The gap before Pre includes idle time and work outside these event hooks.
+    var clock = Java.loadClass('java.lang.System');
+    var priority = Java.loadClass('net.neoforged.bus.api.EventPriority');
+    var consumer = Java.loadClass('java.util.function.Consumer');
+    var previousPost = null, preStart = null;
+    var preListener = new consumer({accept:function () { preStart = Number(clock.nanoTime()); }});
     var previousTick = null;
     var pending = {};
     var listener = new (Java.loadClass('java.util.function.Consumer'))({accept:function () {
         var draining = ceeSolveAudit.draining;
+        var post = Number(clock.nanoTime()), priorPost = previousPost;
+        previousPost = post;
         if (!draining) report.ticks++;
         try {
             var progress = data.ticker.electromagnetism$nativeProgress();
@@ -40,6 +50,14 @@ var ceeSolveAudit;
                 report.peakCaptureToDeliveryMs = Math.max(report.peakCaptureToDeliveryMs, wall);
                 if (wall > 20) report.deliveryOver20ms++;
                 var wait = current.waitNanos()/1e6;
+                if (priorPost !== null && preStart !== null && preStart >= priorPost) {
+                    var interval = (post - priorPost) / 1e6;
+                    if (!report.longestInterval || interval > report.longestInterval.intervalMs) {
+                        report.longestInterval = {tick:Number(current.auditTick()), intervalMs:interval,
+                            beforePreMs:(preStart-priorPost)/1e6, preToPostMs:(post-preStart)/1e6,
+                            captureToDeliveryMs:wall, captureMs:current.captureNanos()/1e6, waitMs:wait};
+                    }
+                }
                 report.waitMs += wait;
                 report.peakWaitMs = Math.max(report.peakWaitMs, wait);
                 report.peakCaptureMs = Math.max(report.peakCaptureMs, current.captureNanos()/1e6);
@@ -93,8 +111,9 @@ var ceeSolveAudit;
             if (!draining && Object.keys(domains).length > 1) report.multiDomainTicks++;
         } catch (e) { report.samplingErrors++; report.lastError = String(e); }
     }});
-    bus.addListener(Java.loadClass('net.neoforged.bus.api.EventPriority').LOWEST,
+    bus.addListener(priority.HIGHEST, Java.loadClass('net.neoforged.neoforge.event.tick.ServerTickEvent$Pre'), preListener);
+    bus.addListener(priority.LOWEST,
         Java.loadClass('net.neoforged.neoforge.event.tick.ServerTickEvent$Post'), listener);
-    ceeSolveAudit = {listener:listener, report:report, owner:owner, draining:false};
+    ceeSolveAudit = {listener:listener, preListener:preListener, report:report, owner:owner, draining:false};
     return JSON.stringify({started:true});
 })();

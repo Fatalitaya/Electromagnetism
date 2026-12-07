@@ -274,7 +274,7 @@ pub(super) async fn solve_compiled_async(
             return dc::point(branches, time, layout, &values).await.map_err(Into::into);
         }
     }
-    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, |i, values| evaluate(&branches[i], values)).await?;
+    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, true, |i, values| evaluate(&branches[i], values)).await?;
     dc::point(branches, time, layout, &x).await.map_err(Into::into)
 }
 
@@ -287,7 +287,7 @@ pub(super) fn balanced_local(e: &Evaluation, x: &[f64], row: usize) -> bool {
 
 async fn iterate(
     branches: &[DcBranch], layout: &Coordinates, initial_voltage_rows: &[InitialVoltageRow],
-    step: Option<(&StepPlan, f64)>, mut x: Vec<f64>,
+    step: Option<(&StepPlan, f64)>, mut x: Vec<f64>, full_coordinates: bool,
     evaluate: impl Fn(usize, &[f64]) -> Result<Evaluation, super::SolveError>,
 ) -> Result<(Vec<f64>, Vec<f64>), super::SolveError> {
     let n = layout.size;
@@ -437,6 +437,7 @@ async fn iterate(
     let mut rhs = Vec::with_capacity(n);
     assemble(&x, &mut system, direct).await?;
     for _ in 0..ITERATIONS {
+        if full_coordinates { super::replay_profile::full_newton_iteration(); }
         let _iteration = super::progress::newton_iteration();
         let mut residual_norm = norm(&system.0, &system.2);
         if !direct && residual_norm <= 1.0 {

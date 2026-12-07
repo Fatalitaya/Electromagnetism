@@ -97,8 +97,10 @@ def difference(reference, actual):
     return worst
 
 
-def replay(binary, fixture, env, timeout):
-    output = subprocess.check_output([binary, "--accuracy-result", fixture], env=env, text=True, timeout=timeout)
+def replay(binary, fixture, env, timeout, ringing_cycles=None, ringing_boundary=None):
+    mode = ["--accuracy-result"] if ringing_cycles is None else ["--ringing-accuracy", str(ringing_cycles)]
+    options = ["--boundary", ringing_boundary] if ringing_boundary is not None else []
+    output = subprocess.check_output([binary, *mode, fixture, *options], env=env, text=True, timeout=timeout)
     return observations(output)
 
 
@@ -118,7 +120,7 @@ def check(args, fixture, env):
     else:
         raise ValueError("reference did not converge")
     check_energy_balance(reference)
-    actual = replay(args.binary, fixture, env, args.timeout)
+    actual = replay(args.binary, fixture, env, args.timeout, args.ringing_cycles, args.ringing_boundary)
     check_energy_balance(actual)
     ratio, detail = difference(reference, actual)
     print(f"{fixture.name} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
@@ -128,11 +130,17 @@ def check(args, fixture, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: all checked-in .bin and .tick files)")
+    parser.add_argument("--ringing-cycles", type=int, choices=(1, 2, 4, 8),
+                        help="use the candidate macro solver on the loaded bridge tick")
+    parser.add_argument("--ringing-boundary", choices=("meters", "secondary-local"),
+                        help="partition for the candidate ringing replay")
     parser.add_argument("--binary", type=Path, default=BINARY, help="candidate benchmark executable")
     parser.add_argument("--reference-binary", type=Path, help="reference executable (default: candidate in full-transient mode)")
     parser.add_argument("--max-level", type=int, default=6, help="last reference refinement level")
     parser.add_argument("--timeout", type=float, default=300, help="maximum seconds per replay")
     args = parser.parse_args()
+    if args.ringing_boundary is not None and args.ringing_cycles is None:
+        parser.error("--ringing-boundary requires --ringing-cycles")
     if args.max_level < 2 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("require max-level >= 2 and a finite positive timeout")
     for name in ("binary", "reference_binary"):
@@ -142,6 +150,8 @@ def main():
                 parser.error(f"missing executable: {path}")
             setattr(args, name, path.resolve())
     fixtures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick"))
+    if args.ringing_cycles is not None and any(p.name != "full-wave-loaded-baseline.tick" for p in fixtures):
+        parser.error("--ringing-cycles requires the loaded bridge tick capture")
     if not fixtures:
         parser.error("no benchmark fixtures found")
     env = {k: v for k, v in os.environ.items() if not k.startswith("EM_")}

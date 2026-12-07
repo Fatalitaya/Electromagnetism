@@ -27,6 +27,7 @@ pub(super) async fn solve(
         &[],
         compiled,
         compact,
+        false,
         |i, x| evaluate_port(ports, &laws, i, x, |j, local| evaluate(&branches[j], local)),
     )
     .await?;

@@ -4,6 +4,11 @@ use std::{cell::RefCell, time::{Duration, Instant}};
 
 #[derive(Default)]
 pub struct ReplayProfile {
+    /// Active polling time by outer trial purpose. Includes all nested solver work.
+    pub advance_trials: Duration,
+    pub probe_trials: Duration,
+    pub validation_trials: Duration,
+    pub ringing_trials: Duration,
     pub topology: Duration,
     pub layouts: u64,
     pub integration: Duration,
@@ -13,6 +18,7 @@ pub struct ReplayProfile {
     pub min_trial_seconds: Option<f64>,
     pub min_accepted_seconds: Option<f64>,
     pub max_newton_per_trial: u64,
+    pub full_newton_iterations: u64,
     pub failed_trials: u64,
     pub radau_newton_errors: u64,
     pub bridge_solves: u64,
@@ -78,6 +84,17 @@ pub fn poll<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
+pub(crate) fn trial_poll_start() -> Option<Instant> {
+    CURRENT.with_borrow(|slot| slot.as_ref().map(|_| Instant::now()))
+}
+
+pub(crate) fn record_trial_time(start: Instant, select: impl FnOnce(&mut ReplayProfile) -> &mut Duration) {
+    let elapsed = start.elapsed();
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(profile) = slot { *select(profile) += elapsed; }
+    });
+}
+
 pub(crate) enum Section { Layout, Newton, Crossing }
 
 pub(crate) struct Timer(Section, Instant, Duration);
@@ -130,6 +147,10 @@ pub(crate) fn bridge_solve(iterations: u64, fallback: bool) {
             p.max_bridge_iterations = p.max_bridge_iterations.max(iterations);
         }
     });
+}
+
+pub(crate) fn full_newton_iteration() {
+    CURRENT.with_borrow_mut(|slot| { if let Some(p) = slot { p.full_newton_iterations += 1; } });
 }
 
 pub(crate) fn newton_iteration() {

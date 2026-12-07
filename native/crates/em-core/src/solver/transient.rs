@@ -21,6 +21,7 @@ pub(crate) use game::GameStepPolicy;
 mod harmonic;
 mod cycle;
 mod radau;
+pub mod ringing;
 pub(crate) use radau::reference_replay;
 #[cfg(feature = "bdf-window-observations")]
 pub(crate) mod bdf;
@@ -1632,6 +1633,7 @@ impl TransientCircuit {
 
     async fn local_backward_euler_point(&self, accepted: &AcceptedState, end: f64, h: f64, source_phases: &Phases)
         -> Result<dc::DcOperatingPoint, super::SolveError> {
+        ringing::network_solve(accepted.time_seconds);
         if self.branches.iter().any(|b|matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
             super::progress::carrier_step(false);
         }
