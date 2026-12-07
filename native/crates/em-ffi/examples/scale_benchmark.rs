@@ -948,7 +948,7 @@ fn benchmark() {
         if mode_name == Some("--ringing-accuracy") {
             replay_tick_file(&path,true);
         } else {
-            profile_capture(&path);
+            profile_capture(&path, false);
         }
         ringing::report();
         return;
