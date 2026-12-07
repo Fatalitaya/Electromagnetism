@@ -195,6 +195,10 @@ pub struct TickProfile {
     pub factor_hits: u64,
     pub recovery_failures: u64,
     pub factorizations: u64,
+    pub factor_updates: [u64; 6],
+    pub symbolic_rebuilds: u64,
+    pub reduced_factorizations: u64,
+    pub max_reduced_unknowns: usize,
     pub max_unknowns: usize,
     pub max_nonzeros: usize,
     pub assembly_us: u128,
@@ -245,6 +249,12 @@ impl TickContinuation {
         profile.factor_hits += counters.factor_hits;
         profile.recovery_failures += counters.recovery_failures;
         profile.factorizations += counters.factorizations;
+        profile.symbolic_rebuilds += counters.symbolic_rebuilds;
+        profile.reduced_factorizations += counters.reduced_factorizations;
+        profile.max_reduced_unknowns = profile.max_reduced_unknowns.max(counters.max_reduced_unknowns);
+        for (total, count) in profile.factor_updates.iter_mut().zip(counters.factor_update_counts()) {
+            *total += count;
+        }
         profile.max_unknowns = profile.max_unknowns.max(counters.max_unknowns);
         profile.max_nonzeros = profile.max_nonzeros.max(counters.max_nonzeros);
         profile.assembly_us += counters.assembly_us;

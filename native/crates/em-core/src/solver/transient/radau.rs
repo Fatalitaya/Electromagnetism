@@ -851,18 +851,18 @@ impl TransientCircuit {
                 Some(plan) => plan.solve_stage(&fixed, jacobian, &changing, &rhs).await.map_err(SolveError::radau_newton)?,
                 None => None,
             };
-            let fallback_timer = if reduction.is_some() && reduced.is_none() && !matches!(mode, StageAssembly::RequirePorts) {
-                crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::StageFallback)
-            } else { None };
             let dx = match reduced {
                 Some(dx) => dx,
                 None if matches!(mode, StageAssembly::RequirePorts) => {
                     return Err(rejected("Port stage comparison requires a successful reduced solve").into());
                 }
+                None if reduction.is_some() => {
+                    let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::StageFallback);
+                    jacobian.solve_after_reduction(&rhs, symbolic).await.map_err(SolveError::radau_newton)?
+                }
                 None if affine.is_some() => affine.as_ref().unwrap().solve(&rhs,symbolic).await.map_err(SolveError::radau_newton)?,
                 None => jacobian.solve_newton_async(&rhs, symbolic).await.map_err(SolveError::radau_newton)?,
             };
-            drop(fallback_timer);
             if balanced {
                 limiting_correction = dx.iter().enumerate().map(|(r, &d)| {
                     let allowance = self.layout.unknown_units[r % n].absolute_tolerance() + 1e-9 * x[r].abs();

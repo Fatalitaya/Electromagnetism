@@ -4,11 +4,14 @@ use super::*;
 use crate::solver::{SolveError, cooperative::checkpoint, progress};
 use std::time::Instant;
 
+const MASK_WORDS: usize = 8;
+pub(super) const MAX_ROWS: usize = MASK_WORDS * u128::BITS as usize;
+
 #[derive(Default)]
 struct Workspace {
     values: Vec<f64>,
-    rows: Vec<[u128; 4]>,
-    columns: Vec<[u128; 4]>,
+    rows: Vec<[u128; MASK_WORDS]>,
+    columns: Vec<[u128; MASK_WORDS]>,
     order: Vec<usize>,
 }
 
@@ -16,7 +19,7 @@ thread_local! {
     static WORK: std::cell::Cell<Workspace> = std::cell::Cell::default();
 }
 
-fn indices(mask: [u128; 4], start: usize) -> impl Iterator<Item = usize> {
+fn indices(mask: [u128; MASK_WORDS], start: usize) -> impl Iterator<Item = usize> {
     mask.into_iter()
         .enumerate()
         .skip(start / 128)
@@ -45,11 +48,11 @@ pub(super) async fn solve(
 ) -> Result<Vec<f64>, SolveError> {
     let n = rhs.len();
     let mut scratch = WORK.take();
-    scratch.values.resize(n * n, 0.0);
+    if scratch.values.len() < n * n { scratch.values.resize(n * n, 0.0); }
     scratch.rows.clear();
-    scratch.rows.resize(n, [0; 4]);
+    scratch.rows.resize(n, [0; MASK_WORDS]);
     scratch.columns.clear();
-    scratch.columns.resize(n, [0; 4]);
+    scratch.columns.resize(n, [0; MASK_WORDS]);
     scratch.order.clear();
     scratch.order.extend(0..n);
     let Workspace {

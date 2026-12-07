@@ -1,5 +1,6 @@
 //! Statically condense series nodes while keeping observations, probes and checkpoints in full MNA
 //! coordinates.
+use crate::solver::progress::FactorUpdate;
 use super::{ColumnRows, FactorCache, Matrix, Row, Symbolic, MAX_ENTRIES, spend};
 use crate::solver::{SolveError, cooperative::checkpoint};
 
@@ -57,7 +58,7 @@ impl Reduced {
             let kcl = &matrix.rows[node];
             let diagonal_pivot = node == current;
             if diagonal_pivot {
-                if removed[current] || kcl.get(&current).is_none() { continue; }
+                if kcl.get(&current).is_none() { continue; }
             } else if kcl.get(&current).is_none_or(|v| v.abs() != 1.0)
                 || kcl.get(&node).is_some()
                 || matrix.rows[current].get(&node).is_none_or(|v| v.abs() != 1.0)
@@ -153,11 +154,14 @@ impl Reduced {
         if boundary.rows.len() > 64 {
             let previous = self.boundary_factors.lock().unwrap().last()
                 .filter(|(matrix, _)| matrix.as_ref() != &boundary).cloned();
-            if let Some((matrix, factors)) = previous
-                && let Some(lu) = factors.get()
-                && lu.contracts_update(&matrix, &boundary).await
-                && let Some(x) = self.solve_with(&matrix, jacobian, rhs, Some(&factors), true).await? {
-                return Ok(Some(x));
+            if let Some((matrix, factors)) = previous && let Some(lu) = factors.get() {
+                if lu.contracts_update(&matrix, &boundary).await {
+                    if let Some(x) = self.solve_with(&matrix, jacobian, rhs, Some(&factors), true).await? {
+                        return Ok(Some(x));
+                    }
+                } else {
+                    crate::solver::progress::factor_update(FactorUpdate::RejectedContraction);
+                }
             }
         }
         let (boundary, factors) = {
@@ -182,13 +186,23 @@ impl Reduced {
         -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() { return Err(crate::solver::permanent("Invalid series system dimension")); }
         let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::ReducedRecovery);
-        let Some(mut x) = self.substitute(matrix, rhs, cache).await? else { return Ok(None) };
+        let record = |outcome| {
+            if preconditioned { crate::solver::progress::factor_update(outcome); }
+        };
+        let Some(mut x) = self.substitute(matrix, rhs, cache).await? else {
+            record(FactorUpdate::RejectedSubstitution);
+            return Ok(None);
+        };
         // Cancellation in the recovered branch currents can give a small KCL
         // equation a large componentwise relative error. Refine against the full
         // Jacobian using the existing factors, checking every original row again.
         for attempt in 0..=2 {
-            let Some((row, error)) = Self::first_backward_error(original, rhs, &x).await else { return Ok(Some(x)) };
+            let Some((row, error)) = Self::first_backward_error(original, rhs, &x).await else {
+                record(FactorUpdate::Accepted);
+                return Ok(Some(x));
+            };
             if attempt == 2 || !error.is_finite() || !cache.is_some_and(|factors| factors.get().is_some()) {
+                record(if error.is_finite() && attempt == 2 { FactorUpdate::RejectedLimit } else { FactorUpdate::RejectedResidual });
                 if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }
@@ -204,6 +218,7 @@ impl Reduced {
             {
                 for (value, change) in x.iter_mut().zip(correction) { *value += change; }
             } else {
+                record(if defect.iter().all(|r| r.is_finite()) { FactorUpdate::RejectedSubstitution } else { FactorUpdate::RejectedResidual });
                 if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }

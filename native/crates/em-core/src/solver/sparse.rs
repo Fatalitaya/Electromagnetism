@@ -443,6 +443,21 @@ impl Matrix {
         }
     }
 
+    pub(super) async fn solve_after_reduction(
+        &self, rhs: &[f64], symbolic: &Symbolic,
+    ) -> Result<Vec<f64>, super::SolveError> {
+        if self.rows.len() <= BITSET_MAX_ROWS {
+            return self.solve_newton_async(rhs, symbolic).await;
+        }
+        // The stage reduction already failed its original-equation check.
+        // Try the full pivoted system before compiling a second reduction.
+        let full = self.permute(symbolic).await?;
+        match full.solve_permuted(rhs, symbolic, None).await {
+            Err(error) if error.retryable() => self.solve_newton_async(rhs, symbolic).await,
+            result => result,
+        }
+    }
+
     async fn permute(&self, symbolic: &Symbolic) -> Result<Self, super::SolveError> {
         let mut matrix = Self::default();
         self.permute_into(symbolic, &mut matrix).await;
@@ -552,7 +567,7 @@ impl Matrix {
         if n <= small::LIMIT && cache.is_none() && max_entries >= n * n && work >= n * n * (n + 2) {
             return small::solve(self, rhs, blocks, timing, reduced).await;
         }
-        if cache.is_none() && (129..=BITSET_MAX_ROWS).contains(&n) && max_entries >= n*n {
+        if cache.is_none() && (129..=indexed::MAX_ROWS).contains(&n) && max_entries >= n*n {
             return indexed::solve(self, rhs, blocks, work, timing, reduced).await;
         }
         let cached = cache.and_then(FactorCache::get);

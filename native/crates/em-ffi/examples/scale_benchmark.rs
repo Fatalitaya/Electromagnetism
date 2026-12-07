@@ -368,6 +368,13 @@ fn trial_timing_fields(p: &em_core::solver::replay_profile::ReplayProfile) -> St
         p.validation_trials.as_micros(), p.ringing_trials.as_micros(), p.harmonic_decisions, p.line_search)
 }
 
+fn factor_update_fields([attempts, accepted, contraction, residual, limit, substitution]: [u64; 6]) -> String {
+    format!(concat!(r#""factor_update_attempts":{},"factor_update_accepted":{},"#,
+        r#""factor_update_rejected_contraction":{},"factor_update_rejected_residual":{},"#,
+        r#""factor_update_rejected_limit":{},"factor_update_rejected_substitution":{}"#),
+        attempts, accepted, contraction, residual, limit, substitution)
+}
+
 // This native snapshot captures the 128 rpm plant immediately before protection operates.
 fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
     use em_protocol::contract::{IntervalInputs, WaveformSubscription};
@@ -473,6 +480,7 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
         let window_ms = window.elapsed().as_secs_f64() * 1e3;
         let details = replay_details(&session);
         let p = em_core::solver::last_advance_profile();
+        let factor_updates = factor_update_fields(p.factor_update_counts());
         let actions: Vec<_> = session.pending_events().iter().map(|event| event.action).collect();
         let ids: Vec<_> = session.pending_events().iter().map(|event| event.id.0).collect();
         let solver_mode=if std::env::var("EM_GAME_REFERENCE").as_deref()==Ok("1") ||
@@ -487,7 +495,7 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
             assert!(!acknowledged && result.end < end && session.pending_events().len() == 1,
                 "expected a single protection event before the post-event interval");
         } else {
-            println!(r#"{{"outcome":"{outcome}","sampled":{sampled},"frozen_thresholds":{no_trips},"window_start":{start},"end":{},"elapsed_ms":{elapsed_ms},"window_ms":{window_ms},"accepted_steps":{},"rejected_steps":{},"localization_trials":{},"event_ids":{ids:?},"event_actions":{actions:?},{profile},{trial_timing},{details}}}"#,
+            println!(r#"{{"outcome":"{outcome}","sampled":{sampled},"frozen_thresholds":{no_trips},"window_start":{start},"end":{},"elapsed_ms":{elapsed_ms},"window_ms":{window_ms},"accepted_steps":{},"rejected_steps":{},"localization_trials":{},"event_ids":{ids:?},"event_actions":{actions:?},{profile},{factor_updates},{trial_timing},{details}}}"#,
                 result.end, result.work.accepted_steps, result.work.rejected_steps, result.work.localization_trials);
         }
         if session.pending_events().is_empty() || first_event { break; }
@@ -809,6 +817,7 @@ fn profile_capture(path: &std::path::Path, compare_failures: bool) {
         .map(|(row, count)| format!(r#""{row}":{count}"#)).collect::<Vec<_>>().join(",");
     let repeats = profile.repeated_failed_systems.map_or_else(|| "null".into(), |n| n.to_string());
     println!(concat!(r#"{{"outcome":"{}","physical_seconds":{},"elapsed_us":{},"setup_us":{},{},"topology_us":{},"layouts":{},"#,
+        r#""max_unknowns":{},"max_nonzeros":{},"max_reduced_unknowns":{},"full_factorizations":{},"reduced_factorizations":{},"symbolic_rebuilds":{},{},"#,
         r#""reduced_recovery_us":{},"backward_error_us":{},"stage_fallback_us":{},"failed_recovery_rows":{{{}}},"repeated_failed_systems":{},"#,
         r#""assembly_us":{},"factor_us":{},"factorizations":{},"substitution_us":{},"newton_us":{},"newton_iterations":{},"full_newton_iterations":{},"#,
         r#""integration_us":{},"crossing_search_us":{},"crossing_retries":{},"localization_us":{},"localization_trials":{},"#,
@@ -818,6 +827,9 @@ fn profile_capture(path: &std::path::Path, compare_failures: bool) {
         r#""min_newton_damping":{},"line_search_trials":{},"factor_hits":{},"recovery_failures":{},"#,
         r#""min_trial_seconds":{},"attempted_steps":{},"accepted_steps":{},"rejected_steps":{},"discarded_steps":{}}}"#),
         outcome, result.end-result.start, clock.elapsed().as_micros(), setup_us, trial_timing_fields(&profile), profile.topology.as_micros(), profile.layouts,
+        counters.max_unknowns, counters.max_nonzeros, counters.max_reduced_unknowns,
+        counters.factorizations - counters.reduced_factorizations, counters.reduced_factorizations,
+        counters.symbolic_rebuilds, factor_update_fields(counters.factor_updates),
         profile.reduced_recovery.as_micros(), profile.backward_error.as_micros(), profile.stage_fallback.as_micros(), recovery_rows, repeats,
         counters.assembly_us, counters.factor_us, counters.factorizations, counters.substitution_us,
         profile.nonlinear.as_micros(), counters.newton_iterations, profile.full_newton_iterations, profile.integration.as_micros(),

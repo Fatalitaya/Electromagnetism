@@ -92,6 +92,12 @@ pub struct AdvanceProfile {
     pub recovery_failures: u64,
     pub second_rhs_solves: u64,
     pub factor_hits: u64,
+    pub factor_update_attempts: u64,
+    pub factor_update_accepted: u64,
+    pub factor_update_rejected_contraction: u64,
+    pub factor_update_rejected_residual: u64,
+    pub factor_update_rejected_limit: u64,
+    pub factor_update_rejected_substitution: u64,
     pub factor_us: u128,
     pub assembly_us: u128,
     pub substitution_us: u128,
@@ -101,6 +107,13 @@ pub struct AdvanceProfile {
     pub localization_validation_us: u128,
     pub localization_newton_iterations: u64,
     pub localization_factorizations: u64,
+}
+impl AdvanceProfile {
+    /// Attempts, accepted updates, then contraction, residual, iteration and substitution failures.
+    pub fn factor_update_counts(&self) -> [u64; 6] {
+        [self.factor_update_attempts, self.factor_update_accepted, self.factor_update_rejected_contraction,
+            self.factor_update_rejected_residual, self.factor_update_rejected_limit, self.factor_update_rejected_substitution]
+    }
 }
 thread_local! {
     static LAST: std::cell::Cell<AdvanceProfile> = Default::default();
@@ -221,6 +234,7 @@ pub(super) struct Progress {
     substitution: Duration,
     factorizations: u64,
     cache_hits: u64,
+    factor_updates: [u64; 5],
     reduced_factorizations: u64,
     recovery_failures: u64,
     second_rhs_solves: u64,
@@ -245,7 +259,7 @@ pub(crate) fn begin(request: Advance) -> Guard {
         error_quantity: "", step_limits: [0; 5], trajectory_time: [Duration::ZERO; 3], refinement: [0; 5], harmonic_plan: "unexamined", limiting_components: Default::default(), radau_fallbacks: 0, phase: "advance", last_failure: None,
         profile: PROFILE.get() || std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some(),
         assembly: Duration::ZERO, factorization: Duration::ZERO, substitution: Duration::ZERO,
-        factorizations: 0, cache_hits: 0, reduced_factorizations: 0, recovery_failures: 0, second_rhs_solves: 0, winding_error: None, largest_matrix: 0, largest_factor: 0, peak_nonzeros: 0,
+        factor_updates: [0; 5], factorizations: 0, cache_hits: 0, reduced_factorizations: 0, recovery_failures: 0, second_rhs_solves: 0, winding_error: None, largest_matrix: 0, largest_factor: 0, peak_nonzeros: 0,
     }));
     Guard
 }
@@ -358,6 +372,18 @@ pub(super) fn winding_error(id: Id, score: f64, values: impl FnOnce() -> [f64; 8
         }
     });
 }
+pub(super) enum FactorUpdate {
+    Accepted,
+    RejectedContraction,
+    RejectedResidual,
+    RejectedLimit,
+    RejectedSubstitution,
+}
+
+pub(super) fn factor_update(outcome: FactorUpdate) {
+    update(|p| p.factor_updates[outcome as usize] += 1);
+}
+
 pub(super) fn recovery_failed() { update(|p| p.recovery_failures += 1); }
 pub(super) fn game_stage() { update(|p| p.game_stages+=1); }
 pub(crate) fn samples(count: usize) { update(|p| p.sample_points+=count as u64); }
@@ -490,6 +516,12 @@ pub(crate) fn complete(time: f64, work: AdvanceWork, diagnostic: &Diagnostic) {
             radau_fallbacks: p.radau_fallbacks,
             newton_iterations: p.newton_iterations, backtracks: p.backtracks, linear_solves: p.linear_solves,
             reduced_factorizations: p.reduced_factorizations, recovery_failures: p.recovery_failures,
+            factor_update_attempts: p.factor_updates.iter().sum(),
+            factor_update_accepted: p.factor_updates[0],
+            factor_update_rejected_contraction: p.factor_updates[1],
+            factor_update_rejected_residual: p.factor_updates[2],
+            factor_update_rejected_limit: p.factor_updates[3],
+            factor_update_rejected_substitution: p.factor_updates[4],
             second_rhs_solves: p.second_rhs_solves, factor_hits: p.cache_hits,
             factorizations: p.factorizations, factor_us: p.factorization.as_micros(),
             assembly_us: p.assembly.as_micros(), substitution_us: p.substitution.as_micros(),
@@ -572,6 +604,7 @@ pub(super) fn merge_worker(worker: Option<Progress>) {
             }
             p.game_stages+=w.game_stages;
             p.symbolic_rebuilds+=w.symbolic_rebuilds;
+            for (total, worker) in p.factor_updates.iter_mut().zip(w.factor_updates) { *total += worker; }
             p.sampling+=w.sampling; p.envelope_validation+=w.envelope_validation;
             p.fixed_assembly+=w.fixed_assembly; p.fixed_cache_hits+=w.fixed_cache_hits;
             p.sample_points+=w.sample_points;
