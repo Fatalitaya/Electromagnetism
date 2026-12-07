@@ -2,6 +2,8 @@
 //! `--broadcast [carrier-hz] [receivers] [steps-per-cycle]` measures a wired AM front end and antenna loads.
 //! `--replay <snapshot> [ticks] [rad/s]` advances consecutive 50 ms windows, using captured shaft speeds unless overridden.
 //! `--profile <capture>` reports one complete request with inclusive solver timings and dispositions.
+//! `--profile-recovery <capture>` also counts identical original matrices and RHS vectors
+//! in successive residual-check failures. Its timings include the diagnostic copies.
 //! `--matrix-samples <capture>` also emits exponentially spaced sparse systems, RHSs and solutions.
 //! `--trial-limits <capture.tick|snapshot.bin>` reports trial estimates and Newton work by physical millisecond.
 //! Set EM_REPLAY_SMOOTH_CROSSINGS=interpolate to compare forced rectifier polarity
@@ -371,6 +373,7 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
     let mut first_event = false;
     let mut sampling = None;
     let mut no_trips = false;
+    let mut accuracy_after_event = false;
     for option in options {
         match option.to_str() {
             Some("--early-window") => early_window = true,
@@ -378,12 +381,17 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
             Some("--unsampled") => sampling = Some(false),
             Some("--sampled") => sampling = Some(true),
             Some("--no-trips") => no_trips = true,
+            Some("--accuracy-after-event") => accuracy_after_event = true,
             _ => panic!("Unknown plant-window option {option:?}"),
         }
     }
     let bytes: &[u8] = if early_window { include_bytes!("fixtures/plant-560.0s.bin") }
         else { include_bytes!("fixtures/plant-560.1s.bin") };
-    let mut session = CircuitSession::from_snapshot(bytes).expect("restore captured plant");
+    assert!(!accuracy_after_event || (!early_window && !first_event && !no_trips && sampling.is_none()),
+        "post-event accuracy requires the original protected 560.1 s window");
+    let mut session = if accuracy_after_event {
+        CircuitSession::replay_snapshot(bytes, refinement_level())
+    } else { CircuitSession::from_snapshot(bytes) }.expect("restore captured plant");
     let start = session.accepted().time_seconds;
     let end = start + 0.05;
     if early_window {
@@ -429,10 +437,12 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
     }
     let sampled = !session.accepted().sampler.channels.is_empty();
     let window = Instant::now();
+    let mut acknowledged = false;
     loop {
         let mut revision = session.revision();
         revision.sequence += 1;
         let clock = Instant::now();
+        let initial_energy = session.accepted().energy;
         let request = Advance {
             revision, accepted_start: session.accepted().time_seconds, requested_end: end,
             max_steps: i32::MAX as u32, budget_nanos: i64::MAX as u64,
@@ -443,6 +453,20 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
         let trial_timing = trial_timing_fields(&replay);
         assert!(!no_trips || session.pending_events().is_empty(), "Plant control crossed a switching surface");
         let outcome = interval_outcome(&result, session.pending_events().len());
+        if accuracy_after_event && session.pending_events().is_empty() {
+            assert!(acknowledged && result.end == end, "missing post-event plant interval");
+            accuracy_result(&session, &result, initial_energy);
+            let mut found_choke = false;
+            for (branch, point) in session.branches().iter().zip(&session.accepted().operating_point.branches) {
+                if let Element::Inductor { henries } = branch.element && henries == 0.4 {
+                    let [hi, lo] = branch.id.0;
+                    println!(r#"{{"plant_choke":"{hi}/{lo}","flux_Wb":{}}}"#, henries * point.current);
+                    found_choke = true;
+                }
+            }
+            assert!(found_choke, "missing 0.4 H plant choke");
+            return;
+        }
         let elapsed_ms = clock.elapsed().as_secs_f64() * 1e3;
         let window_ms = window.elapsed().as_secs_f64() * 1e3;
         let details = replay_details(&session);
@@ -457,13 +481,19 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
             p.newton_iterations, p.backtracks, p.linear_solves, p.factorizations, p.factor_us,
             p.assembly_us, p.substitution_us, p.max_unknowns, p.max_nonzeros, p.localization_probe_us,
             p.localization_validation_us, p.localization_newton_iterations, p.localization_factorizations);
-        println!(r#"{{"outcome":"{outcome}","sampled":{sampled},"frozen_thresholds":{no_trips},"window_start":{start},"end":{},"elapsed_ms":{elapsed_ms},"window_ms":{window_ms},"accepted_steps":{},"rejected_steps":{},"localization_trials":{},"event_ids":{ids:?},"event_actions":{actions:?},{profile},{trial_timing},{details}}}"#,
-            result.end, result.work.accepted_steps, result.work.rejected_steps, result.work.localization_trials);
+        if accuracy_after_event {
+            assert!(!acknowledged && result.end < end && session.pending_events().len() == 1,
+                "expected a single protection event before the post-event interval");
+        } else {
+            println!(r#"{{"outcome":"{outcome}","sampled":{sampled},"frozen_thresholds":{no_trips},"window_start":{start},"end":{},"elapsed_ms":{elapsed_ms},"window_ms":{window_ms},"accepted_steps":{},"rejected_steps":{},"localization_trials":{},"event_ids":{ids:?},"event_actions":{actions:?},{profile},{trial_timing},{details}}}"#,
+                result.end, result.work.accepted_steps, result.work.rejected_steps, result.work.localization_trials);
+        }
         if session.pending_events().is_empty() || first_event { break; }
         let ids = session.pending_events().iter().map(|event| event.id).collect();
         revision.sequence += 1;
         revision.topology += 1;
         session.acknowledge_events(revision, result.end, ids).expect("acknowledge captured protection boundary");
+        acknowledged = true;
         if result.end == end { break; }
     }
 }
@@ -737,11 +767,12 @@ fn snapshot_request(session: CircuitSession, inputs: Vec<em_protocol::contract::
     })
 }
 
-fn profile_capture(path: &std::path::Path) {
+fn profile_capture(path: &std::path::Path, compare_failures: bool) {
     use em_core::solver::{profile_advance, replay_profile};
     let bytes = std::fs::read(path).expect("read capture");
     let clock = Instant::now();
     let ((result, counters, outcome, setup_us), profile) = replay_profile::collect(|| {
+        if compare_failures { replay_profile::compare_failed_systems(); }
         let mut tick = if path.extension().is_some_and(|ext| ext == "tick") {
             let (header, payload) = bytes.split_at_checked(8).expect("tick header");
             let (snapshot, request) = payload.split_at_checked(u64::from_le_bytes(header.try_into().unwrap()) as usize)
@@ -772,7 +803,11 @@ fn profile_capture(path: &std::path::Path) {
     let residual = if profile.max_radau_residual_ratio.is_finite() {
         profile.max_radau_residual_ratio.to_string()
     } else { "null".into() };
+    let recovery_rows = profile.failed_recovery_rows.iter()
+        .map(|(row, count)| format!(r#""{row}":{count}"#)).collect::<Vec<_>>().join(",");
+    let repeats = profile.repeated_failed_systems.map_or_else(|| "null".into(), |n| n.to_string());
     println!(concat!(r#"{{"outcome":"{}","physical_seconds":{},"elapsed_us":{},"setup_us":{},{},"topology_us":{},"layouts":{},"#,
+        r#""reduced_recovery_us":{},"backward_error_us":{},"stage_fallback_us":{},"failed_recovery_rows":{{{}}},"repeated_failed_systems":{},"#,
         r#""assembly_us":{},"factor_us":{},"factorizations":{},"substitution_us":{},"newton_us":{},"newton_iterations":{},"full_newton_iterations":{},"#,
         r#""integration_us":{},"crossing_search_us":{},"crossing_retries":{},"localization_us":{},"localization_trials":{},"#,
         r#""min_accepted_seconds":{},"max_newton_per_trial":{},"failed_trials":{},"radau_newton_errors":{},"#,
@@ -781,6 +816,7 @@ fn profile_capture(path: &std::path::Path) {
         r#""min_newton_damping":{},"line_search_trials":{},"factor_hits":{},"recovery_failures":{},"#,
         r#""min_trial_seconds":{},"attempted_steps":{},"accepted_steps":{},"rejected_steps":{},"discarded_steps":{}}}"#),
         outcome, result.end-result.start, clock.elapsed().as_micros(), setup_us, trial_timing_fields(&profile), profile.topology.as_micros(), profile.layouts,
+        profile.reduced_recovery.as_micros(), profile.backward_error.as_micros(), profile.stage_fallback.as_micros(), recovery_rows, repeats,
         counters.assembly_us, counters.factor_us, counters.factorizations, counters.substitution_us,
         profile.nonlinear.as_micros(), counters.newton_iterations, profile.full_newton_iterations, profile.integration.as_micros(),
         profile.crossing_search.as_micros(), profile.crossing_retries, counters.localization_us, work.localization_trials,
@@ -917,10 +953,10 @@ fn benchmark() {
         ringing::report();
         return;
     }
-    if matches!(mode_name, Some("--profile" | "--matrix-samples")) {
+    if matches!(mode_name, Some("--profile" | "--profile-recovery" | "--matrix-samples")) {
         em_core::model::catalog::initialize();
         let path = args.next().expect("capture path");
-        let run = || profile_capture(std::path::Path::new(&path));
+        let run = || profile_capture(std::path::Path::new(&path), mode_name == Some("--profile-recovery"));
         if mode_name == Some("--matrix-samples") {
             em_core::solver::replay_profile::with_matrix_samples(run);
         } else {

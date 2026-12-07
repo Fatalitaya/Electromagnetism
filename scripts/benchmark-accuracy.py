@@ -27,6 +27,8 @@ WINDOW_FIELDS = {"start", "end", "supplied_J", "absorbed_J", "dissipated_J", "st
                  "damping_J", "parameter_work_J", "removed_J", "balance_change_J"}
 ENERGY_TRANSFERS = WINDOW_FIELDS - {"start", "end", "damping_J", "balance_change_J"}
 LIMITS.update(dict.fromkeys(WINDOW_FIELDS - LIMITS.keys(), LIMITS["stored_J"]))
+# The post-event probe reports flux linkage of the plant's 0.4 H choke.
+LIMITS["flux_Wb"] = (0.4 * LIMITS["end_A"][0], LIMITS["end_A"][1])
 
 
 def observations(output):
@@ -44,6 +46,8 @@ def observations(output):
         elif "event" in row:
             key, fields = ("event", row.pop("event")), EVENT_FIELDS
             events += 1
+        elif "plant_choke" in row:
+            key, fields = ("plant_choke", row.pop("plant_choke")), {"flux_Wb"}
         else:
             key, fields = ("reading", row.pop("reading")), READING_FIELDS
             readings += 1
@@ -97,33 +101,35 @@ def difference(reference, actual):
     return worst
 
 
-def replay(binary, fixture, env, timeout, ringing_cycles=None, ringing_boundary=None):
-    mode = ["--accuracy-result"] if ringing_cycles is None else ["--ringing-accuracy", str(ringing_cycles)]
-    options = ["--boundary", ringing_boundary] if ringing_boundary is not None else []
-    output = subprocess.check_output([binary, *mode, fixture, *options], env=env, text=True, timeout=timeout)
+def replay(binary, options, env, timeout):
+    output = subprocess.check_output([binary, *options], env=env, text=True, timeout=timeout)
     return observations(output)
 
 
-def check(args, fixture, env):
+def check(args, label, options, env):
     previous = None
     stable = 0
     for level in range(args.max_level + 1):
         settings = dict(env, EM_GAME_REFERENCE="1", EM_RADAU="1", EM_REPLAY_REFINEMENT=str(level))
-        reference = replay(args.reference_binary or args.binary, fixture, settings, args.timeout)
+        reference = replay(args.reference_binary or args.binary, options, settings, args.timeout)
         if previous is not None:
             ratio, detail = difference(reference, previous)
             stable = stable + 1 if ratio < .1 else 0
-            print(f"{fixture.name} reference level={level} tolerance_multiple={ratio:.6g} {detail}", flush=True)
+            print(f"{label} reference level={level} tolerance_multiple={ratio:.6g} {detail}", flush=True)
             if stable == 2:
                 break
         previous = reference
     else:
         raise ValueError("reference did not converge")
     check_energy_balance(reference)
-    actual = replay(args.binary, fixture, env, args.timeout, args.ringing_cycles, args.ringing_boundary)
+    if args.ringing_cycles is not None:
+        options = ["--ringing-accuracy", str(args.ringing_cycles), options[1]]
+        if args.ringing_boundary is not None:
+            options.extend(["--boundary", args.ringing_boundary])
+    actual = replay(args.binary, options, env, args.timeout)
     check_energy_balance(actual)
     ratio, detail = difference(reference, actual)
-    print(f"{fixture.name} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
+    print(f"{label} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
     return ratio <= 1
 
 
@@ -136,6 +142,8 @@ def main():
                         help="partition for the candidate ringing replay")
     parser.add_argument("--binary", type=Path, default=BINARY, help="candidate benchmark executable")
     parser.add_argument("--reference-binary", type=Path, help="reference executable (default: candidate in full-transient mode)")
+    parser.add_argument("--plant-after-event", action="store_true",
+                        help="check both intervals of the 560.1 s plant snapshot, including protection acknowledgement")
     parser.add_argument("--max-level", type=int, default=6, help="last reference refinement level")
     parser.add_argument("--timeout", type=float, default=300, help="maximum seconds per replay")
     args = parser.parse_args()
@@ -149,20 +157,26 @@ def main():
             if not path.is_file():
                 parser.error(f"missing executable: {path}")
             setattr(args, name, path.resolve())
-    fixtures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick"))
+    if args.plant_after_event and args.fixtures:
+        parser.error("--plant-after-event selects its own plant snapshot")
+    fixtures = [FIXTURES / "plant-560.1s.bin"] if args.plant_after_event else (
+        args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick")))
     if args.ringing_cycles is not None and any(p.name != "full-wave-loaded-baseline.tick" for p in fixtures):
         parser.error("--ringing-cycles requires the loaded bridge tick capture")
     if not fixtures:
         parser.error("no benchmark fixtures found")
     env = {k: v for k, v in os.environ.items() if not k.startswith("EM_")}
     passed = 0
-    for fixture in fixtures:
+    cases = [(fixture.name, ["--accuracy-result", fixture]) for fixture in fixtures]
+    if args.plant_after_event:
+        cases.append(("plant-560.1s.bin after protection", ["--plant-window", "--accuracy-after-event"]))
+    for label, options in cases:
         try:
-            passed += check(args, fixture, env)
+            passed += check(args, label, options, env)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            print(f"{fixture.name} ERROR {error}", file=sys.stderr, flush=True)
-    print(f"{passed}/{len(fixtures)} fixtures passed")
-    return int(passed != len(fixtures))
+            print(f"{label} ERROR {error}", file=sys.stderr, flush=True)
+    print(f"{passed}/{len(cases)} intervals passed")
+    return int(passed != len(cases))
 
 
 if __name__ == "__main__":

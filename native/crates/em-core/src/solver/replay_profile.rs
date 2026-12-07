@@ -13,6 +13,12 @@ pub struct ReplayProfile {
     pub layouts: u64,
     pub integration: Duration,
     pub nonlinear: Duration,
+    pub reduced_recovery: Duration,
+    pub backward_error: Duration,
+    pub stage_fallback: Duration,
+    pub failed_recovery_rows: std::collections::BTreeMap<usize, u64>,
+    pub repeated_failed_systems: Option<u64>,
+    previous_failure: Option<(super::sparse::Matrix, Vec<f64>)>,
     pub crossing_search: Duration,
     pub crossing_retries: u64,
     pub min_trial_seconds: Option<f64>,
@@ -95,7 +101,29 @@ pub(crate) fn record_trial_time(start: Instant, select: impl FnOnce(&mut ReplayP
     });
 }
 
-pub(crate) enum Section { Layout, Newton, Crossing }
+pub(crate) enum Section { Layout, Newton, Crossing, ReducedRecovery, BackwardError, StageFallback }
+
+/// Enable the extra matrix copies only for the standalone failure comparison.
+pub fn compare_failed_systems() {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(profile) = slot { profile.repeated_failed_systems = Some(0); }
+    });
+}
+
+pub(crate) fn failed_recovery_row(row: usize, matrix: &super::sparse::Matrix, rhs: &[f64]) {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(profile) = slot {
+            *profile.failed_recovery_rows.entry(row).or_default() += 1;
+            if let Some(count) = &mut profile.repeated_failed_systems {
+                if profile.previous_failure.as_ref().is_some_and(|(old, values)| old == matrix && values.as_slice() == rhs) {
+                    *count += 1;
+                } else {
+                    profile.previous_failure = Some((matrix.clone(), rhs.to_vec()));
+                }
+            }
+        }
+    });
+}
 
 pub(crate) struct Timer(Section, Instant, Duration);
 
@@ -104,7 +132,7 @@ impl Timer {
         CURRENT.with_borrow(|slot| {
             let p = slot.as_ref()?;
             let now = Instant::now();
-            let clock = if matches!(section, Section::Newton) {
+            let clock = if matches!(section, Section::Newton | Section::ReducedRecovery | Section::BackwardError | Section::StageFallback) {
                 p.integration + now.duration_since(p.poll_start?)
             } else { Duration::ZERO };
             Some(Self(section, now, clock))
@@ -118,11 +146,18 @@ impl Drop for Timer {
             let Some(p) = slot.as_mut() else { return };
             match self.0 {
                 Section::Layout => { p.layouts += 1; p.topology += self.1.elapsed(); }
-                Section::Newton => {
-                    let clock = p.integration + p.poll_start.map_or(Duration::ZERO, |s| s.elapsed());
-                    p.nonlinear += clock.saturating_sub(self.2);
-                }
                 Section::Crossing => p.crossing_search += self.1.elapsed(),
+                ref section => {
+                    let clock = p.integration + p.poll_start.map_or(Duration::ZERO, |s| s.elapsed());
+                    let counter = match section {
+                        Section::Newton => &mut p.nonlinear,
+                        Section::ReducedRecovery => &mut p.reduced_recovery,
+                        Section::BackwardError => &mut p.backward_error,
+                        Section::StageFallback => &mut p.stage_fallback,
+                        _ => unreachable!(),
+                    };
+                    *counter += clock.saturating_sub(self.2);
+                }
             }
         });
     }

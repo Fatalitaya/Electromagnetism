@@ -181,25 +181,30 @@ impl Reduced {
     async fn solve_with(&self, matrix: &Matrix, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>, preconditioned: bool)
         -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() { return Err(crate::solver::permanent("Invalid series system dimension")); }
+        let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::ReducedRecovery);
         let Some(mut x) = self.substitute(matrix, rhs, cache).await? else { return Ok(None) };
         // Cancellation in the recovered branch currents can give a small KCL
         // equation a large componentwise relative error. Refine against the full
         // Jacobian using the existing factors, checking every original row again.
         for attempt in 0..=2 {
-            let Some(error) = Self::first_backward_error(original, rhs, &x).await else { return Ok(Some(x)) };
+            let Some((row, error)) = Self::first_backward_error(original, rhs, &x).await else { return Ok(Some(x)) };
             if attempt == 2 || !error.is_finite() || !cache.is_some_and(|factors| factors.get().is_some()) {
+                if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }
             let mut defect = Vec::with_capacity(rhs.len());
             for (row, &value) in rhs.iter().enumerate() {
                 if row % 64 == 0 { checkpoint().await; }
-                defect.push(value - original.row_product(row, &x));
+                // The small defect drives iterative refinement. Retain the
+                // rounding error of each product and sum on this recovery path.
+                defect.push(compensated_residual(value, &original.rows[row], &x));
             }
             if defect.iter().all(|r| r.is_finite())
                 && let Some(correction) = self.substitute(matrix, &defect, cache).await?
             {
                 for (value, change) in x.iter_mut().zip(correction) { *value += change; }
             } else {
+                if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }
         }
@@ -226,21 +231,56 @@ impl Reduced {
         for (&i, value) in self.kept.iter().zip(solved) { x[i] = value; }
         for pivot in self.pivots.iter().rev() {
             checkpoint().await;
-            let tail: f64 = pivot.tail.iter().map(|(&j, &v)| v * x[j]).sum();
-            x[pivot.column] = (b[pivot.row] - tail) / pivot.diagonal;
+            // Tiny recovered currents can be the difference of large terms.
+            // A one-entry tail needs only one rounded operation. For longer
+            // tails, revisit the dot product when the subtraction cancels.
+            let rhs = b[pivot.row];
+            let numerator = match pivot.tail.0.as_slice() {
+                [] => rhs,
+                &[(column, value)] => (-value).mul_add(x[column], rhs),
+                _ => {
+                    let tail: f64 = pivot.tail.iter().map(|(&j, &v)| v * x[j]).sum();
+                    let difference = rhs - tail;
+                    if difference.abs() < 0.5 * rhs.abs() {
+                        compensated_residual(rhs, &pivot.tail, &x)
+                    } else {
+                        difference
+                    }
+                }
+            };
+            x[pivot.column] = numerator / pivot.diagonal;
         }
         Ok(Some(x))
     }
 
-    async fn first_backward_error(original: &Matrix, rhs: &[f64], x: &[f64]) -> Option<f64> {
+    async fn first_backward_error(original: &Matrix, rhs: &[f64], x: &[f64]) -> Option<(usize, f64)> {
+        let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::BackwardError);
         for (row, &value) in rhs.iter().enumerate() {
             checkpoint().await;
             let (product, magnitude) = original.product_and_magnitude(row, x);
             let residual = (product - value).abs();
             let scale = (value.abs() + magnitude).max(f64::MIN_POSITIVE);
-            if !scale.is_finite() || !residual.is_finite() { return Some(f64::INFINITY); }
-            if residual > 1e-10 * scale { return Some(residual / scale); }
+            if !scale.is_finite() || !residual.is_finite() { return Some((row, f64::INFINITY)); }
+            if residual > 1e-10 * scale { return Some((row, residual / scale)); }
         }
         None
     }
+}
+
+fn compensated_residual(rhs: f64, row: &Row, x: &[f64]) -> f64 {
+    let mut sum = rhs;
+    let mut correction = 0.0;
+    for (&column, &coefficient) in row.iter() {
+        let value = x[column];
+        let product = coefficient * value;
+        let next = sum - product;
+        let sum_error = if sum.abs() >= product.abs() {
+            (sum - next) - product
+        } else {
+            (-product - next) + sum
+        };
+        correction += sum_error - coefficient.mul_add(value, -product);
+        sum = next;
+    }
+    sum + correction
 }

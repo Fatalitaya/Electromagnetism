@@ -22,6 +22,7 @@ mod harmonic;
 mod cycle;
 mod radau;
 pub mod ringing;
+pub(crate) use radau::StageAssemblyCache;
 pub(crate) use radau::reference_replay;
 #[cfg(feature = "bdf-window-observations")]
 pub(crate) mod bdf;

@@ -7,6 +7,76 @@ pub(super) const INVERSE: [[f64; 2]; 2] = [[1.5, 0.5], [-4.5, 2.5]];
 #[derive(Clone, Copy)]
 pub(super) enum StageAssembly<'a> { Full, Lobatto, Automatic, Unforced, RequirePorts, PolishBridge(&'a [Vec<f64>; 2]), Partition(ringing::Partition<'a>) }
 
+// The layout owns the row maps, while parameter edits can change which
+// devices are affine. Keep one immutable plan per equation mode and owner.
+#[derive(Default)]
+pub(crate) struct StageAssemblyCache {
+    slots: [std::sync::Mutex<Option<std::sync::Arc<StageDevices>>>; 2],
+}
+
+struct StageDevices {
+    branches: std::sync::Arc<Vec<DcBranch>>,
+    affine: Vec<usize>,
+    nonlinear: Vec<usize>,
+    junctions: Vec<crate::solver::newton::Junction>,
+    changing_rows: Vec<usize>,
+    split_current_rows: Vec<usize>,
+    reusable_jacobian: bool,
+    port_count: Option<usize>,
+}
+
+fn variable_stage_branch(branch: &DcBranch, full: bool) -> bool {
+    (branch.element.is_nonlinear() && (full || branch.element.fixed_resistance_thermal_row().is_none()))
+        || (!full && matches!(branch.element, Element::FieldAcShaft { .. }))
+}
+
+impl StageAssemblyCache {
+    async fn devices(&self, circuit: &TransientCircuit, full: bool) -> std::sync::Arc<StageDevices> {
+        let slot = &self.slots[usize::from(full)];
+        if let Some(plan) = slot.lock().unwrap().as_ref()
+            .filter(|plan| std::sync::Arc::ptr_eq(&plan.branches, &circuit.branches)).cloned() {
+            return plan;
+        }
+        let mut plan = StageDevices {
+            branches: circuit.branches.clone(), affine: Vec::new(), nonlinear: Vec::new(),
+            junctions: Vec::new(), changing_rows: Vec::new(), split_current_rows: Vec::new(),
+            reusable_jacobian: !full, port_count: Some(0),
+        };
+        let n = circuit.layout.size;
+        let mut changing = vec![false; n];
+        for (i, branch) in circuit.branches.iter().enumerate() {
+            checkpoint().await;
+            // Other linear models can depend on time or phase.
+            plan.reusable_jacobian &= branch.element.is_nonlinear() || matches!(branch.element,
+                Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
+                | Element::ShaftBoundary { .. } | Element::AcShaft { .. } | Element::FieldShaft { .. }
+                | Element::FieldAcShaft { .. } | Element::Resistor { .. } | Element::Meter { .. }
+                | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Windings(_) | Element::Relay { .. });
+            if !variable_stage_branch(branch, full) {
+                plan.affine.push(i);
+                continue;
+            }
+            plan.nonlinear.push(i);
+            plan.port_count = plan.port_count.and_then(|ports| match branch.element {
+                Element::Rectifier(_) if !full => Some(ports + 2),
+                Element::ThermalResistor(_) if !full => Some(ports + 4),
+                _ => None,
+            });
+            let map = &circuit.layout.mappings[i];
+            crate::solver::newton::Junction::collect(branch, map, &mut plan.junctions);
+            let ports = if !full && matches!(branch.element, Element::Rectifier(_)) {
+                plan.split_current_rows.extend(map[2..].iter().flatten().copied());
+                &map[..2]
+            } else { &map[..] };
+            for &row in ports.iter().flatten() { changing[row] = true; }
+        }
+        plan.changing_rows.extend((0..2*n).filter(|&row| changing[row % n]));
+        let plan = std::sync::Arc::new(plan);
+        *slot.lock().unwrap() = Some(plan.clone());
+        plan
+    }
+}
+
 // Bind both heap-backed models and fixed-size electrothermal stamps to the
 // same stage assembly loop. Both evaluations live through the coupled stamp.
 enum StageEvaluation {
@@ -565,15 +635,8 @@ impl TransientCircuit {
         let split_rectifier = |i: usize| !full_equations && matches!(self.branches[i].element, Element::Rectifier(_));
         let anchor = x.clone();
         let mut delta = vec![0.0; 2 * n];
-        // Only these branches have phase-independent fixed Jacobians. All other linear
-        // stamps may depend on time or phase and require a fresh assembly.
-        let reusable = !full_equations && self.branches.iter().all(|branch| {
-            branch.element.is_nonlinear() || matches!(branch.element,
-                Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. }
-                | Element::ShaftBoundary { .. } | Element::AcShaft { .. } | Element::FieldShaft { .. }
-                | Element::FieldAcShaft { .. } | Element::Resistor { .. } | Element::Meter { .. }
-                | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Windings(_) | Element::Relay { .. })
-        });
+        let devices = self.layout.stage_assembly.devices(self, full_equations).await;
+        let reusable = devices.reusable_jacobian;
         // The Arc keeps these exact coefficients immutable across parameter edits.
         let cached = if reusable {
             self.layout.fixed_stage.lock().unwrap().iter().find(|(cached_rule, step, branches, _)|
@@ -583,32 +646,16 @@ impl TransientCircuit {
         let mut assembly_matrix=if cached.is_none(){Some(Matrix::new(2*n)?)}else{None};
         let mut base_residual = vec![0.0; 2 * n];
         let mut base_tolerance = vec![1e-12; 2 * n];
-        let mut nonlinear = Vec::new();
-        let mut junctions = Vec::new();
-        let mut changing = vec![false; n];
-        let variable = |b: &DcBranch| (b.element.is_nonlinear()
-            && (full_equations || b.element.fixed_resistance_thermal_row().is_none()))
-            || (!full_equations && matches!(b.element, Element::FieldAcShaft { .. }));
-        for (i, branch) in self.branches.iter().enumerate() {
-            checkpoint().await;
-            if variable(branch) {
-                nonlinear.push(i);
-                if split_rectifier(i) {
-                    if let Some(matrix) = assembly_matrix.as_mut() {
-                        for row in self.layout.mappings[i][2..].iter().flatten() {
-                            for offset in [0,n] { matrix.add_solver(offset+row, offset+row, 1.0)?; }
-                        }
-                    }
-                }
-                let map = &self.layout.mappings[i];
-                crate::solver::newton::Junction::collect(branch, map, &mut junctions);
-                let variable_ports = if split_rectifier(i) { &map[..2] } else { &map[..] };
-                for &row in variable_ports.iter().flatten() {
-                    changing[row] = true;
-                }
-            } else {
-                stamp(i, &anchor, &delta, assembly_matrix.as_mut(), &mut base_residual, &mut base_tolerance)?;
+        let nonlinear = devices.nonlinear.as_slice();
+        let variable = |branch: &DcBranch| variable_stage_branch(branch, full_equations);
+        if let Some(matrix) = assembly_matrix.as_mut() {
+            for &row in &devices.split_current_rows {
+                for offset in [0,n] { matrix.add_solver(offset+row, offset+row, 1.0)?; }
             }
+        }
+        for &i in &devices.affine {
+            checkpoint().await;
+            stamp(i, &anchor, &delta, assembly_matrix.as_mut(), &mut base_residual, &mut base_tolerance)?;
         }
         progress::fixed_block(assembly,cached.is_some());
         let fixed=cached.unwrap_or_else(|| {
@@ -624,17 +671,10 @@ impl TransientCircuit {
         let cutsets = cutsets.as_deref().map_or(&[][..], Vec::as_slice);
         // Dense port Newton solves for one junction voltage or two thermal
         // variables per stage. Bound the dense work independently of wiring.
-        let port_count = nonlinear.iter().try_fold(0usize, |ports, &i| {
-            match self.branches[i].element {
-                Element::Rectifier(_) if split_rectifier(i) => Some(ports + 2),
-                Element::ThermalResistor(_) if !full_equations => Some(ports + 4),
-                _ => None,
-            }
-        });
-        if port_count.is_some_and(|ports| ports > 0 && ports <= 64 && ports < 2 * n)
+        if devices.port_count.is_some_and(|ports| ports > 0 && ports <= 64 && ports < 2 * n)
         {
             if let Ok(Some((mut increment, port_correction))) = self.junction_increments(
-                &fixed, &nonlinear, h, cutsets, &anchor, &base_residual,
+                &fixed, nonlinear, h, cutsets, &anchor, &base_residual,
             ).await {
                 let mut workspace = StageMatrix::from_fixed(&fixed);
                 for polish in 0..3 {
@@ -695,8 +735,13 @@ impl TransientCircuit {
             }
             progress::radau_fallback();
         }
-        for row in cutsets { changing[row.row] = true; }
-        let changing: Vec<_> = (0..2 * n).filter(|&r| changing[r % n]).collect();
+        let mut changing = std::borrow::Cow::Borrowed(devices.changing_rows.as_slice());
+        if !cutsets.is_empty() {
+            let rows = changing.to_mut();
+            for cut in cutsets { rows.extend([cut.row, n + cut.row]); }
+            rows.sort_unstable();
+            rows.dedup();
+        }
         let reduction = if full_equations || !cutsets.is_empty() { None } else { symbolic.stage_reduction(&fixed, &changing, h).await.map_err(SolveError::radau_newton)? };
         let fixed = fixed.as_ref();
         let affine=if nonlinear.is_empty() && cutsets.is_empty() && !full_equations {
@@ -751,7 +796,7 @@ impl TransientCircuit {
                     checkpoint().await;
                     *value = base_residual[row] + fixed.row_product(row, &delta);
                 }
-                for &i in &nonlinear {
+                for &i in nonlinear {
                     checkpoint().await;
                     if split_rectifier(i) {
                         junction_stamp(i, &x, jacobian, &mut residual)?;
@@ -806,6 +851,9 @@ impl TransientCircuit {
                 Some(plan) => plan.solve_stage(&fixed, jacobian, &changing, &rhs).await.map_err(SolveError::radau_newton)?,
                 None => None,
             };
+            let fallback_timer = if reduction.is_some() && reduced.is_none() && !matches!(mode, StageAssembly::RequirePorts) {
+                crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::StageFallback)
+            } else { None };
             let dx = match reduced {
                 Some(dx) => dx,
                 None if matches!(mode, StageAssembly::RequirePorts) => {
@@ -814,6 +862,7 @@ impl TransientCircuit {
                 None if affine.is_some() => affine.as_ref().unwrap().solve(&rhs,symbolic).await.map_err(SolveError::radau_newton)?,
                 None => jacobian.solve_newton_async(&rhs, symbolic).await.map_err(SolveError::radau_newton)?,
             };
+            drop(fallback_timer);
             if balanced {
                 limiting_correction = dx.iter().enumerate().map(|(r, &d)| {
                     let allowance = self.layout.unknown_units[r % n].absolute_tolerance() + 1e-9 * x[r].abs();
@@ -835,7 +884,7 @@ impl TransientCircuit {
             }
             iterations += 1;
             let mut alpha = 1.0_f64;
-            for junction in &junctions {
+            for junction in &devices.junctions {
                 checkpoint().await;
                 alpha = alpha.min(junction.damping(&x[..n], &dx[..n]));
                 alpha = alpha.min(junction.damping(&x[n..], &dx[n..]));
