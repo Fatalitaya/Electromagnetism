@@ -98,7 +98,12 @@ pub(super) fn prepare(
                     [m.primary_ohms, m.secondary_ohms],
                 )
             }
-            _ => return Err(rejected("Missing magnetic cutset storage")),
+            _ => {
+                return Err(rejected(&format!(
+                    "Missing magnetic cutset storage for branch {:?}",
+                    branch.id
+                )));
+            }
         };
         for (i, &(a, b)) in ends.iter().enumerate() {
             if membership[&a] == membership[&b] {
@@ -134,10 +139,34 @@ pub(super) fn prepare(
             || !r.inverse_inductance.is_finite()
             || r.net_current.abs() > 1e-12 + 1e-9 * r.absolute_current
     };
-    if regions.iter().any(inconsistent) {
+    // Only walk the members for diagnostics when a physical constraint fails.
+    let cutset_failure = |stage: &str, index: usize, region: &Region| {
+        let members: Vec<_> = branches
+            .iter()
+            .filter(|b| held(b))
+            .filter_map(|branch| {
+                let ports: Vec<_> = branch.ports().collect();
+                branch
+                    .element
+                    .electrical_edges()
+                    .iter()
+                    .any(|&(a, b)| {
+                        (membership[&ports[a]] == index) != (membership[&ports[b]] == index)
+                    })
+                    .then_some(branch.id)
+            })
+            .collect();
+        rejected(&format!(
+            "{stage}: winding cutset net current={} A, absolute current={} A, branches={members:?}",
+            region.net_current, region.absolute_current
+        ))
+    };
+    if let Some(index) = regions.iter().position(inconsistent) {
         if !topology_changed {
-            return Err(rejected(
+            return Err(cutset_failure(
                 "Initial winding currents violate Kirchhoff's current law across a cutset",
+                index,
+                &regions[index],
             ));
         }
         // One region per galvanic component already contains its reference node.
@@ -222,9 +251,11 @@ pub(super) fn prepare(
             }
             result.transferred_fluxes.push((branch.id, storage));
         }
-        if regions.iter().any(inconsistent) {
-            return Err(rejected(
+        if let Some(index) = regions.iter().position(inconsistent) {
+            return Err(cutset_failure(
                 "Inconsistent winding currents after topology transfer",
+                index,
+                &regions[index],
             ));
         }
     }

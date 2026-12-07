@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+pwl-rectifier = []
 window-observations = []
 refined-window-observations = ["window-observations"]
 bdf-window-observations = ["refined-window-observations"]

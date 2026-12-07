@@ -2,7 +2,10 @@
 //! `--broadcast [carrier-hz] [receivers] [steps-per-cycle]` measures a wired AM front end and antenna loads.
 //! `--replay <snapshot> [ticks] [rad/s]` advances consecutive 50 ms windows, using captured shaft speeds unless overridden.
 //! `--profile <capture>` reports one complete request with inclusive solver timings and dispositions.
+//! `--matrix-samples <capture>` also emits exponentially spaced sparse systems, RHSs and solutions.
 //! `--trial-limits <capture.tick|snapshot.bin>` reports trial estimates and Newton work by physical millisecond.
+//! Set EM_REPLAY_SMOOTH_CROSSINGS=interpolate to compare forced rectifier polarity
+//! and breakdown splits against ordinary continuous-junction error control.
 //! `--replay-tick <capture.tick>` restores the pre-edit snapshot and replays the recorded JNI tick in 10 ms slices.
 //! The loaded-motor fixture is a 20 V peak, 20 Hz star supply at -256 RPM with three 2:1 reductions
 //! and an encased fan. Identifiers are anonymized. Set EM_GAME_REFERENCE=1 for full transients;
@@ -729,16 +732,27 @@ fn profile_capture(path: &std::path::Path) {
     let work = result.work;
     let minimum = profile.min_trial_seconds.map_or_else(|| "null".into(), |s| s.to_string());
     let min_accepted = profile.min_accepted_seconds.map_or_else(|| "null".into(), |s| s.to_string());
+    let damping = profile.min_radau_damping.map_or_else(|| "null".into(), |v| v.to_string());
+    let newton_damping = profile.min_newton_damping.map_or_else(|| "null".into(), |v| v.to_string());
+    let residual = if profile.max_radau_residual_ratio.is_finite() {
+        profile.max_radau_residual_ratio.to_string()
+    } else { "null".into() };
     println!(concat!(r#"{{"outcome":"{}","physical_seconds":{},"elapsed_us":{},"topology_us":{},"layouts":{},"#,
         r#""assembly_us":{},"factor_us":{},"factorizations":{},"substitution_us":{},"newton_us":{},"newton_iterations":{},"#,
         r#""integration_us":{},"crossing_search_us":{},"crossing_retries":{},"localization_us":{},"localization_trials":{},"#,
         r#""min_accepted_seconds":{},"max_newton_per_trial":{},"failed_trials":{},"radau_newton_errors":{},"#,
+        r#""bridge_solves":{},"bridge_fallbacks":{},"bridge_iterations":{},"max_bridge_iterations":{},"#,
+        r#""min_radau_damping":{},"damped_radau_updates":{},"max_radau_residual_ratio":{},"#,
+        r#""min_newton_damping":{},"line_search_trials":{},"factor_hits":{},"recovery_failures":{},"#,
         r#""min_trial_seconds":{},"attempted_steps":{},"accepted_steps":{},"rejected_steps":{},"discarded_steps":{}}}"#),
         outcome, result.end-result.start, clock.elapsed().as_micros(), profile.topology.as_micros(), profile.layouts,
         counters.assembly_us, counters.factor_us, counters.factorizations, counters.substitution_us,
         profile.nonlinear.as_micros(), counters.newton_iterations, profile.integration.as_micros(),
         profile.crossing_search.as_micros(), profile.crossing_retries, counters.localization_us, work.localization_trials,
         min_accepted, profile.max_newton_per_trial, profile.failed_trials, profile.radau_newton_errors,
+        profile.bridge_solves, profile.bridge_fallbacks, profile.bridge_iterations, profile.max_bridge_iterations,
+        damping, profile.damped_radau_updates, residual,
+        newton_damping, counters.backtracks, counters.factor_hits, counters.recovery_failures,
         minimum, work.attempted_steps, work.accepted_steps, work.rejected_steps, work.discarded_steps);
 }
 
@@ -835,9 +849,15 @@ fn benchmark() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     let mode_name=mode.as_deref().and_then(|s|s.to_str());
-    if mode_name == Some("--profile") {
+    if matches!(mode_name, Some("--profile" | "--matrix-samples")) {
         em_core::model::catalog::initialize();
-        profile_capture(std::path::Path::new(&args.next().expect("--profile requires one capture")));
+        let path = args.next().expect("capture path");
+        let run = || profile_capture(std::path::Path::new(&path));
+        if mode_name == Some("--matrix-samples") {
+            em_core::solver::replay_profile::with_matrix_samples(run);
+        } else {
+            run();
+        }
         return;
     }
     if mode_name == Some("--trial-limits") {

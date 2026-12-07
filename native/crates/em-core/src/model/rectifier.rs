@@ -53,6 +53,24 @@ impl Rectifier {
         (amps, slope)
     }
 
+    /// Linearized junction used only to predict a bridge Newton iterate.
+    #[cfg(feature = "pwl-rectifier")]
+    pub(crate) fn segment(self, u: f64) -> (f64, f64) {
+        let (forward, _, conductance) = super::catalog::rectifier_segment(u / Self::FORWARD_THERMAL_VOLTS);
+        let width = 0.04;
+        let overdrive = -u - self.knee_volts;
+        let (reverse, gain) = if overdrive >= width {
+            (overdrive, 1.0)
+        } else {
+            let (_, value, gain) = super::catalog::rectifier_segment(overdrive / width - 1.0);
+            (width * value, gain)
+        };
+        let zero = super::catalog::coefficients!([self.knee_volts],
+            width * super::catalog::rectifier_segment(-self.knee_volts / width - 1.0).1, 1, f64);
+        (Self::FORWARD_SATURATION_AMPERES * forward - (reverse - zero) / self.slope_ohms,
+            Self::FORWARD_SATURATION_AMPERES * conductance / Self::FORWARD_THERMAL_VOLTS + gain / self.slope_ohms)
+    }
+
     pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
         let u = x[0] - x[1];
         let (amps, slope) = self.characteristic(u);

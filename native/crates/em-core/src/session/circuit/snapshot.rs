@@ -154,6 +154,39 @@ fn close_with_tolerance(actual: f64, expected: f64, scale: f64, absolute: f64) -
         && (actual - expected).abs() <= absolute + 1e-8 * scale
 }
 
+// With no initial storage or boundary work, the lifetime observations of these
+// models independently account for source work, heat and each branch's storage.
+// Storage branch observations use the physical change in stored energy. The
+// integrator books its finite-step damping separately in the domain ledger.
+fn lifetime_work_matches(
+    energy: &EnergyLedger, branches: &[DcBranch], points: &[BranchOperatingPoint], moments: &[BranchMoments],
+) -> bool {
+    if energy.initial_stored_joules != 0.0 || energy.removed_joules != 0.0 || energy.parameter_work_joules != 0.0 {
+        return false;
+    }
+    let (mut supplied, mut absorbed, mut dissipated) = (0.0, 0.0, 0.0);
+    for ((branch, point), m) in branches.iter().zip(points).zip(moments) {
+        match branch.element {
+            Element::DcVoltageSource { .. } | Element::SineVoltageSource { .. } => {
+                supplied += m.total_returned_joules;
+                absorbed += m.total_absorbed_joules;
+            }
+            Element::Resistor { .. } | Element::ThermalResistor(_) | Element::Capacitor { .. }
+                | Element::Inductor { .. } => {
+                let input = m.total_absorbed_joules - m.total_returned_joules;
+                let accounted = point.stored_joules + m.total_dissipated_joules;
+                if !close(input, accounted, m.total_absorbed_joules + m.total_returned_joules + accounted) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        dissipated += m.total_dissipated_joules;
+    }
+    [(supplied, energy.source_supplied_joules), (absorbed, energy.source_absorbed_joules),
+        (dissipated, energy.dissipated_joules)].into_iter().all(|(a, b)| close(a, b, a + b))
+}
+
 fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     let mut r = Reader::new(bytes)?;
     let legacy = match r.u32()? {
@@ -213,9 +246,12 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         energy.removed_joules,
     ];
     let scale: f64 = ledger.iter().sum::<f64>() + energy.parameter_work_joules.abs();
+    let residual = energy.balance_residual_joules();
+    let audit_lifetime_work = !close(residual, 0.0, scale);
     if ledger.iter().any(|v| *v < 0.0)
         || !energy.is_finite()
-        || !close(energy.balance_residual_joules(), 0.0, scale)
+        || (audit_lifetime_work && (accuracy.is_none()
+            || !close_with_tolerance(residual, 0.0, scale, Accuracy::GAME_ENERGY_JOULES)))
     {
         return Err("Invalid snapshot energy ledger".into());
     }
@@ -428,6 +464,9 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         window_start,
         branches: moments,
     };
+    if audit_lifetime_work && !lifetime_work_matches(&energy, &branches, &points, &measurements.branches) {
+        return Err("Snapshot energy ledger disagrees with lifetime branch work".into());
+    }
     if !close(
         stored,
         energy.stored_joules,

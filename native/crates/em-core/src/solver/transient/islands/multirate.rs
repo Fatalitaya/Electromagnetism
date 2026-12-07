@@ -33,7 +33,7 @@ impl TransientCircuit {
         }
         let mut suggested = end - self.accepted.time_seconds;
         if !self.constant_electrical() && !self.sampled_broadcast() && self.envelope_frequency().is_none() {
-            suggested = suggested.min(self.storage_step_limit(accuracy));
+            suggested = suggested.min(self.storage_step_limit(accuracy, 0.01));
         }
         while self.accepted.time_seconds < end {
             checkpoint().await;

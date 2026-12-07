@@ -14,7 +14,7 @@ struct Pivot {
 pub(crate) struct Reduced {
     matrix: Matrix,
     kept: Vec<usize>,
-    boundary_factors: std::sync::Mutex<Option<(Matrix,std::sync::Arc<FactorCache>)>>,
+    boundary_factors: std::sync::Mutex<Vec<(std::sync::Arc<Matrix>,std::sync::Arc<FactorCache>)>>,
     inverse: Vec<usize>,
     blocks: Vec<Vec<usize>>,
     work: usize,
@@ -143,15 +143,19 @@ impl Reduced {
                 }
             }
         }
-        let factors = {
+        let (boundary, factors) = {
             let mut cached = self.boundary_factors.lock().unwrap();
-            if cached
-                .as_ref()
-                .is_none_or(|(matrix, _)| matrix != &boundary)
-            {
-                *cached = Some((boundary.clone(), std::sync::Arc::default()));
-            }
-            cached.as_ref().unwrap().1.clone()
+            // Different nonlinear states can revisit the same complete left matrix.
+            // Bound retention on larger player networks to one factorization.
+            let capacity = if boundary.rows.len() <= 64 { 4 } else { 1 };
+            let entry = if let Some(pos) = cached.iter().rposition(|(m, _)| m.as_ref() == &boundary) {
+                cached.remove(pos)
+            } else {
+                if cached.len() >= capacity { cached.remove(0); }
+                (std::sync::Arc::new(boundary), std::sync::Arc::default())
+            };
+            cached.push(entry.clone());
+            entry
         };
         self.solve_with(&boundary, jacobian, rhs, Some(&factors))
             .await
@@ -160,6 +164,33 @@ impl Reduced {
     async fn solve_with(&self, matrix: &Matrix, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>)
         -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() { return Err(crate::solver::permanent("Invalid series system dimension")); }
+        let Some(mut x) = self.substitute(matrix, rhs, cache).await? else { return Ok(None) };
+        let Some(error) = Self::first_backward_error(original, rhs, &x).await else { return Ok(Some(x)) };
+
+        // Near the row tolerance, the same factors can recover lost digits.
+        // With fewer than half the significand bits accurate in the failing
+        // equation, go directly to full pivoted LU.
+        if error <= f64::EPSILON.sqrt() && cache.is_some_and(|factors| factors.get().is_some()) {
+            let mut defect = Vec::with_capacity(rhs.len());
+            for (row, &value) in rhs.iter().enumerate() {
+                if row % 64 == 0 { checkpoint().await; }
+                defect.push(value - original.row_product(row, &x));
+            }
+            if defect.iter().all(|r| r.is_finite())
+                && let Some(correction) = self.substitute(matrix, &defect, cache).await?
+            {
+                for (value, change) in x.iter_mut().zip(correction) { *value += change; }
+                if Self::first_backward_error(original, rhs, &x).await.is_none() {
+                    return Ok(Some(x));
+                }
+            }
+        }
+        crate::solver::progress::recovery_failed();
+        Ok(None)
+    }
+
+    async fn substitute(&self, matrix: &Matrix, rhs: &[f64], cache: Option<&FactorCache>)
+        -> Result<Option<Vec<f64>>, SolveError> {
         let mut b = rhs.to_vec();
         for pivot in &self.pivots {
             checkpoint().await;
@@ -180,17 +211,18 @@ impl Reduced {
             let tail: f64 = pivot.tail.iter().map(|(&j, &v)| v * x[j]).sum();
             x[pivot.column] = (b[pivot.row] - tail) / pivot.diagonal;
         }
-        // If cancellation in recovered internal voltages violates the original residual check,
-        // retry with full pivoted LU.
+        Ok(Some(x))
+    }
+
+    async fn first_backward_error(original: &Matrix, rhs: &[f64], x: &[f64]) -> Option<f64> {
         for (row, &value) in rhs.iter().enumerate() {
             checkpoint().await;
-            let residual = (original.row_product(row, &x) - value).abs();
-            let scale = value.abs() + original.row_magnitude(row, &x);
-            if !scale.is_finite() || !residual.is_finite() || residual > 1e-10 * scale.max(f64::MIN_POSITIVE) {
-                crate::solver::progress::recovery_failed();
-                return Ok(None);
-            }
+            let (product, magnitude) = original.product_and_magnitude(row, x);
+            let residual = (product - value).abs();
+            let scale = (value.abs() + magnitude).max(f64::MIN_POSITIVE);
+            if !scale.is_finite() || !residual.is_finite() { return Some(f64::INFINITY); }
+            if residual > 1e-10 * scale { return Some(residual / scale); }
         }
-        Ok(Some(x))
+        None
     }
 }

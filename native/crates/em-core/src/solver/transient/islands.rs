@@ -225,7 +225,11 @@ impl Plans {
         let largest = if single { circuit.layout.size } else { islands.iter().map(|i| i.layout.size).max().unwrap_or(0) };
         let open_bridge = single && circuit.layout.size <= crate::solver::sparse::BITSET_MAX_ROWS / 2
             && super::radau::is_open_bridge(&circuit.branches);
-        let bridge = open_bridge.then(|| super::bridge::Binding::compile(circuit)).flatten().map(Arc::new);
+        let bridge = if open_bridge {
+            super::bridge::Binding::compile(circuit)
+        } else if single && super::radau::reduced_bridge_enabled() {
+            super::bridge::Binding::compile_loaded(circuit)
+        } else { None }.map(Arc::new);
         let plans = Self { islands, joint_trajectory, open_bridge, bridge, components, protected, largest };
         plans.report(circuit.layout.size);
         Ok(plans)

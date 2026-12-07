@@ -73,6 +73,21 @@ pub(crate) fn junction_exponent(x: f64) -> (f64, f64) {
     (excess + slope * tail, slope * derivative)
 }
 
+/// Secant of the tabulated exponential, evaluated relative to its left endpoint.
+/// Outside the table the original device law supplies the tails.
+#[cfg(feature = "pwl-rectifier")]
+pub(crate) fn rectifier_segment(x: f64) -> (f64, f64, f64) {
+    if !(-32.0..32.0).contains(&x) {
+        let (excess, exp) = junction_exponent(x);
+        return (excess, exp, exp);
+    }
+    let left = (x * SCALE).floor();
+    let (excess, exp) = CATALOG.junction[(left as i32 + LIMIT) as usize];
+    let slope = exp * ((1.0 / SCALE).exp_m1() * SCALE);
+    let delta = slope * (x - left / SCALE);
+    (excess + delta, exp + delta, slope)
+}
+
 pub(crate) fn four_terminal_jacobian() -> Vec<f64> {
     super::jacobian_values(&CATALOG.four_terminal)
 }

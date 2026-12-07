@@ -42,6 +42,7 @@ struct Response {
     // Retain the numerical factors while this circuit uses the response.
     _matrix: std::sync::Arc<HarmonicMatrix>,
     requires_cycle_validation: bool,
+    linear_electrical_storage: bool,
     source: usize,
     omega: f64,
     direction: f64,
@@ -252,6 +253,13 @@ impl Response {
         Ok(Some(CACHE.publish(key, Self {
             _matrix: prepared,
             requires_cycle_validation,
+            linear_electrical_storage: circuit.branches.iter().all(|b| {
+                matches!(b.element, Element::SineVoltageSource { offset: 0.0, .. }
+                    | Element::AcShaft { .. } | Element::FieldShaft { .. }
+                    | Element::Resistor { .. } | Element::Meter { .. }
+                    | Element::Inductor { .. } | Element::Capacitor { .. } | Element::Windings(_))
+                    || matches!(b.element, Element::ThermalResistor(m) if m.coefficient_per_kelvin == 0.0)
+            }),
             source,
             omega,
             direction,
@@ -259,6 +267,25 @@ impl Response {
             waves,
             shaft_power_bound,
         })))
+    }
+
+    // A fixed linear circuit initialized on its periodic solution has no
+    // homogeneous electrical transient. Compare every electrical coordinate,
+    // including internal winding variables, at the accepted source phase.
+    fn matches_periodic_state(&self, c: &TransientCircuit) -> bool {
+        let phase = (self.direction * c.accepted.source_phases[&c.branches[self.source].clock_id()]).sin_cos();
+        self.waves.iter().zip(&c.accepted.operating_point.branches).zip(c.branches.iter()).all(|((wave, point), branch)| {
+            let thermal = branch.element.thermal_node();
+            if matches!(branch.element, Element::Regulator(_))
+                || thermal.is_some_and(|(model, _)| model.coefficient_per_kelvin != 0.0) {
+                return false;
+            }
+            wave.local.iter().enumerate().all(|(i, value)| {
+                thermal.is_some_and(|(_, row)| row == i)
+                    || (value.at(phase) - point.local_values[i]).abs()
+                        <= 1024.0 * f64::EPSILON * (1.0 + value.peak())
+            })
+        })
     }
 
     fn ready(&self, circuit: &TransientCircuit, state: &AcceptedState) -> bool {
@@ -445,12 +472,104 @@ impl Response {
     }
 }
 
+/// Integrate the known particular solution analytically. The Radau unknowns
+/// remain the complete electrical state, including the startup transient.
+pub(super) struct RadauForcing<'a> {
+    response: &'a Response,
+    phase: [(f64, f64); 2],
+    increment_midpoint: [(f64, f64); 2],
+    increment_scale: [f64; 2],
+    mean_scale: f64,
+    h: f64,
+}
+
+impl RadauForcing<'_> {
+    fn increments(&self, p: Phasor) -> [f64; 2] {
+        std::array::from_fn(|s| {
+            let (sin, cos) = self.increment_midpoint[s];
+            self.increment_scale[s] * p.at((cos, -sin))
+        })
+    }
+
+    fn derivative_defect(&self, p: Phasor) -> [f64; 2] {
+        let change = self.increments(p);
+        std::array::from_fn(|s| {
+            let (sin, cos) = self.phase[s];
+            let discrete = radau::INVERSE[s];
+            self.response.omega * p.at((cos, -sin))
+                - (discrete[0] * change[0] + discrete[1] * change[1]) / self.h
+        })
+    }
+
+    /// Contributions to the primary and secondary electrical storage rows at both stages.
+    pub(super) fn storage_rows(&self, branches: &[DcBranch]) -> Vec<[[f64; 2]; 2]> {
+        branches.iter().zip(&self.response.waves).map(|(branch, w)| match branch.element {
+            Element::Windings(m) => {
+                let primary = self.derivative_defect(w.local[2]);
+                let secondary = self.derivative_defect(w.local[4]);
+                std::array::from_fn(|s| {
+                    let (p, q) = m.fluxes(primary[s], secondary[s]);
+                    [-p, -q]
+                })
+            }
+            Element::Inductor { henries } =>
+                self.derivative_defect(w.local[2]).map(|value| [-henries * value, 0.0]),
+            Element::Capacitor { farads } =>
+                self.derivative_defect(w.voltage).map(|value| [-farads * value, 0.0]),
+            _ => [[0.0; 2]; 2],
+        }).collect()
+    }
+
+    pub(super) fn damping_increment(&self, branch: usize, local: usize) -> f64 {
+        let [first, last] = self.increments(self.response.waves[branch].local[local]);
+        1.5 * first - 0.5 * last
+    }
+
+    pub(super) fn correct_means(&self, endpoint: &mut AcceptedState) -> Result<(), SolveError> {
+        let correction = |p: Phasor| self.h * (self.mean_scale * p.at(self.increment_midpoint[1])
+            - 0.75 * p.at(self.phase[0]) - 0.25 * p.at(self.phase[1]));
+        for (wave, m) in self.response.waves.iter().zip(&mut endpoint.measurements.branches) {
+            m.voltage_seconds += correction(wave.voltage);
+            m.current_seconds += correction(wave.local[2]);
+            if !m.voltage_seconds.is_finite() || !m.current_seconds.is_finite() {
+                return Err(rejected("Non-finite harmonic integral").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TransientCircuit {
+    pub(super) fn radau_forcing(&self, seed: &AcceptedState, h: f64) -> Option<RadauForcing<'_>> {
+        // The independently factored linear-storage path has its own stage RHS.
+        if radau::reference_replay() || !self.linear_plan.get().is_some_and(Option::is_none) {
+            return None;
+        }
+        let response = &self.harmonic.get()?.as_ref()?.reference;
+        if !response.linear_electrical_storage { return None; }
+        let start = response.direction * seed.source_phases[&self.branches[response.source].clock_id()];
+        let half_angle = 0.5 * response.omega * h;
+        let half_stages = [half_angle / 3.0, half_angle];
+        let mean_scale = if half_angle.abs() < 1e-5 {
+            1.0 - half_angle * half_angle / 6.0
+        } else { half_angle.sin() / half_angle };
+        Some(RadauForcing {
+            response, h, mean_scale,
+            phase: half_stages.map(|half| (start + 2.0 * half).sin_cos()),
+            increment_midpoint: half_stages.map(|half| (start + half).sin_cos()),
+            increment_scale: half_stages.map(|half| 2.0 * half.sin()),
+        })
+    }
+}
+
 impl Plan {
     fn due(&self, c: &TransientCircuit) -> bool {
         let now = c.accepted.time_seconds;
         if self.reference.requires_cycle_validation {
-            return c.qualification.cycles >= 3
-                && now >= *self.retry_after.lock().unwrap();
+            return now >= *self.retry_after.lock().unwrap()
+                && (c.qualification.cycles >= 3
+                    || *self.admissible.get_or_init(|| self.reference.matches_periodic_state(c))
+                        && self.reference.matches_periodic_state(c));
         }
         now - self.first_time >= TAU / self.reference.omega
             && *self.admissible.get_or_init(|| {

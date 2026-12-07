@@ -2,6 +2,19 @@
 use super::*;
 use crate::solver::{SolveError, cooperative::checkpoint};
 
+#[derive(Clone, Copy)]
+pub(crate) enum RetryBoundary {
+    ProtectionPrefix(f64),
+    SmoothRectifier(f64),
+}
+
+fn interpolate_smooth_crossings() -> bool {
+    static INTERPOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INTERPOLATE.get_or_init(|| {
+        std::env::var("EM_REPLAY_SMOOTH_CROSSINGS").as_deref() == Ok("interpolate")
+    })
+}
+
 /// Adaptive choice for one domain and input window. Only a completed trial changes it.
 #[derive(Clone, Copy, Default)]
 pub(crate) enum GameStepPolicy {
@@ -28,10 +41,15 @@ impl GameStepPolicy {
             }
             return None;
         }
-        if let Ok(trial) = result && trial.error > 1.0 && let Some(split) = trial.commutation {
+        if let Ok(trial) = result && trial.error > 1.0 && let Some(boundary) = trial.retry_boundary {
             *self = Self::Radau;
+            let split = match boundary {
+                RetryBoundary::ProtectionPrefix(time) | RetryBoundary::SmoothRectifier(time) => time,
+            };
             if split > anchor && split < end {
-                crate::solver::replay_profile::crossing_retry();
+                if matches!(boundary, RetryBoundary::SmoothRectifier(_)) {
+                    crate::solver::replay_profile::crossing_retry();
+                }
                 return Some(split);
             }
             return None;
@@ -102,6 +120,9 @@ impl TransientCircuit {
         // Quadrature measures the interpolant. Independent endpoints also
         // constrain its phase and numerical damping after a discontinuity.
         let middle = start + (end - start) * 0.5;
+        if middle <= start || middle >= end {
+            return Err(SolveError::Subdivide(rejected("No representable midpoint for independent trajectory verification")));
+        }
         let first = self.collocation_trial(middle, accuracy).await?;
         if first.end.operating_point.branches.iter().enumerate()
             .any(|(i, point)| self.protection_triggered(i, point))
@@ -109,17 +130,21 @@ impl TransientCircuit {
             // Rerun the first half with its own independent trajectory check.
             // Its quadrature estimate alone cannot certify an event prefix.
             coarse.error = coarse.error.max(2.0);
-            coarse.commutation = Some(middle);
+            coarse.retry_boundary = Some(RetryBoundary::ProtectionPrefix(middle));
             return Ok(coarse);
         }
         let mut second = self.trial_seed(Some(&first.end)).collocation_trial(end, accuracy).await?;
         second.error = second.error.max(first.error);
         for (point, fine) in coarse.end.operating_point.branches.iter().zip(&second.end.operating_point.branches) {
+            // Half-step differences estimate integration error in the reading.
+            // Reserve three quarters of its published allowance for accumulated
+            // trajectory error. Stage residual and storage checks still use
+            // the circuit's electrical tolerances.
             for (quantity, value, reference, floor) in [
-                ("endpoint voltage (V)", point.voltage, fine.voltage, accuracy.voltage),
-                ("endpoint current (A)", point.current, fine.current, accuracy.current),
+                ("endpoint voltage (V)", point.voltage, fine.voltage, 0.01),
+                ("endpoint current (A)", point.current, fine.current, 1e-6),
             ] {
-                let tolerance = floor + accuracy.relative * reference.abs();
+                let tolerance = 0.25 * (floor + 0.01 * reference.abs());
                 let error = (value - reference).abs() / tolerance;
                 if error > second.error {
                     second.error = error;
@@ -129,9 +154,32 @@ impl TransientCircuit {
             }
         }
         second.end.measurements.prepend_window(&first.end.measurements)?;
+        // A full step and two half steps may agree at their endpoint yet
+        // disagree about the interior crest or the resulting junction heat.
+        for (i, branch) in self.branches.iter().enumerate() {
+            let full = &coarse.end.measurements.branches[i];
+            let fine = &second.end.measurements.branches[i];
+            let mut compare = |quantity, a: f64, b: f64, allowance: f64| {
+                let difference = (a - b).abs();
+                let ratio = difference / allowance;
+                if ratio > second.error {
+                    second.error = ratio;
+                    super::super::progress::physical_error("Radau half steps", start, end - start,
+                        Some(branch.id), quantity, ratio, Some((a - b, allowance, a, b)));
+                }
+            };
+            compare("peak voltage (V)", full.peak_voltage, fine.peak_voltage, 0.01 + 0.05 * fine.peak_voltage);
+            compare("peak current (A)", full.peak_current, fine.peak_current, 1e-6 + 0.05 * fine.peak_current);
+            if let Some((thermal, row)) = branch.element.thermal_node() {
+                let a = coarse.end.operating_point.branches[i].local_values[row];
+                let b = second.end.operating_point.branches[i].local_values[row];
+                compare("temperature (K)", a, b, 0.01 + 1e-5 * (thermal.ambient_kelvin + b).abs());
+            }
+        }
         #[cfg(feature = "refined-window-observations")]
-        for ((credit, coarse), fine) in second.end.integration_budget.branch_credits(self.branches.len())
+        for (i, ((credit, coarse), fine)) in second.end.integration_budget.branch_credits(self.branches.len())
             .iter_mut().zip(&coarse.end.measurements.branches).zip(&second.end.measurements.branches)
+            .enumerate()
         {
             // The two fine intervals already earned their work allowance.
             // Charge the independent trajectory difference once, after joining
@@ -145,7 +193,13 @@ impl TransientCircuit {
                 let difference = (a - b).abs();
                 let allowance = credit.work[slot];
                 let ratio = difference / allowance.max(f64::MIN_POSITIVE);
-                second.error = second.error.max(if ratio.is_finite() { ratio } else { f64::INFINITY });
+                let error = if ratio.is_finite() { ratio } else { f64::INFINITY };
+                if error > second.error {
+                    second.error = error;
+                    let quantity = ["absorbed work (J)", "returned work (J)", "dissipation (J)", "torque impulse (N m s)"][slot];
+                    super::super::progress::physical_error("Radau half steps", start, end - start,
+                        Some(self.branches[i].id), quantity, error, Some((a - b, allowance, a, b)));
+                }
                 credit.work[slot] = (allowance - difference).max(0.0);
             }
             for (channel, (mean, square, floor)) in [
@@ -155,11 +209,16 @@ impl TransientCircuit {
                  fine.current_squared_seconds - coarse.current_squared_seconds, 1e-6),
             ].into_iter().enumerate() {
                 let error = credit.moments[channel].trajectory_error(credit.seconds, mean, square, floor, 0.03);
-                second.error = second.error.max(error);
+                if error > second.error {
+                    second.error = error;
+                    let quantity = ["window voltage moments", "window current moments"][channel];
+                    super::super::progress::physical_error("Radau half steps", start, end - start,
+                        Some(self.branches[i].id), quantity, error, None);
+                }
             }
         }
         second.game_stage = true;
-        second.commutation = first.commutation.or(second.commutation);
+        second.retry_boundary = first.retry_boundary.or(second.retry_boundary);
         let middle_state = first.end;
         let mut prefix_samples = middle_state.sampler.clone();
         second.end.sampler.commit_samples(&mut prefix_samples);
@@ -272,7 +331,6 @@ impl TransientCircuit {
         // Compare collocation quadrature with the embedded endpoint trapezoid.
         let mut limiter = (None, "none");
         let mut physical = None;
-        let mut commutation: Option<f64> = None;
         for (i, branch) in self.branches.iter().enumerate() {
             checkpoint().await;
             let old = &self.accepted.operating_point.branches[i];
@@ -287,23 +345,6 @@ impl TransientCircuit {
             };
             let first = &a.branches[i];
             let last = &b.branches[i];
-            if let Element::Rectifier(model) = branch.element {
-                use crate::solver::replay_profile::{Section, Timer};
-                let _search = Timer::start(Section::Crossing);
-                // Bracket changes of forward polarity and entry into the linear breakdown law.
-                for boundary in [0.0, -(model.knee_volts+0.04)] {
-                    for (left, right, a, b) in [(0.0,1.0/3.0,old.voltage,first.voltage),
-                        (1.0/3.0,1.0,first.voltage,last.voltage)] {
-                        let fraction = (boundary-a)/(b-a);
-                        if (0.0..1.0).contains(&fraction) {
-                            let time = start+h*(left+(right-left)*fraction);
-                            if time > start && time < end {
-                                commutation = Some(commutation.map_or(time,|earlier| earlier.min(time)));
-                            }
-                        }
-                    }
-                }
-            }
             let peak = |v, u, w| {
                 let (min, max) = dense_bounds(v, u, w);
                 min.abs().max(max.abs())
@@ -550,9 +591,40 @@ impl TransientCircuit {
         let wave_error = sampler
             .collocation_interval(start, end, [&self.accepted.operating_point, &a, &b])
             .await?;
+        // Both parts of the continuous junction law meet with the same current and
+        // conductance. Only the comparison replay needs the old interpolation rule.
+        let interpolate = interpolate_smooth_crossings();
+        let trace = super::super::progress::tracing_trial_limits();
+        let mut earliest: Option<f64> = None;
+        let mut crossings = Vec::new();
+        if interpolate || trace {
+            use crate::solver::replay_profile::{Section, Timer};
+            let _scan = Timer::start(Section::Crossing);
+            for (i, branch) in self.branches.iter().enumerate() {
+                let Element::Rectifier(model) = branch.element else { continue };
+                let old = self.accepted.operating_point.branches[i].voltage;
+                let stage = a.branches[i].voltage;
+                let last = b.branches[i].voltage;
+                for (kind, boundary) in [("polarity", 0.0), ("breakdown", -(model.knee_volts + 0.04))] {
+                    for (left, right, v0, v1) in [(0.0, 1.0/3.0, old, stage), (1.0/3.0, 1.0, stage, last)] {
+                        let fraction = (boundary - v0) / (v1 - v0);
+                        if (0.0..1.0).contains(&fraction) {
+                            let offset = h * (left + (right - left) * fraction);
+                            let time = start + offset;
+                            if trace {
+                                crossings.push((branch.id, kind, v1 > v0, h * left, h * right, offset, time));
+                            }
+                            if time > start && time < end {
+                                earliest = Some(earliest.map_or(time, |previous| previous.min(time)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let [pa, pb] = phases;
         let (_, mut point) = self
-            .settle_radau(&self.accepted, end, h, a, b, pa, pb, None, true)
+            .settle_radau(&self.accepted, end, h, a, b, pa, pb, None, true, radau)
             .await?;
         let old = self.accepted.energy;
         let mut new = point.energy;
@@ -597,7 +669,14 @@ impl TransientCircuit {
         if energy_error > error { error = energy_error; limiter = (None, "energy (J)"); physical = None; }
         super::super::progress::physical_error(if radau { "Radau collocation" } else { "BDF observations" }, start, h, limiter.0, limiter.1, error, physical);
         let mut trial = Trial::single(point,error);
-        trial.commutation = commutation;
+        if interpolate {
+            trial.retry_boundary = earliest.map(RetryBoundary::SmoothRectifier);
+        }
+        if error > 1.0 {
+            for (id, kind, rising, low, high, offset, time) in crossings {
+                eprintln!("smooth_boundary branch={:?} kind={kind} rising={rising} anchor_s={start:.17e} bracket_offset_s=[{low:.17e},{high:.17e}] candidate_offset_s={offset:.17e} candidate_s={time:.17e} limiter={limiter:?} normalized_error={error:.9e}", id.0);
+            }
+        }
         Ok(trial)
     }
 }

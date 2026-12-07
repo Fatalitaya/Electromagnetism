@@ -4,8 +4,8 @@ use crate::solver::{SolveError, cooperative::checkpoint, progress, sparse::Matri
 // A⁻¹ converts stage charge increments to time derivatives.
 pub(super) const INVERSE: [[f64; 2]; 2] = [[1.5, 0.5], [-4.5, 2.5]];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StageAssembly { Full, Automatic, RequirePorts }
+#[derive(Clone, Copy, PartialEq)]
+enum StageAssembly<'a> { Full, Automatic, RequirePorts, PolishBridge(&'a [Vec<f64>; 2]) }
 
 // Bind both heap-backed models and fixed-size electrothermal stamps to the
 // same stage assembly loop. Both evaluations live through the coupled stamp.
@@ -65,7 +65,7 @@ impl Drop for StageMatrix {
 }
 
 // Standalone replays hold the integration and error-control policy fixed across tolerances.
-pub(super) fn reference_replay() -> bool {
+pub(crate) fn reference_replay() -> bool {
     static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *REFERENCE.get_or_init(|| ["EM_GAME_REFERENCE","EM_BRIDGE_REFERENCE"].iter().any(|key|std::env::var(key).as_deref()==Ok("1")))
 }
@@ -73,6 +73,11 @@ pub(super) fn reference_replay() -> bool {
 pub(super) fn enabled(open_bridge: bool) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     OVERRIDE.get_or_init(|| std::env::var_os("EM_RADAU").map(|s| s == "1")).unwrap_or(open_bridge)
+}
+
+pub(super) fn reduced_bridge_enabled() -> bool {
+    static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !reference_replay() && *REDUCED.get_or_init(|| std::env::var("EM_BRIDGE_REDUCED").as_deref() == Ok("1"))
 }
 
 /// Match an unloaded six-pulse bridge after collapsing its winding and wire impedances.
@@ -142,10 +147,8 @@ impl TransientCircuit {
         middle: f64,
         accuracy: Accuracy,
     ) -> Result<Trial, SolveError> {
-        static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !reference_replay()
-            && *REDUCED.get_or_init(|| std::env::var("EM_BRIDGE_REDUCED").as_deref() == Ok("1"))
-            && let Some(bridge) = self.plans.get().and_then(|p| p.bridge.as_ref())
+        if reduced_bridge_enabled()
+            && let Some(bridge) = self.plans.get().and_then(|p| p.bridge.as_ref()).filter(|b| !b.loaded())
         {
             match self.radau_trajectories(end, middle, accuracy, Some(bridge)).await {
                 Ok(trial) => return Ok(trial),
@@ -184,7 +187,7 @@ impl TransientCircuit {
             error,
             recovered_with_quarters: false,
             game_stage: false,
-            commutation: None,
+            retry_boundary: None,
         })
     }
 
@@ -247,7 +250,7 @@ impl TransientCircuit {
         };
         let sample = seed.sampler.sample_at_end(seed.time_seconds, end)?;
         let [pa, pb] = phases;
-        self.settle_radau(seed, end, h, a, b, pa, pb, sample,false).await
+        self.settle_radau(seed, end, h, a, b, pa, pb, sample, false, bridge.is_none()).await
     }
 
     pub(crate) async fn bridge_stage_pair(&self, seconds: f64)
@@ -256,12 +259,12 @@ impl TransientCircuit {
         let end = seed.time_seconds + seconds;
         let h = end - seed.time_seconds;
         let times = [seed.time_seconds + h/3.0, end];
-        if !(seed.time_seconds < times[0] && times[0] < end && end.is_finite()) ||
-            !is_open_bridge(&self.branches) {
-            return Err(rejected("Expected unloaded bridge and representable stage times").into());
+        if !(seed.time_seconds < times[0] && times[0] < end && end.is_finite()) {
+            return Err(rejected("Expected representable bridge stage times").into());
         }
         let phases = [self.phases_after(seed, h/3.0).await?, self.phases_after(seed,h).await?];
-        let binding = bridge::Binding::compile(self).ok_or_else(|| rejected("Unsupported bridge topology"))?;
+        let binding = bridge::Binding::compile(self).or_else(|| bridge::Binding::compile_loaded(self))
+            .ok_or_else(|| rejected("Unsupported bridge topology"))?;
         let full = self.radau_stages(seed, h, times, &phases, StageAssembly::Full).await?;
         let reduced = binding.stages(self, seed, end, &phases).await
             .ok_or_else(|| rejected("Fixed-step reduced bridge requires fallback"))?;
@@ -270,6 +273,13 @@ impl TransientCircuit {
 
     pub(super) async fn full_radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2], phases: &[Phases; 2])
         -> Result<[dc::DcOperatingPoint; 2], SolveError> {
+        if reduced_bridge_enabled()
+            && let Some(bridge) = self.plans.get().and_then(|p| p.bridge.as_ref()).filter(|b| b.loaded()) {
+            if let Some(stages) = bridge.stages(self, seed, t[1], phases).await {
+                return Ok(stages);
+            }
+            progress::radau_fallback();
+        }
         let mode = if reference_replay() { StageAssembly::Full } else { StageAssembly::Automatic };
         self.radau_stages(seed, h, t, phases, mode).await
     }
@@ -289,9 +299,14 @@ impl TransientCircuit {
         Ok([full, ports])
     }
 
+    pub(super) async fn polish_bridge_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2],
+        phases: &[Phases; 2], candidate: &[Vec<f64>; 2]) -> Option<[dc::DcOperatingPoint; 2]> {
+        self.radau_stages(seed, h, t, phases, StageAssembly::PolishBridge(candidate)).await.ok()
+    }
+
     async fn radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2],
-        phases: &[Phases; 2], mode: StageAssembly) -> Result<[dc::DcOperatingPoint; 2], SolveError> {
-        let full_equations = mode == StageAssembly::Full;
+        phases: &[Phases; 2], mode: StageAssembly<'_>) -> Result<[dc::DcOperatingPoint; 2], SolveError> {
+        let full_equations = matches!(mode, StageAssembly::Full | StageAssembly::PolishBridge(_));
         progress::game_stage();
         if self.branches.iter().any(|b| matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
             progress::carrier_step(false);
@@ -333,6 +348,9 @@ impl TransientCircuit {
         let symbolic = self.layout.coupled_pattern();
         progress::newton_trial();
         let assembly = progress::timer();
+        let forcing_rows = (mode == StageAssembly::Automatic)
+            .then(|| self.radau_forcing(seed, h)).flatten()
+            .map(|forcing| forcing.storage_rows(&self.branches));
         let mut local_values = Vec::new();
         let mut stamp = |i: usize, x: &[f64], increments: &[f64], mut jacobian: Option<&mut Matrix>, residual: &mut [f64],
                      tolerance: &mut [f64]| -> Result<(), SolveError> {
@@ -372,6 +390,9 @@ impl TransientCircuit {
                     tolerance[row] =
                         crate::solver::newton::residual_tolerance(&stage.residual_units[r]);
                     residual[row] += stage.residual[r];
+                    if let Some(forcing) = &forcing_rows && (r == 2 || r == 4) {
+                        residual[row] += forcing[i][s][r / 2 - 1];
+                    }
                     for (j, other) in stages.iter().enumerate() {
                         let weight = weights[s][j];
                         if let Some(old) = history[i].get(r) {
@@ -558,6 +579,14 @@ impl TransientCircuit {
             Some(symbolic.affine_stage(&fixed,h).await.map_err(SolveError::radau_newton)?)
         } else {None};
         let mut direct = nonlinear.len() == self.branches.len();
+        if let StageAssembly::PolishBridge(candidate) = mode {
+            for ((v, d), (&old, &guess)) in x.iter_mut().zip(&mut delta)
+                .zip(anchor.iter().zip(candidate.iter().flatten())) {
+                *v = guess;
+                *d = guess - old;
+            }
+            direct = true;
+        }
         let mut workspace = StageMatrix::from_fixed(fixed);
         let jacobian = &mut workspace.0;
         let mut residual = base_residual.clone();
@@ -573,7 +602,8 @@ impl TransientCircuit {
         let mut centered_kcl = if stiff_magnetic { Some(self.centered_current_balances(seed, full_equations)?) } else { None };
         direct |= centered_kcl.is_some();
         let mut limiting_correction = (0, 0.0, 0.0, 0.0);
-        while iterations < 20 {
+        let iteration_limit = if matches!(mode, StageAssembly::PolishBridge(_)) { 3 } else { 20 };
+        while iterations < iteration_limit {
             checkpoint().await;
             let _iteration = progress::newton_iteration();
             let assembly = progress::timer();
@@ -685,6 +715,7 @@ impl TransientCircuit {
                 alpha = alpha.min(junction.damping(&x[..n], &dx[..n]));
                 alpha = alpha.min(junction.damping(&x[n..], &dx[n..]));
             }
+            crate::solver::replay_profile::radau_update(alpha, residual_norm);
             for (r, correction) in dx.into_iter().enumerate() {
                 let change = alpha * correction;
                 delta[r] += change;
@@ -815,10 +846,12 @@ impl TransientCircuit {
     }
 
     pub(super) async fn settle_radau(&self, seed: &AcceptedState, end: f64, h: f64,
-        a: dc::DcOperatingPoint, b: dc::DcOperatingPoint, pa: Phases, pb: Phases, sample: Option<f64>, dense:bool)
+        a: dc::DcOperatingPoint, b: dc::DcOperatingPoint, pa: Phases, pb: Phases,
+        sample: Option<f64>, dense: bool, collocation: bool)
         -> Result<(bool, AcceptedState), SolveError> {
         let stage_time = seed.time_seconds + h / 3.0;
-        let damping = self.radau_damping(&seed.operating_point, &a, &b);
+        let forcing = collocation.then(|| self.radau_forcing(seed, h)).flatten();
+        let damping = self.radau_damping(&seed.operating_point, &a, &b, forcing.as_ref());
         let stage_crossing = a
             .branches
             .iter()
@@ -831,6 +864,7 @@ impl TransientCircuit {
             .observe_stage(&weighted, end, 0.25 * h, h - h / 3.0, sample, b, pb, false,dense,false)
             .await?;
         self.integrate_storage_work(seed, Some(&weighted.operating_point), &mut endpoint)?;
+        if let Some(forcing) = forcing { forcing.correct_means(&mut endpoint)?; }
         endpoint.energy.numerical_damping_joules += damping;
         if !endpoint.energy.is_finite() {
             return Err(rejected("Non-finite Radau energy").into());
@@ -843,6 +877,7 @@ impl TransientCircuit {
         seed: &dc::DcOperatingPoint,
         first: &dc::DcOperatingPoint,
         end: &dc::DcOperatingPoint,
+        forcing: Option<&harmonic::RadauForcing<'_>>,
     ) -> f64 {
         // For quadratic storage, the Runge–Kutta energy defect equals the energy of the increment
         // h·(k1−k2)/4.
@@ -854,6 +889,7 @@ impl TransientCircuit {
                     let old = seed.branches[i].local_values[j];
                     1.5 * (first.branches[i].local_values[j] - old)
                         - 0.5 * (end.branches[i].local_values[j] - old)
+                        - forcing.map_or(0.0, |f| f.damping_increment(i, j))
                 };
                 match b.element {
                     Element::Capacitor { farads }

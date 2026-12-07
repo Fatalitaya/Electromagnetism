@@ -52,7 +52,14 @@ impl MomentBudget {
         // its square contribute to the difference from exact integration.
         let curvature = 1.5 * ((w - v) - 3.0 * (u - v));
         let slope = w - v - curvature;
-        let mean_defect = 0.0;
+        // The polynomial's mean is exact, but the sampled trajectory can still
+        // curve away from the true solution. Use the endpoint trapezoid when
+        // no independently integrated half steps are available.
+        let mean_defect = if cfg!(feature = "refined-window-observations") {
+            0.0
+        } else {
+            h * (curvature / 6.0).abs()
+        };
         let square_defect = (h * curvature * (slope / 18.0 + curvature * (8.0 / 135.0))).abs();
         // Squared norm in the shifted Legendre basis. Every contribution
         // is nonnegative, even when voltage or current changes sign.
@@ -64,6 +71,7 @@ impl MomentBudget {
         self.square_integral += square_seconds;
         let mean_room = floor * duration + relative * self.integral.abs() - self.integral_error;
         let square_room = self.square_allowance(duration, floor, relative) - self.square_error;
+        self.integral_error += mean_defect;
         self.square_error += square_defect;
         ([(mean_defect, mean_room), (square_defect, square_room)], square_seconds)
     }
@@ -88,11 +96,18 @@ impl MomentBudget {
     #[cfg(feature = "refined-window-observations")]
     pub(crate) fn trajectory_error(&mut self, duration: f64, mean_defect: f64,
         square_defect: f64, floor: f64, relative: f64) -> f64 {
-        self.integral_error += mean_defect.abs();
-        self.square_error += square_defect.abs();
-        let mean_room = floor * duration + relative * self.integral.abs();
-        let square_room = self.square_allowance(duration, floor, relative);
-        (self.integral_error / mean_room).max(self.square_error / square_room)
+        let mean_room = floor * duration + relative * self.integral.abs() - self.integral_error;
+        let square_room = self.square_allowance(duration, floor, relative) - self.square_error;
+        let mean = mean_defect.abs();
+        let square = square_defect.abs();
+        self.integral_error += mean;
+        self.square_error += square;
+        if mean_room < 0.0 || square_room < 0.0 {
+            return f64::INFINITY;
+        }
+        // The adaptive controller grows the next step from its *new* error.
+        // Recharging earlier defects here keeps shrinking even exact steps.
+        (mean / mean_room.max(f64::MIN_POSITIVE)).max(square / square_room.max(f64::MIN_POSITIVE))
     }
 
 }

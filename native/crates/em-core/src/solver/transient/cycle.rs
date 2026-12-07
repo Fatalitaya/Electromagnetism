@@ -19,6 +19,7 @@ struct Recording {
     step: f64,
     index: u64,
     consecutive: u8,
+    verified: bool,
     previous: Arc<Vec<Arc<Bin>>>,
     current: Arc<Vec<Arc<Bin>>>,
     sums: Arc<Vec<Moments>>,
@@ -91,7 +92,7 @@ impl TransientCircuit {
             .bridge
             .recording
             .as_ref()
-            .is_some_and(|r| r.consecutive >= 3)
+            .is_some_and(|r| r.verified)
     }
 
     pub(crate) fn discard_cycle(&mut self) {
@@ -105,14 +106,21 @@ impl TransientCircuit {
             .bridge
             .recording
             .as_ref()
-            .filter(|r| r.consecutive < 3)
+            .filter(|r| !r.verified)
             .map_or(f64::INFINITY, |r| r.origin + (r.index + 1) as f64 * r.step)
     }
 
-    pub(crate) fn record_cycle_step(&mut self, next: &AcceptedState) {
+    /// Begin recording at an accepted physical boundary. The caller clips the
+    /// first transient trial to the first phase bin, including after a restart.
+    pub(crate) fn prepare_cycle_history(&mut self) {
         let history = &mut self.qualification.bridge;
         if !history.examined {
             history.examined = true;
+            // Bin moments certify meter readings. A newly subscribed waveform
+            // needs the full transient path to verify samples between bins.
+            if !self.accepted.sampler.channels.is_empty() {
+                return;
+            }
             let mut clock = None;
             let mut junction = false;
             for b in self.branches.iter() {
@@ -136,26 +144,30 @@ impl TransientCircuit {
             }
             let Some((_, hz)) = clock else { return };
             let step = 1.0 / (hz * BINS as f64);
-            if !junction || self.layout.size > 512 || next.time_seconds + step <= next.time_seconds
-            {
+            let origin = self.accepted.time_seconds;
+            if !junction || self.layout.size > 512 || !step.is_finite() || origin + step <= origin {
                 return;
             }
             history.recording = Some(Recording {
-                origin: next.time_seconds,
+                origin,
                 step,
                 index: 0,
                 consecutive: 0,
+                verified: false,
                 previous: Default::default(),
                 current: Default::default(),
                 sums: Arc::new(vec![Default::default(); self.branches.len()]),
                 qualified_residual: 0.0,
             });
-            return;
         }
+    }
+
+    pub(crate) fn record_cycle_step(&mut self, next: &AcceptedState) {
+        let history = &mut self.qualification.bridge;
         let Some(r) = &mut history.recording else {
             return;
         };
-        if r.consecutive >= 3 {
+        if r.verified {
             return;
         }
         for (sum, m) in Arc::make_mut(&mut r.sums)
@@ -193,7 +205,11 @@ impl TransientCircuit {
             storage,
         }));
         r.index += 1;
-        if r.current.len() != BINS {
+        // After three stable comparisons, advance one more bin with the full
+        // transient equations. This checks the first predicted prefix against
+        // the actual state before allowing any periodic trajectory to commit.
+        let verifying_prefix = r.consecutive >= 3;
+        if !verifying_prefix && r.current.len() != BINS {
             return;
         }
         let passed = r.current.iter().zip(r.previous.iter()).all(|(a, b)| {
@@ -213,6 +229,15 @@ impl TransientCircuit {
                         && a.moments[i].agrees(&b.moments[i], r.step, thermal)
                 })
         });
+        if verifying_prefix {
+            if passed {
+                r.verified = true;
+                r.qualified_residual = next.energy.balance_residual_joules();
+            } else {
+                *history = History::default();
+            }
+            return;
+        }
         r.consecutive = if !r.previous.is_empty() && passed {
             r.consecutive + 1
         } else {

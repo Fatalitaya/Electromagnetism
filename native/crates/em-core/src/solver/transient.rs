@@ -19,6 +19,7 @@ pub(crate) use game::GameStepPolicy;
 mod harmonic;
 mod cycle;
 mod radau;
+pub(crate) use radau::reference_replay;
 #[cfg(feature = "bdf-window-observations")]
 pub(crate) mod bdf;
 pub(crate) mod stage_ports;
@@ -84,12 +85,12 @@ pub(crate) struct Trial {
     pub(crate) error: f64,
     pub(crate) recovered_with_quarters: bool,
     pub(crate) game_stage: bool,
-    pub(crate) commutation: Option<f64>,
+    pub(crate) retry_boundary: Option<game::RetryBoundary>,
 }
 
 impl Trial {
     pub(crate) fn single(end: AcceptedState, error: f64) -> Self {
-        Self { end, intermediate: Vec::new(), error, recovered_with_quarters: false, commutation: None, game_stage: false }
+        Self { end, intermediate: Vec::new(), error, recovered_with_quarters: false, retry_boundary: None, game_stage: false }
     }
 }
 
@@ -106,9 +107,13 @@ pub struct Accuracy {
 }
 
 impl Accuracy {
+    // Absolute energy accuracy of windows already accepted by the game (joules).
+    // A replay may tighten its tolerances for future windows.
+    pub(crate) const GAME_ENERGY_JOULES: f64 = 1e-9;
+
     pub(crate) fn gameplay(self) -> bool {
         !radau::reference_replay() && self.relative >= 1e-3 && self.voltage >= 1e-6 && self.current >= 1e-9 &&
-        self.charge >= 1e-15 && self.flux >= 1e-12 && self.energy >= 1e-9
+        self.charge >= 1e-15 && self.flux >= 1e-12 && self.energy >= Self::GAME_ENERGY_JOULES
     }
 
     pub fn validate(&self) -> Result<(), Diagnostic> {
@@ -350,6 +355,12 @@ impl TransientCircuit {
                 ));
             }
             branch.element = element.clone();
+        }
+        // A parameter transaction may repeat already prescribed values. Its
+        // revision still advances, but the accepted orbit and phase bins remain
+        // valid. Start a fresh output window as for any parameter transaction.
+        if branches == *self.branches {
+            return Ok(self.trial_seed(None));
         }
         self.rebuild_boundary(branches, true, false)
     }
@@ -630,12 +641,12 @@ impl TransientCircuit {
     pub(crate) fn has_radio(&self) -> bool { self.branches.iter().any(|b| matches!(b.element, Element::Broadcast(ref s) if s.frequency().is_some())) }
 
     /// Resolve the initial storage slope before an implicit step can damp a switch transient.
-    pub(crate) fn storage_step_limit(&self, accuracy: Accuracy) -> f64 {
+    pub(crate) fn storage_step_limit(&self, accuracy: Accuracy, fractional_change: f64) -> f64 {
         let mut limit = f64::INFINITY;
         for (branch, point) in self.branches.iter().zip(&self.accepted.operating_point.branches) {
             let mut bound = |value: f64, rate: f64, floor: f64| {
                 if rate != 0.0 {
-                    limit = limit.min((floor + 0.01 * value.abs()) / rate.abs());
+                    limit = limit.min((floor + fractional_change * value.abs()) / rate.abs());
                 }
             };
             match branch.element {
@@ -956,12 +967,12 @@ impl TransientCircuit {
                         intermediate: vec![quarter, second, third],
                         error: finer_error,
                         recovered_with_quarters: true,
-                        commutation: None, game_stage: false,
+                        retry_boundary: None, game_stage: false,
                     });
                 }
             }
         }
-        Ok(Trial { end: refined, intermediate: vec![half], error, recovered_with_quarters: false, commutation: None, game_stage: false })
+        Ok(Trial { end: refined, intermediate: vec![half], error, recovered_with_quarters: false, retry_boundary: None, game_stage: false })
     }
 
     async fn refine_step_floor(&self, end: f64, accuracy: Accuracy) -> Result<Trial, super::SolveError> {
@@ -1047,7 +1058,7 @@ impl TransientCircuit {
             }
             peak_error = peak_error.max(error);
             if right == duration {
-                return Ok(Trial { end: fine, intermediate: bracket, error: peak_error, recovered_with_quarters: false, commutation: None, game_stage: false });
+                return Ok(Trial { end: fine, intermediate: bracket, error: peak_error, recovered_with_quarters: false, retry_boundary: None, game_stage: false });
             }
             previous = Some(fine);
             left = right;
@@ -1064,7 +1075,7 @@ impl TransientCircuit {
         let phases = [self.phases_after(seed, h / 3.0).await?, self.phases_after(seed, h).await?];
         let [a, b] = self.full_radau_stages(seed, h, [stage_time, end], &phases).await?;
         let [pa,pb] = phases;
-        let (crossing, result) = self.settle_radau(seed, end, h, a, b, pa, pb, sample, false).await?;
+        let (crossing, result) = self.settle_radau(seed, end, h, a, b, pa, pb, sample, false, true).await?;
         if crossing {
             if stage_time <= seed.time_seconds || stage_time >= end {
                 return Err(super::permanent(&super::progress::accuracy_failure("Cannot order interior Radau protection boundary", &self.branches)));

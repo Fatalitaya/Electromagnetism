@@ -280,6 +280,13 @@ impl Matrix {
         self.rows[row].iter().map(|(&col, &value)| value * x[col]).sum()
     }
 
+    pub(super) fn product_and_magnitude(&self, row: usize, x: &[f64]) -> (f64, f64) {
+        self.rows[row].0.iter().fold((0.0, 0.0), |(sum, magnitude), &(col, value)| {
+            let term = value * x[col];
+            (sum + term, magnitude + term.abs())
+        })
+    }
+
     pub(crate) fn row_magnitude(&self, row: usize, x: &[f64]) -> f64 {
         self.rows[row]
             .iter()
@@ -464,7 +471,24 @@ impl Matrix {
         Ok(order)
     }
 
-    async fn solve_blocks(&self, rhs: &[f64], max_entries: usize, mut work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
+    async fn solve_blocks(&self, rhs: &[f64], max_entries: usize, work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
+        let sample = super::replay_profile::matrix_sample();
+        let cached = sample.is_some() && cache.is_some_and(|c| c.get().is_some());
+        let result = self.eliminate(rhs, max_entries, work, blocks, cache, reduced).await;
+        if let Some((number, start)) = sample {
+            let nanos = start.elapsed().as_nanos();
+            let entries: Vec<_> = self.rows.iter().enumerate().flat_map(|(i, row)|
+                row.0.iter().map(move |&(j, value)| format!("[{i},{j},{value:e}]"))).collect();
+            let x = result.as_ref().map_or_else(|_| "null".to_string(), |x| format!("{x:?}"));
+            println!(concat!(r#"{{"matrix_sample":{},"custom_ns":{},"blocks":{},"cached":{},"reduced":{},"#,
+                r#""entries":[{}],"rhs":{:?},"solution":{}}}"#),
+                number, nanos, blocks.len(), cached, reduced,
+                entries.join(","), rhs, x);
+        }
+        result
+    }
+
+    async fn eliminate(&self, rhs: &[f64], max_entries: usize, mut work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
         let n = self.rows.len();
         if rhs.len() != n || rhs.iter().any(|v| !v.is_finite()) {
             return Err(super::permanent("Invalid sparse right-hand side"));
@@ -651,10 +675,13 @@ impl Matrix {
             let residual = (product - rhs[row]).abs();
             // Zero solution components need a normwise roundoff allowance. Newton subsequently
             // verifies residuals in physical units.
-            let roundoff = 64.0
-                * f64::EPSILON
-                * block_norm[row]
-                * coefficient_norm;
+            // At subnormal magnitudes a representable solution coordinate has
+            // fixed absolute spacing. Its rounding error is amplified by the
+            // row norm even when eps * ||x|| underflows to zero. The products
+            // and final subtraction can each round by a subnormal unit too.
+            let unit = f64::from_bits(1);
+            let coordinate_roundoff = (64.0 * f64::EPSILON * block_norm[row]).max(64.0 * unit);
+            let roundoff = coordinate_roundoff * coefficient_norm + (values.0.len() + 1) as f64 * unit;
             if !scale.is_finite()
                 || !residual.is_finite()
                 || !roundoff.is_finite()

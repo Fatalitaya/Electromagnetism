@@ -30,6 +30,10 @@ pub fn profile_trial_limits(run: impl FnOnce()) {
     }
 }
 
+pub(crate) fn tracing_trial_limits() -> bool {
+    TRIAL_HISTOGRAM.with_borrow(Option::is_some)
+}
+
 pub(crate) fn trial_iteration_start() -> Option<u64> {
     TRIAL_HISTOGRAM.with_borrow(|slot| slot.as_ref().and_then(|_| {
         ACTIVE.with_borrow(|p| p.as_ref().map(|p| p.newton_iterations))

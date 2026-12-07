@@ -1,5 +1,5 @@
-//! Eliminate the passive trees of an unloaded bridge by KCL. Each tree edge carries
-//! a signed sum of the six junction currents (conduction plus displacement).
+//! Eliminate the five passive trees of a six-pulse bridge by KCL. A DC load and
+//! its optional parallel smoothing capacitor connect the roots of the two bus trees.
 use super::*;
 use crate::model::rectifier::Rectifier;
 use std::collections::HashMap;
@@ -25,6 +25,7 @@ struct Junction {
 }
 
 pub(super) struct Binding {
+    load: Option<BusLoad>,
     shafts: [usize; 3],
     roots: [usize; 5],
     terminals: Vec<[usize; 2]>,
@@ -34,6 +35,13 @@ pub(super) struct Binding {
     junctions: [Junction; 6],
     withdrawals: Vec<Currents>,
     coefficients: std::sync::Arc<Coefficients>,
+}
+
+struct BusLoad {
+    resistor: usize,
+    sign: f64,
+    siemens: f64,
+    capacitor: Option<(usize, f64, f64)>, // branch, high-to-low orientation, farads
 }
 
 struct Coefficients {
@@ -48,6 +56,33 @@ fn dot(a: &Currents, b: &Currents) -> f64 {
 
 impl Binding {
     pub(super) fn compile(c: &TransientCircuit) -> Option<Self> {
+        Self::compile_trees(c, None)
+    }
+
+    pub(super) fn compile_loaded(c: &TransientCircuit) -> Option<Self> {
+        // Winding pairs and meters use the general MNA port reduction. A single
+        // explicit load is common in alternator bridges with thermal wire branches.
+        let mut loads = c.branches.iter().enumerate().filter_map(|(i, b)| {
+            if matches!(b.element, Element::Resistor { .. }) {
+                Some(i)
+            } else {
+                None
+            }
+        });
+        let load = loads.next()?;
+        if loads.next().is_some() {
+            return None;
+        }
+        [0, 1]
+            .into_iter()
+            .find_map(|positive| Self::compile_trees(c, Some((load, positive))))
+    }
+
+    pub(super) fn loaded(&self) -> bool {
+        self.load.is_some()
+    }
+
+    fn compile_trees(c: &TransientCircuit, load: Option<(usize, usize)>) -> Option<Self> {
         let mut nodes = HashMap::new();
         let terminals: Vec<_> = c
             .branches
@@ -59,12 +94,15 @@ impl Binding {
                 })
             })
             .collect();
-        let reference = nodes[&c.layout.references[0]];
+        let reference = *nodes.get(c.layout.references.first()?)?;
         let mut tree = vec![Vec::new(); nodes.len()];
         let mut shafts = Vec::new();
         let mut diodes = Vec::new();
         let mut caps = HashMap::new();
         for (i, b) in c.branches.iter().enumerate() {
+            if load.is_some_and(|(index, _)| index == i) {
+                continue;
+            }
             let [a, z] = terminals[i];
             match b.element {
                 Element::AcShaft { .. } => shafts.push(i),
@@ -85,7 +123,13 @@ impl Binding {
         }
         let shafts: [usize; 3] = shafts.try_into().ok()?;
         let neutral = terminals[shafts[0]][1];
-        if !tree[neutral].is_empty() {
+        if diodes.len() != 6
+            || !tree[neutral].is_empty()
+            || shafts.iter().any(|&i| {
+                terminals[i][1] != neutral
+                    || c.branches[i].clock_id() != c.branches[shafts[0]].clock_id()
+            })
+        {
             return None;
         }
         let mut roots = [0; 5];
@@ -94,6 +138,8 @@ impl Binding {
         for g in 0..5 {
             let root = if g < 3 {
                 terminals[shafts[g]][0]
+            } else if let Some((i, positive)) = load {
+                terminals[i][if g == HIGH { positive } else { 1 - positive }]
             } else {
                 let phase_end = usize::from(g == LOW);
                 diodes
@@ -101,7 +147,7 @@ impl Binding {
                     .map(|(i, _)| terminals[*i])
                     .find(|p| group[p[phase_end]] == 0)?[1 - phase_end]
             };
-            if group[root] != usize::MAX {
+            if root == neutral || group[root] != usize::MAX {
                 return None;
             }
             roots[g] = root;
@@ -159,6 +205,24 @@ impl Binding {
             withdrawals[a][slot] = 1.0;
             withdrawals[z][slot] = -1.0;
         }
+        let load = if let Some((resistor, positive)) = load {
+            let Element::Resistor { ohms } = c.branches[resistor].element else {
+                return None;
+            };
+            let a = roots[HIGH];
+            let z = roots[LOW];
+            let capacitor = caps
+                .remove(&(a.min(z), a.max(z)))
+                .map(|(i, farads)| (i, if terminals[i][0] == a { 1.0 } else { -1.0 }, farads));
+            Some(BusLoad {
+                resistor,
+                sign: if positive == 0 { 1.0 } else { -1.0 },
+                siemens: ohms.recip(),
+                capacitor,
+            })
+        } else {
+            None
+        };
         if !caps.is_empty() {
             return None;
         }
@@ -209,6 +273,7 @@ impl Binding {
             CACHE.publish(key, fixed)
         };
         Some(Self {
+            load,
             shafts,
             roots,
             terminals,
@@ -251,6 +316,22 @@ impl Binding {
         old: &AcceptedState,
         end: f64,
         phases: &[Phases; 2],
+    ) -> Option<[dc::DcOperatingPoint; 2]> {
+        let mut iterations = 0;
+        let result = self
+            .solve_stages(c, old, end, phases, &mut iterations)
+            .await;
+        crate::solver::replay_profile::bridge_solve(iterations, result.is_none());
+        result
+    }
+
+    async fn solve_stages(
+        &self,
+        c: &TransientCircuit,
+        old: &AcceptedState,
+        end: f64,
+        phases: &[Phases; 2],
+        iterations: &mut u64,
     ) -> Option<[dc::DcOperatingPoint; 2]> {
         let h = end - old.time_seconds;
         let points = &old.operating_point.branches;
@@ -333,7 +414,10 @@ impl Binding {
             }
         }
         crate::solver::progress::newton_trial();
-        for _ in 0..48 {
+        let mut previous = None;
+        for iteration in 0..48 {
+            let predict = cfg!(feature = "pwl-rectifier") && iteration == 0;
+            *iterations += 1;
             crate::solver::cooperative::checkpoint().await;
             let _iteration = crate::solver::progress::newton_iteration();
             let mut total = [[0.0; 6]; 2];
@@ -347,6 +431,13 @@ impl Binding {
                     if v <= -0.98 * b.model.knee_volts {
                         return None;
                     }
+                    #[cfg(feature = "pwl-rectifier")]
+                    let (amps, gain) = if predict {
+                        b.model.segment(v)
+                    } else {
+                        b.model.characteristic(v)
+                    };
+                    #[cfg(not(feature = "pwl-rectifier"))]
                     let (amps, gain) = b.model.characteristic(v);
                     let mut displacement = 0.0;
                     for u in 0..2 {
@@ -441,23 +532,48 @@ impl Binding {
                     jac[row * 16 + row] += 1.0;
                     jac[row * 16 + bus] = if j < 3 { 1.0 } else { -1.0 };
                 }
+                if let Some(load) = &self.load {
+                    let bus_volts = |u: usize| x[8 * u + 6] - x[8 * u + 7];
+                    let conductive = load.siemens * bus_volts(s);
+                    currents[load.resistor][s] = load.sign * conductive;
+                    let mut amps = conductive;
+                    if let Some((i, sign, farads)) = load.capacitor {
+                        let initial = sign * points[i].voltage;
+                        let displacement: f64 = (0..2)
+                            .map(|u| weights[s][u] * farads * (bus_volts(u) - initial))
+                            .sum();
+                        currents[i][s] = sign * displacement;
+                        amps += displacement;
+                    }
+                    for row in [8 * s + 6, 8 * s + 7] {
+                        // Each oriented diode group supplies the same DC load current.
+                        residual[row] -= amps;
+                        for u in 0..2 {
+                            let gain = if s == u { load.siemens } else { 0.0 }
+                                + load.capacitor.map_or(0.0, |(_, _, c)| weights[s][u] * c);
+                            jac[row * 16 + 8 * u + 6] -= gain;
+                            jac[row * 16 + 8 * u + 7] += gain;
+                        }
+                    }
+                }
             }
             let dx = crate::solver::linear::solve(&jac, &residual.map(|r| -r)).ok()?;
-            if residual
+            let balanced = residual
                 .iter()
                 .enumerate()
-                .all(|(i, r)| r.abs() <= if i % 8 < 6 { 1e-10 } else { 1e-12 })
+                .all(|(i, r)| r.abs() <= if i % 8 < 6 { 1e-10 } else { 1e-12 });
+            if !predict
+                && (balanced || self.loaded())
                 && dx
                     .iter()
                     .zip(x)
                     .all(|(d, v)| d.abs() <= 1e-9 * (1.0 + v.abs()))
             {
-                let mut stages = Vec::with_capacity(2);
-                for s in 0..2 {
+                let mut stage_values = [vec![0.0; c.layout.size], vec![0.0; c.layout.size]];
+                for (s, values) in stage_values.iter_mut().enumerate() {
                     for (p, &i) in self.shafts.iter().enumerate() {
                         currents[i][s] = -dot(&self.withdrawals[self.roots[p]], &total[s]);
                     }
-                    let mut values = vec![0.0; c.layout.size];
                     for (i, map) in c.layout.mappings.iter().enumerate() {
                         for (j, &node) in self.terminals[i].iter().enumerate() {
                             if let Some(row) = map[j] {
@@ -478,25 +594,54 @@ impl Binding {
                             values[map[row]?] = temp;
                         }
                     }
-                    let time = if s == 0 {
-                        old.time_seconds + h / 3.0
-                    } else {
-                        end
-                    };
-                    stages.push(
-                        dc::point(&c.branches, time, &c.layout, &values)
-                            .await
-                            .ok()?,
-                    );
                 }
-                return stages.try_into().ok();
+                drop(_iteration);
+                let times = [old.time_seconds + h / 3.0, end];
+                if self.loaded()
+                    && (!balanced
+                        || !c
+                            .verify_stage_residual(
+                                old,
+                                [&stage_values[0], &stage_values[1]],
+                                times,
+                                phases,
+                                h,
+                                1.0,
+                            )
+                            .await
+                            .ok()?)
+                {
+                    // Reconstructing high-gain junctions from node voltages can lose
+                    // digits. Correct the recovered points against the original MNA.
+                    return c
+                        .polish_bridge_stages(old, h, times, phases, &stage_values)
+                        .await;
+                }
+                return Some([
+                    dc::point(&c.branches, times[0], &c.layout, &stage_values[0])
+                        .await
+                        .ok()?,
+                    dc::point(&c.branches, end, &c.layout, &stage_values[1])
+                        .await
+                        .ok()?,
+                ]);
             }
             let mut scale = 1.0_f64;
             for i in (0..16).filter(|i| i % 8 < 6 && dx[*i] > 0.25) {
                 scale = scale.min((0.25 - x[i]).max(0.25) / dx[i]);
             }
+            let current = x;
+            crate::solver::replay_profile::newton_damping(scale);
             for (v, d) in x.iter_mut().zip(dx) {
                 *v += scale * d;
+            }
+            // Repeating the same representable point with the same device equations
+            // reproduces the same correction. Stop fixed points and two-step cycles.
+            if !predict {
+                if x == current || previous == Some(x) {
+                    return None;
+                }
+                previous = Some(current);
             }
         }
         None

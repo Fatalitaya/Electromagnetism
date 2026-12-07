@@ -33,14 +33,14 @@ impl Response {
     ) -> Result<Vec<f64>, SolveError> {
         let mut x = self.factors.solve(rhs, symbolic).await?;
         for _ in 0..3 {
-            let defect: Vec<_> = rhs
-                .iter()
-                .enumerate()
-                .map(|(r, b)| b - self.network.row_product(r, &x))
-                .collect();
-            if defect.iter().enumerate().all(|(r, e)| {
-                e.abs() <= 16.0 * f64::EPSILON * (rhs[r].abs() + self.network.row_magnitude(r, &x))
-            }) {
+            let mut balanced = true;
+            let defect: Vec<_> = rhs.iter().enumerate().map(|(r, &b)| {
+                let (product, magnitude) = self.network.product_and_magnitude(r, &x);
+                let error = b - product;
+                balanced &= error.abs() <= 16.0 * f64::EPSILON * (b.abs() + magnitude);
+                error
+            }).collect();
+            if balanced {
                 break;
             }
             let dx = self.factors.solve(&defect, symbolic).await?;
@@ -324,6 +324,7 @@ impl TransientCircuit {
                 .iter()
                 .map(|j| j.damping(&port_values, &dx))
                 .fold(1.0, f64::min);
+            crate::solver::replay_profile::newton_damping(alpha);
             for (v, d) in port_values.iter_mut().zip(dx) {
                 *v += alpha * d;
             }

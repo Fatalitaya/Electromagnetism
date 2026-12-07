@@ -21,7 +21,8 @@ var ceeSolveAudit;
     var data = Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level);
     var report = {ticks:0, missingReports:0, samplingErrors:0, observedRequests:0, over20ms:0, peak:null, multiDomainTicks:0,
         delivered:0, discarded:0, failed:0, timeouts:0, timeoutExits:0, pendingTimeouts:0, isolated:0, backoff:0, skipReasons:{},
-        waitMs:0, peakWaitMs:0, peakCancellationMs:0, deliveryOver20ms:0, peakCaptureToDeliveryMs:0, deliveredOver20ms:0, peakDeliveredMs:0};
+        waitMs:0, peakWaitMs:0, peakCancellationMs:0, deliveryOver20ms:0, peakCaptureToDeliveryMs:0, deliveredOver20ms:0, peakDeliveredMs:0,
+        peakCaptureMs:0, peakDomainQueueMs:0, peakDomainNativeMs:0, peakDomainDeliveryMs:0};
     var previousTick = null;
     var pending = {};
     var listener = new (Java.loadClass('java.util.function.Consumer'))({accept:function () {
@@ -41,6 +42,13 @@ var ceeSolveAudit;
                 var wait = current.waitNanos()/1e6;
                 report.waitMs += wait;
                 report.peakWaitMs = Math.max(report.peakWaitMs, wait);
+                report.peakCaptureMs = Math.max(report.peakCaptureMs, current.captureNanos()/1e6);
+                current.domains().forEach(function (domain) {
+                    if (domain.tick() !== current.tick()) return;
+                    report.peakDomainQueueMs = Math.max(report.peakDomainQueueMs, domain.queueNanos()/1e6);
+                    report.peakDomainNativeMs = Math.max(report.peakDomainNativeMs, domain.nativeNanos()/1e6);
+                    report.peakDomainDeliveryMs = Math.max(report.peakDomainDeliveryMs, domain.deliveryNanos()/1e6);
+                });
             }
             current.requests().forEach(function (event) {
                 var outcome = String(event.outcome()), id = String(event.domain());

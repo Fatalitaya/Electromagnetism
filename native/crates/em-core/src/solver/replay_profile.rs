@@ -15,12 +15,38 @@ pub struct ReplayProfile {
     pub max_newton_per_trial: u64,
     pub failed_trials: u64,
     pub radau_newton_errors: u64,
+    pub bridge_solves: u64,
+    pub bridge_fallbacks: u64,
+    pub bridge_iterations: u64,
+    pub max_bridge_iterations: u64,
+    pub min_radau_damping: Option<f64>,
+    pub min_newton_damping: Option<f64>,
+    pub max_radau_residual_ratio: f64,
+    pub damped_radau_updates: u64,
     trial_iterations: u64,
     poll_start: Option<Instant>,
 }
 
 thread_local! {
     static CURRENT: RefCell<Option<ReplayProfile>> = const { RefCell::new(None) };
+    static MATRIX_SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Emit the first and then exponentially spaced sparse systems during a standalone replay.
+pub fn with_matrix_samples(run: impl FnOnce()) {
+    struct Reset(u64);
+    impl Drop for Reset {
+        fn drop(&mut self) { MATRIX_SEQUENCE.set(self.0); }
+    }
+    let _reset = Reset(MATRIX_SEQUENCE.replace(1));
+    run();
+}
+
+pub(crate) fn matrix_sample() -> Option<(u64, Instant)> {
+    let seq = MATRIX_SEQUENCE.get();
+    if seq == 0 { return None; }
+    MATRIX_SEQUENCE.set(seq.saturating_add(1));
+    seq.is_power_of_two().then(|| (seq, Instant::now()))
 }
 
 pub fn collect<T>(run: impl FnOnce() -> T) -> (T, ReplayProfile) {
@@ -95,8 +121,38 @@ pub(crate) fn begin_trial() {
     CURRENT.with_borrow_mut(|slot| { if let Some(p) = slot { p.trial_iterations = 0; } });
 }
 
+pub(crate) fn bridge_solve(iterations: u64, fallback: bool) {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.bridge_solves += 1;
+            p.bridge_fallbacks += u64::from(fallback);
+            p.bridge_iterations += iterations;
+            p.max_bridge_iterations = p.max_bridge_iterations.max(iterations);
+        }
+    });
+}
+
 pub(crate) fn newton_iteration() {
     CURRENT.with_borrow_mut(|slot| { if let Some(p) = slot { p.trial_iterations += 1; } });
+}
+
+pub(crate) fn newton_damping(fraction: f64) {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.min_newton_damping = Some(fraction.min(p.min_newton_damping.unwrap_or(fraction)));
+        }
+    });
+}
+
+pub(crate) fn radau_update(damping: f64, residual_ratio: f64) {
+    newton_damping(damping);
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.min_radau_damping = Some(damping.min(p.min_radau_damping.unwrap_or(damping)));
+            p.max_radau_residual_ratio = p.max_radau_residual_ratio.max(residual_ratio);
+            p.damped_radau_updates += u64::from(damping < 1.0);
+        }
+    });
 }
 
 pub(crate) fn finish_trial(error: Option<&super::SolveError>) {

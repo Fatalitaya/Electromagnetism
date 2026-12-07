@@ -178,6 +178,9 @@ pub struct TickProfile {
     pub harmonic_trials: u64,
     pub game_stages: u64,
     pub newton_iterations: u64,
+    pub backtracks: u64,
+    pub factor_hits: u64,
+    pub recovery_failures: u64,
     pub factorizations: u64,
     pub max_unknowns: usize,
     pub max_nonzeros: usize,
@@ -197,7 +200,15 @@ pub struct TickContinuation {
 }
 
 impl TickContinuation {
-    pub fn new(candidate: CircuitSession, request: Advance) -> Self {
+    pub fn new(mut candidate: CircuitSession, request: Advance) -> Self {
+        if crate::solver::transient::reference_replay() && let Some(accuracy) = candidate.accuracy {
+            // Full and half implicit steps can both skip a fast discharge after
+            // a boundary edit. Seed the first reference step from accepted
+            // charge/flux rates. Later steps follow the usual error controller.
+            let start = candidate.accepted().time_seconds;
+            let limit = candidate.kernel.storage_step_limit(accuracy, 1.0);
+            candidate.suggested_step = candidate.suggested_step.min(limit).max(start.next_up() - start);
+        }
         Self { candidate, request, work: Default::default(), profile: Default::default() }
     }
 
@@ -217,6 +228,9 @@ impl TickContinuation {
         profile.harmonic_trials += counters.harmonic_trials;
         profile.game_stages += counters.game_stages;
         profile.newton_iterations += counters.newton_iterations;
+        profile.backtracks += counters.backtracks;
+        profile.factor_hits += counters.factor_hits;
+        profile.recovery_failures += counters.recovery_failures;
         profile.factorizations += counters.factorizations;
         profile.max_unknowns = profile.max_unknowns.max(counters.max_unknowns);
         profile.max_nonzeros = profile.max_nonzeros.max(counters.max_nonzeros);
@@ -454,7 +468,7 @@ impl CircuitSession {
 
     fn reset_step_after_edit(&mut self) {
         self.suggested_step = self.accuracy
-            .map_or(self.max_step_seconds, |a| self.max_step_seconds.min(self.kernel.storage_step_limit(a)));
+            .map_or(self.max_step_seconds, |a| self.max_step_seconds.min(self.kernel.storage_step_limit(a, 0.01)));
     }
 
     /// Measure the first receiver load on the same candidate stages as energy and RMS.
@@ -1052,6 +1066,9 @@ impl CircuitSession {
                 };
                 break;
             }
+            if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
+                advancing.prepare_cycle_history();
+            }
             let exact_interval = !cursor.policy.backward_euler() && allow_exact_interval && self.accuracy.is_some()
                 && (advancing.constant_electrical() || advancing.exact_relaxation_plan() || advancing.sampled_broadcast()
                     || world_tick && self.accuracy.is_some_and(Accuracy::gameplay) && (advancing.multirate_ready() || advancing.cycle_ready())
@@ -1210,7 +1227,9 @@ impl CircuitSession {
 
                 loop {
                     let high = crossing.high.time_seconds;
-                    let tolerance = 1e-10_f64.max(high.abs() * 1e-12);
+                    // The allowed event-time error is local to this window. A large
+                    // world clock only limits the spacing of representable endpoints.
+                    let tolerance = 1e-10_f64.max(high - high.next_down());
                     let committing = high - crossing.low <= tolerance;
                     if out_of_steps(steps) || cancelled.load(Ordering::Acquire) || out_of_time() {
                         self.localization = Some(crossing);
@@ -1343,6 +1362,14 @@ impl CircuitSession {
                     break;
                 }
                 let ProtectionBracket { mut high, triggers, .. } = crossing;
+                if crate::solver::progress::tracing_trial_limits() {
+                    for &i in &triggers {
+                        let branch = &advancing.branches[i];
+                        let high_margin = advancing.protection_margin(i, &high.operating_point.branches[i]);
+                        eprintln!("verified_protection branch={:?} direction=armed_to_triggered anchor_s={anchor:.17e} bracket_offset_s=[{:.17e},{:.17e}] margin={high_margin:?}",
+                            branch.id.0, crossing.low - anchor, high.time_seconds - anchor);
+                    }
+                }
                 if self.next_event.checked_add(triggers.len() as u64).is_none() {
                     diagnostic = Diagnostic {
                         status: Status::Rejected,

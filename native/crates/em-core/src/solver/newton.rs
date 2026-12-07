@@ -546,6 +546,7 @@ async fn iterate(
                 let merit = norm(&trial_system.0, scales);
                 if chord && merit > 0.5 * residual_norm { break; }
                 if merit < residual_norm * (1.0 - 1e-4 * alpha) || merit <= 1.0 {
+                    super::replay_profile::newton_damping(alpha);
                     accepted = true;
                     break;
                 }
