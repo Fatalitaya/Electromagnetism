@@ -1,5 +1,5 @@
-//! Replay diagnostics for shunt-damped LC paths. The reference port model
-//! freezes exterior drive and injection over a single collocation step.
+//! Replay diagnostics for shunt-damped LC paths. Compare frozen exterior inputs
+//! over one collocation step and linearly interpolated inputs over a full cycle.
 use super::{Collocation, Element, TransientCircuit, dc};
 use crate::topology::chokes::ChokeMode;
 use std::{

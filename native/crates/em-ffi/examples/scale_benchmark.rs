@@ -30,6 +30,8 @@
 //! load changed to 10 mΩ at 0.05 s. Replay one window to observe the first protection event.
 //! `--alternator [ticks] [primary-ohms] [tolerance-scale]` starts a cold 4.267 Hz transformer and regulator circuit.
 //! `--plant-window [--early-window] [--first-event] [--sampled|--unsampled] [--no-trips]` replays the plant snapshot.
+//! For `--profile` or `--plant-window`, EM_CHOKE_TRACE=1 reports modal IDs, integration
+//! rules and port errors. EM_CHOKE_PREDICT=1 enables the experimental pre-Newton step limit.
 //! `--full-interval [topology] [requests]` measures complete 50 ms windows.
 #[path = "comparison/bridge.rs"]
 mod bridge_comparison;
