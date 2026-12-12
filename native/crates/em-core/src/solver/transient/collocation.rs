@@ -190,7 +190,6 @@ impl TransientCircuit {
             // An unusually large proposal first returns to the first oscillation lobe.
             let mut h = 2.0_f64.powf(limit.min(period_scale).log2().floor()).max(minimum);
             while h > minimum && score(h) > 0.81 { h = (0.5 * h).max(minimum); }
-            if h < limit { super::choke_mode::clamp(self, mode, h); }
             limit = limit.min(h);
         }
         limit

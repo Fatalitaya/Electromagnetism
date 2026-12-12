@@ -322,8 +322,9 @@ public final class SimulationCoordinator implements AutoCloseable {
                 return;
             }
             if (failedInput != null && worldTick < retryTick) {
-                if (sameBindings(frozen, failedInput) && sameParameters(frozen, failedInput)
-                        && frozen.recipients().equals(failedInput.recipients())) {
+                // A new shaft speed or load request can recover a failed domain
+                // even when its topology and static parameters are identical.
+                if (frozen.equals(failedInput)) {
                     audit("backoff", lastFault.reason(), -1, -1);
                     return;
                 }
@@ -1033,6 +1034,12 @@ public final class SimulationCoordinator implements AutoCloseable {
     }
 
     private static Map<String,Double> staticParameters(String model,Map<String,Double> values) {
+        if (model.equals("ideal_transformer")) return Map.of();
+        if (model.equals("coupled_windings")) {
+            var parameters = new HashMap<>(values);
+            parameters.remove("secondaryOhms");
+            return parameters;
+        }
         if (!Set.of("shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(model)) return values;
         var parameters=new HashMap<>(values);
         parameters.remove("radiansPerSecond");
@@ -1054,6 +1061,12 @@ public final class SimulationCoordinator implements AutoCloseable {
                 var audio=b.audio();
                 result.add(intervalStart==null || intervalStart==audio.audioStart() ? audio
                         : new IntervalValue(b.id(),audio.owner(),audio.samples(),intervalStart,null));
+            } else if (b.model().equals("ideal_transformer")) {
+                result.add(new IntervalValue(b.id(), b.positive().device(), ScalarInput.TURNS_GAIN,
+                        b.parameters().get("secondaryTurnsPerPrimaryTurn")));
+            } else if (b.model().equals("coupled_windings")) {
+                result.add(new IntervalValue(b.id(), b.positive().device(), ScalarInput.SECONDARY_OHMS,
+                        b.parameters().get("secondaryOhms")));
             } else if(Set.of("shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(b.model()))
                 result.add(new IntervalValue(b.id(),b.positive().device(),null,0,b.parameters().get("radiansPerSecond")));
         }

@@ -75,5 +75,14 @@ public final class NativeLinearBridge {
 
     public static native void initializeCatalog();
 
+    public static native double dcTorqueCapacity(double volts, double radiansPerSecond,
+                                                  double newtonMetresPerAmpere, double windingOhms);
+
+    /** Supply axes are ordered pairs of RMS volts and phase radians in terminal order. */
+    public static native double inductionTorqueCapacity(double[] supply, double hertz, double radiansPerSecond,
+            double windingOhms, double selfHenries, double mutualHenries, double runCapacitanceFarads);
+    public static native double inductionRotorResistance(double[] supply, double hertz, double radiansPerSecond,
+            double windingOhms, double selfHenries, double mutualHenries, double runCapacitanceFarads, double loadFraction);
+
     private static native byte[] exchangeBatch(byte[] request, boolean helper, long remainingNanos);
 }

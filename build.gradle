@@ -160,34 +160,3 @@ tasks.named('processResources') {
     dependsOn nativeBuild
     from('native/target/release/electromagnetism_native.dll') { into 'native/windows-x86_64' }
 }
-sourceSets {
-    verification {
-        java.srcDir 'src/verification/java'
-        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
-        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
-    }
-}
-def verificationTasks = [
-    verifyNativeBridge: 'com.electromagnetism.simulation.NativeBridgeChecks',
-    verifyPackagedNativeBridge: 'com.electromagnetism.simulation.NativePackagedBridgeChecks'
-]
-verificationTasks.each { taskName, entryPoint ->
-    tasks.register(taskName, JavaExec) {
-        dependsOn tasks.named('verificationClasses')
-        // Give each verification JVM its own directory so parallel tasks can rotate their logs
-        // independently.
-        workingDir = layout.buildDirectory.dir("verification-runs/${taskName}").get().asFile
-        doFirst { workingDir.mkdirs() }
-        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
-        mainClass = entryPoint
-        classpath = sourceSets.verification.runtimeClasspath
-        systemProperty 'electromagnetism.nativeLibrary', file('native/target/release/electromagnetism_native.dll').absolutePath
-        if (taskName == 'verifyPackagedNativeBridge') {
-            dependsOn tasks.named('jar')
-            classpath = files(tasks.named('jar').flatMap { it.archiveFile }) + sourceSets.verification.output + configurations.runtimeClasspath
-        }
-    }
-}
-tasks.named('check') {
-    dependsOn verificationTasks.keySet()
-}

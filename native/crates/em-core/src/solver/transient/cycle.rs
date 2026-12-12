@@ -3,9 +3,15 @@
 use super::*;
 use crate::observation::BranchMoments;
 use crate::solver::{SolveError, cooperative::checkpoint};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const BINS: usize = 512;
+
+
+fn extended_junctions_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("EM_PERIODIC_JUNCTIONS").as_deref() == Ok("1"))
+}
 
 #[derive(Clone, Default)]
 pub(super) struct History {
@@ -38,9 +44,28 @@ struct Moments {
     returned: f64,
     dissipated: f64,
     torque: f64,
+    junction_regions: u8,
+    last_region: u8,
+    transitions: u32,
 }
 
 impl Moments {
+    fn observe_junction(&mut self, element: &Element, voltage: f64) {
+        // Record which parts of the original junction law the accepted trajectory
+        // visits. Nearly equal averages can hide a different commutation pattern.
+        let region = match element {
+            Element::Rectifier(m) if voltage <= -(m.knee_volts + 0.04) => 4,
+            Element::Rectifier(_) | Element::Diode { .. } if voltage > 0.0 => 2,
+            Element::Rectifier(_) | Element::Diode { .. } => 1,
+            _ => return,
+        };
+        if self.last_region != 0 && self.last_region != region {
+            self.transitions += 1;
+        }
+        self.last_region = region;
+        self.junction_regions |= region;
+    }
+
     fn append(&mut self, m: &BranchMoments) {
         self.volts += m.voltage_seconds;
         self.amps += m.current_seconds;
@@ -55,7 +80,10 @@ impl Moments {
     }
 
     fn agrees(&self, old: &Self, h: f64, thermal: bool) -> bool {
-        close(self.volts, old.volts, 0.002 * h)
+        self.junction_regions == old.junction_regions
+            && self.last_region == old.last_region
+            && self.transitions == old.transitions
+            && close(self.volts, old.volts, 0.002 * h)
             && close(self.amps, old.amps, 2e-7 * h)
             && close(
                 self.square_volts.sqrt(),
@@ -81,9 +109,25 @@ fn close(a: f64, b: f64, floor: f64) -> bool {
 }
 
 struct Bin {
+    seconds: f64,
     endpoint: Vec<f64>,
     moments: Arc<Vec<Moments>>,
     storage: Vec<f64>,
+}
+
+impl Recording {
+    fn boundary(&self, index: u64) -> f64 {
+        self.origin + index as f64 * self.step
+    }
+
+    fn last_bin(&self, t: f64) -> u64 {
+        let index = ((t - self.origin) / self.step).floor() as u64;
+        if self.boundary(index) > t {
+            index.saturating_sub(1)
+        } else if self.boundary(index + 1) <= t {
+            index + 1
+        } else { index }
+    }
 }
 
 impl TransientCircuit {
@@ -101,13 +145,20 @@ impl TransientCircuit {
         }
     }
 
-    pub(crate) fn cycle_boundary(&self) -> f64 {
-        self.qualification
-            .bridge
-            .recording
-            .as_ref()
-            .filter(|r| !r.verified)
-            .map_or(f64::INFINITY, |r| r.origin + (r.index + 1) as f64 * r.step)
+    pub(crate) fn cycle_boundary(&self, end: f64) -> f64 {
+        let Some(r) = &self.qualification.bridge.recording else { return end };
+        if !r.verified || self.accepted.time_seconds != r.boundary(r.index) {
+            return end.min(r.boundary(r.index + 1));
+        }
+        let last = r.boundary(r.last_bin(end));
+        if last > self.accepted.time_seconds { last } else { end }
+    }
+
+    pub(super) fn whole_cycle_bins(&self, end: f64) -> bool {
+        self.qualification.bridge.recording.as_ref().is_some_and(|r| {
+            r.verified && self.accepted.time_seconds == r.boundary(r.index)
+                && r.boundary(r.last_bin(end)) == end
+        })
     }
 
     /// Begin recording at an accepted physical boundary. The caller clips the
@@ -126,7 +177,9 @@ impl TransientCircuit {
             for b in self.branches.iter() {
                 match b.element {
                     Element::Rectifier(_) => junction = true,
-                    Element::AcShaft { .. } => {
+                    Element::Diode { .. } if extended_junctions_enabled() => junction = true,
+                    Element::SineVoltageSource { .. } if !extended_junctions_enabled() => return,
+                    Element::AcShaft { .. } | Element::SineVoltageSource { .. } => {
                         let hz = b.element.source_clock().unwrap().0.abs();
                         if hz == 0.0 || clock.is_some_and(|c| c != (b.clock_id(), hz)) {
                             return;
@@ -167,14 +220,22 @@ impl TransientCircuit {
         let Some(r) = &mut history.recording else {
             return;
         };
-        if r.verified {
-            return;
+        if r.verified && self.accepted.time_seconds == r.boundary(r.index) {
+            let last = r.last_bin(next.time_seconds);
+            if next.time_seconds == r.boundary(last) {
+                r.index = last;
+                return;
+            }
         }
-        for (sum, m) in Arc::make_mut(&mut r.sums)
+        for (i, (sum, m)) in Arc::make_mut(&mut r.sums)
             .iter_mut()
             .zip(&next.measurements.branches)
+            .enumerate()
         {
             sum.append(m);
+            let element = &self.branches[i].element;
+            sum.observe_junction(element, self.accepted.operating_point.branches[i].voltage);
+            sum.observe_junction(element, next.operating_point.branches[i].voltage);
         }
         let boundary = r.origin + (r.index + 1) as f64 * r.step;
         if next.time_seconds < boundary {
@@ -199,20 +260,11 @@ impl TransientCircuit {
             &mut r.sums,
             Arc::new(vec![Default::default(); self.branches.len()]),
         );
-        Arc::make_mut(&mut r.current).push(Arc::new(Bin {
-            endpoint,
-            moments,
-            storage,
-        }));
+        let seconds = next.time_seconds - (r.origin + r.index as f64 * r.step);
+        let bin = Arc::new(Bin { seconds, endpoint, moments, storage });
+        let slot = r.index as usize % BINS;
         r.index += 1;
-        // After three stable comparisons, advance one more bin with the full
-        // transient equations. This checks the first predicted prefix against
-        // the actual state before allowing any periodic trajectory to commit.
-        let verifying_prefix = r.consecutive >= 3;
-        if !verifying_prefix && r.current.len() != BINS {
-            return;
-        }
-        let passed = r.current.iter().zip(r.previous.iter()).all(|(a, b)| {
+        let agrees = |a: &Bin, b: &Bin| {
             a.endpoint
                 .iter()
                 .zip(&b.endpoint)
@@ -228,7 +280,20 @@ impl TransientCircuit {
                     (thermal || close(a.storage[i], b.storage[i], 2e-10))
                         && a.moments[i].agrees(&b.moments[i], r.step, thermal)
                 })
-        });
+        };
+        if r.verified {
+            // Both parts of this bin came from accepted transient steps, possibly
+            // in separate requests. Check their combined trajectory before replay resumes.
+            if !agrees(&bin, &r.previous[slot]) {
+                *history = History::default();
+            }
+            return;
+        }
+        Arc::make_mut(&mut r.current).push(bin);
+        // Three stable complete cycles are followed by one independently solved phase bin.
+        let verifying_prefix = r.consecutive >= 3;
+        if !verifying_prefix && r.current.len() != BINS { return; }
+        let passed = r.current.iter().zip(r.previous.iter()).all(|(a, b)| agrees(a, b));
         if verifying_prefix {
             if passed {
                 r.verified = true;
@@ -253,9 +318,14 @@ impl TransientCircuit {
         accuracy: Accuracy,
     ) -> Result<Trial, SolveError> {
         let r = self.qualification.bridge.recording.as_ref().unwrap();
-        let fallback =
-            || SolveError::Subdivide(rejected("Periodic bridge requires transient integration"));
+        let fallback = || {
+            SolveError::Subdivide(rejected("Periodic bridge requires transient integration"))
+        };
         let old = &self.accepted;
+        // Peaks and directional energy are recorded for complete bins. Neither is
+        // recoverable for a partial interval from those totals and two endpoints.
+        if !self.whole_cycle_bins(end) { return Err(fallback()); }
+        if !old.sampler.channels.is_empty() { return Err(fallback()); }
         let mut out = old.clone();
         let mut time = old.time_seconds;
         let mut x = vec![0.0; self.layout.size];
@@ -270,19 +340,14 @@ impl TransientCircuit {
             })
             .collect();
         let phases = self.phases_after(old, end - time).await?;
-        let mut index = ((time - r.origin) / r.step).floor() as u64;
+        let mut index = r.index;
         while time < end {
             checkpoint().await;
             let left = r.origin + index as f64 * r.step;
             let right = r.origin + (index + 1) as f64 * r.step;
-            if right <= time {
-                index += 1;
-                continue;
-            }
             let next = end.min(right);
             let h = next - time;
-            let a = ((time - left) / (right - left)).clamp(0.0, 1.0);
-            let b = ((next - left) / (right - left)).clamp(a, 1.0);
+            if time != left || next != right || h <= 0.0 { return Err(fallback()); }
             let slot = index as usize % BINS;
             let bin = &r.previous[slot];
             let before = &r.previous[(slot + BINS - 1) % BINS].endpoint;
@@ -290,48 +355,18 @@ impl TransientCircuit {
             let coordinate = |row: Option<usize>, fraction: f64| {
                 row.map_or(0.0, |j| before[j] + fraction * (after[j] - before[j]))
             };
-            let mut signals = Vec::with_capacity(out.sampler.channels.len());
-            for ch in &out.sampler.channels {
-                let v = |f| {
-                    coordinate(self.layout.rows[&ch.channel.positive], f)
-                        - coordinate(self.layout.rows[&ch.channel.negative], f)
-                };
-                signals.push((v(a), v(b) - v(a), 0.0));
-            }
-            out.sampler
-                .polynomial_interval(time, next, &signals)
-                .await?;
             for (i, (branch, sum)) in self.branches.iter().zip(bin.moments.iter()).enumerate() {
                 let map = &self.layout.mappings[i];
                 let voltage = |f| coordinate(map[0], f) - coordinate(map[1], f);
-                let current = |f| coordinate(map[2], f);
-                let weight = h / r.step;
+                let weight = h / bin.seconds;
                 let m = &mut out.measurements.branches[i];
-                let full = a == 0.0 && b == 1.0;
-                let (v0, v1, i0, i1) = (voltage(a), voltage(b), current(a), current(b));
-                let square = |l: f64, r: f64| (l * l + l * r + r * r) / 3.0;
-                if full {
-                    m.voltage_seconds += sum.volts * weight;
-                    m.current_seconds += sum.amps * weight;
-                    m.voltage_squared_seconds += sum.square_volts * weight;
-                    m.current_squared_seconds += sum.square_amps * weight;
-                } else {
-                    m.voltage_seconds += h * 0.5 * (v0 + v1);
-                    m.current_seconds += h * 0.5 * (i0 + i1);
-                    m.voltage_squared_seconds += h * square(v0, v1);
-                    m.current_squared_seconds += h * square(i0, i1);
-                }
-                m.peak_voltage = m.peak_voltage.max(if full {
-                    sum.peak_volts
-                } else {
-                    v0.abs().max(v1.abs())
-                });
-                m.peak_current = m.peak_current.max(if full {
-                    sum.peak_amps
-                } else {
-                    i0.abs().max(i1.abs())
-                });
-                m.periodicity.integrate(v0, v1, h)?;
+                m.voltage_seconds += sum.volts * weight;
+                m.current_seconds += sum.amps * weight;
+                m.voltage_squared_seconds += sum.square_volts * weight;
+                m.current_squared_seconds += sum.square_amps * weight;
+                m.peak_voltage = m.peak_voltage.max(sum.peak_volts);
+                m.peak_current = m.peak_current.max(sum.peak_amps);
+                m.periodicity.integrate(voltage(0.0), voltage(1.0), h)?;
                 m.torque_seconds += sum.torque * weight;
                 let (abs, ret) = (sum.absorbed * weight, sum.returned * weight);
                 let mut loss = sum.dissipated * weight;
@@ -351,12 +386,14 @@ impl TransientCircuit {
                         (net - cooling * theta) * (-(-h * cooling / capacity).exp_m1()) / cooling;
                     temperatures[i] += change;
                     loss = (abs - ret - capacity * change).max(0.0);
-                    if temperatures[i] < 0.0
-                        || (model.coefficient_per_kelvin
-                            * (temperatures[i] - coordinate(map[row], b)))
-                        .abs()
-                            > 0.002
-                    {
+                    // Positive absorbed power bounds heating from above. Free cooling
+                    // bounds the temperature from below throughout this interval.
+                    let lower = theta * (-h * cooling / capacity).exp();
+                    let reference = [coordinate(map[row], 0.0), coordinate(map[row], 1.0)];
+                    let drift = (upper - reference[0].min(reference[1])).abs()
+                        .max((lower - reference[0].max(reference[1])).abs());
+                    if !temperatures[i].is_finite() || temperatures[i] < 0.0
+                        || !drift.is_finite() || model.coefficient_per_kelvin * drift > 0.002 {
                         return Err(fallback());
                     }
                 }
@@ -367,14 +404,14 @@ impl TransientCircuit {
                 m.total_returned_joules += ret;
                 m.total_dissipated_joules += loss;
                 out.energy.dissipated_joules += loss;
-                if matches!(branch.element, Element::AcShaft { .. }) {
+                if matches!(branch.element, Element::AcShaft { .. } | Element::SineVoltageSource { .. }) {
                     out.energy.source_supplied_joules += ret;
                     out.energy.source_absorbed_joules += abs;
                 }
             }
             if next == end {
                 for (j, v) in x.iter_mut().enumerate() {
-                    *v = coordinate(Some(j), b);
+                    *v = after[j];
                 }
             }
             time = next;

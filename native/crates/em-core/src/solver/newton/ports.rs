@@ -10,7 +10,7 @@ pub(super) async fn solve(
     ports: &SeriesPorts,
     step: Option<(&StepPlan, f64)>,
     x: &[f64],
-    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, SolveError>,
+    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, SolveError> + Sync,
 ) -> Result<Option<Vec<f64>>, SolveError> {
     let Some(mut laws) = dc::PortLaws::compile(branches, ports, |b| evaluate(b, &[0.0; 3])).await?
     else {
@@ -27,7 +27,6 @@ pub(super) async fn solve(
         &[],
         compiled,
         compact,
-        false,
         |i, x| evaluate_port(ports, &laws, i, x, |j, local| evaluate(&branches[j], local)),
     )
     .await?;
@@ -55,7 +54,7 @@ pub(super) async fn solve(
         return Ok(None);
     };
     laws.restore_shunts(ports, layout, &mut full);
-    let mut valid = true;
+    let mut valid = ports.parallel_balanced(branches, &layout.mappings, &full);
     let mut full_correction = vec![0.0; layout.size];
     for (&r, &d) in ports.kept.iter().zip(&correction) {
         full_correction[r] = d;
@@ -148,7 +147,7 @@ fn evaluate_port(
             [0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, -1.0, -ohms],
         ))
     } else if ports.coordinates.mappings[i][2].is_none() {
-        let (g, offset) = laws.segments[i];
+        let (g, offset) = laws.shunt_stamp(i);
         let amps = g * (values[0] - values[1]) + offset;
         Ok(NewtonRows::Affine(
             [amps, -amps, 0.0],

@@ -30,7 +30,7 @@ pub(super) async fn solve_ports(
         checkpoint().await;
         let map = &ports.coordinates.mappings[i];
         if map[2].is_none() {
-            let (g, offset) = laws.segments[i];
+            let (g, offset) = laws.shunt_stamp(i);
             for (node, sign) in map[..2].iter().zip([1.0, -1.0]) {
                 let Some(r) = *node else { continue };
                 full_rhs[ports.kept[r]] -= sign * offset;
@@ -91,6 +91,7 @@ pub(super) async fn solve_ports(
         return Ok(None);
     };
     laws.restore_shunts(ports, layout, &mut full);
+    if !ports.parallel_balanced(branches, &layout.mappings, &full) { return Ok(None); }
     for &i in &ports.thermal {
         let e = equation(&branches[i])?;
         full[layout.mappings[i][3].unwrap()] = -e.residual[3] / e.residual_jacobian[15];
@@ -101,9 +102,14 @@ pub(super) async fn solve_ports(
 pub(in crate::solver) struct PortLaws {
     pub ports: Vec<(f64, f64)>,
     pub segments: Vec<(f64, f64)>,
+    parallel_siemens: std::collections::HashMap<usize, f64>,
 }
 
 impl PortLaws {
+    pub fn shunt_stamp(&self, i: usize) -> (f64, f64) {
+        self.parallel_siemens.get(&i).map_or(self.segments[i], |&g| (g, 0.0))
+    }
+
     pub fn restore_shunts(&self, ports: &SeriesPorts, layout: &Layout, full: &mut [f64]) {
         ports.restore_shunts(&layout.mappings, full, |i, volts| {
             let (siemens, offset_amps) = self.segments[i];
@@ -152,9 +158,14 @@ impl PortLaws {
             }
             totals.push((impedance, source));
         }
+        let mut parallel_siemens = std::collections::HashMap::new();
         for &i in &ports.shunts {
             if let Some(siemens) = branches[i].element.shunt_conductance() {
                 segments[i] = (siemens, 0.0);
+                if let Some(total) = ports.parallel_conductance(i, branches) {
+                    if !total.is_finite() { return Ok(None); }
+                    parallel_siemens.insert(i, total);
+                }
                 continue;
             }
             let e = equation(&branches[i])?;
@@ -167,6 +178,7 @@ impl PortLaws {
         Ok(Some(Self {
             ports: totals,
             segments,
+            parallel_siemens,
         }))
     }
 }

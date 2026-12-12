@@ -176,14 +176,13 @@ struct CachedMatrix {
 }
 
 mod indexed;
-mod refactor;
 pub(super) mod reduction;
 mod small;
 
 pub(crate) struct Symbolic {
-    newton_factors: std::sync::Mutex<Option<refactor::Factors>>,
     pivots: Vec<(usize, usize)>,
     contacts: Vec<usize>,
+    dynamic_cut: Vec<usize>,
     affine_stages: std::sync::Mutex<Vec<(u64, Matrix, std::sync::Arc<PreparedMatrix>)>>,
     stage_reductions: std::sync::Mutex<Vec<(std::sync::Arc<Matrix>, Vec<usize>, u64, Option<std::sync::Arc<reduction::Reduced>>)>>,
     matrices: std::sync::Mutex<Vec<CachedMatrix>>,
@@ -320,16 +319,6 @@ impl Matrix {
         self.rows[row].0.clear();
     }
 
-    pub(super) fn principal_block(&self, owned: &[usize]) -> Result<Matrix, super::SolveError> {
-        let mut block = Matrix::new(owned.len())?;
-        for (i, &row) in owned.iter().enumerate() {
-            for (&col, &value) in self.rows[row].iter() {
-                if let Ok(j) = owned.binary_search(&col) { block.append(i,j,value)?; }
-            }
-        }
-        Ok(block)
-    }
-
     pub(super) fn row_product(&self, row: usize, x: &[f64]) -> f64 {
         self.rows[row].iter().map(|(&col, &value)| value * x[col]).sum()
     }
@@ -396,7 +385,7 @@ impl Matrix {
             let mut block: Vec<_> = block.into_iter().map(|old| inverse[old]).collect();
             block.sort_unstable(); block
         }).collect();
-        Ok(Symbolic { newton_factors: Default::default(), pivots: Vec::new(), contacts: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
+        Ok(Symbolic { pivots: Vec::new(), contacts: Vec::new(), dynamic_cut: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
     }
 
     pub(crate) fn solve_symbolic(&self, rhs: &[f64], symbolic: &Symbolic) -> Result<Vec<f64>, Diagnostic> {
@@ -423,9 +412,6 @@ impl Matrix {
             return self.solve_symbolic_async(rhs, symbolic).await;
         }
         super::progress::matrix_size(self.rows.len(), self.entries);
-        if let Some(solution) = refactor::solve(self, rhs, symbolic) {
-            return Ok(solution);
-        }
         let mut matrix = PERMUTED_ROWS.take();
         self.permute_into(symbolic, &mut matrix).await;
         let result = matrix.solve_permuted(rhs, symbolic, None).await;
@@ -542,24 +528,7 @@ impl Matrix {
         Ok(order)
     }
 
-    async fn solve_blocks(&self, rhs: &[f64], max_entries: usize, work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
-        let sample = super::replay_profile::matrix_sample();
-        let cached = sample.is_some() && cache.is_some_and(|c| c.get().is_some());
-        let result = self.eliminate(rhs, max_entries, work, blocks, cache, reduced).await;
-        if let Some((number, start)) = sample {
-            let nanos = start.elapsed().as_nanos();
-            let entries: Vec<_> = self.rows.iter().enumerate().flat_map(|(i, row)|
-                row.0.iter().map(move |&(j, value)| format!("[{i},{j},{value:e}]"))).collect();
-            let x = result.as_ref().map_or_else(|_| "null".to_string(), |x| format!("{x:?}"));
-            println!(concat!(r#"{{"matrix_sample":{},"custom_ns":{},"blocks":{},"cached":{},"reduced":{},"#,
-                r#""entries":[{}],"rhs":{:?},"solution":{}}}"#),
-                number, nanos, blocks.len(), cached, reduced,
-                entries.join(","), rhs, x);
-        }
-        result
-    }
-
-    async fn eliminate(&self, rhs: &[f64], max_entries: usize, mut work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
+    async fn solve_blocks(&self, rhs: &[f64], max_entries: usize, mut work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
         let n = self.rows.len();
         if rhs.len() != n || rhs.iter().any(|v| !v.is_finite()) {
             return Err(super::permanent("Invalid sparse right-hand side"));
@@ -587,7 +556,6 @@ impl Matrix {
             return solution;
         }
         let mut record = cache.map(|_| Elimination::default());
-        let mut fill_insertions = 0;
         let reusable = cache.is_none() && n <= BITSET_MAX_ROWS;
         let mut a = if reusable {
             let mut rows = UPPER_ROWS.take();
@@ -670,7 +638,6 @@ impl Matrix {
                         a.add_solver(row, j, -factor * v)?;
                         if a.entries > previous_entries {
                             columns.insert(j, row);
-                            fill_insertions += 1;
                         } else if a.entries < previous_entries {
                             columns.remove(j, row);
                         }
@@ -691,7 +658,6 @@ impl Matrix {
                 }
             }
         }
-        super::progress::InitializationProfile::fill(fill_insertions);
         super::progress::factored(timing, n, reduced);
         let timing = super::progress::timer();
         let solution = self.back_substitute(&a, &b, blocks, rhs).await?;
@@ -835,7 +801,8 @@ impl Symbolic {
         let blocks = self.blocks.iter().map(|block| block.iter().flat_map(|&i| [2*i, 2*i+1]).collect()).collect();
         let pivots=self.pivots.iter().flat_map(|&(a,b)| [(a,b),(a+n,b+n)]).collect();
         let contacts=self.contacts.iter().flat_map(|&i| [i,i+n]).collect();
-        Self { newton_factors: Default::default(), order, inverse, blocks, work: MAX_WORK, pivots, contacts, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
+        let dynamic_cut = self.dynamic_cut.iter().flat_map(|&row| [row, n + row]).collect();
+        Self { order, inverse, blocks, work: MAX_WORK, pivots, contacts, dynamic_cut, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
     }
 
     /// Each pair eliminates a degree-two node voltage and a redundant series current.
@@ -871,6 +838,37 @@ impl Symbolic {
                     self.pivots.push((node, *current));
                 }
             }
+        }
+        if crate::topology::passive::enabled() {
+            // A zero-volt source is an actual equipotential connection. At a
+            // junction otherwise touched only by positive fixed resistances,
+            // its own signed current is determined by the original KCL row.
+            let fixed_currents: BTreeSet<_> = branches.iter().zip(mappings)
+                .filter(|(branch, _)| branch.element.shunt_conductance().is_some())
+                .filter_map(|(_, map)| map[2]).collect();
+            for (branch, map) in branches.iter().zip(mappings) {
+                if !matches!(branch.element, Element::DcVoltageSource { volts: 0.0 })
+                    || map[0] == map[1] { continue; }
+                let current = map[2].unwrap();
+                if used.contains(&current) { continue; }
+                if let Some(&node) = map[..2].iter().flatten().find(|&&node| {
+                    incident[node].len() > 2 && incident[node].iter().all(|i|
+                        i.is_some_and(|i| i == current || fixed_currents.contains(&i)))
+                }) {
+                    self.pivots.push((node, current));
+                    used.insert(current);
+                }
+            }
+            let (interior, _) = crate::topology::passive::tree_rows(nodes, mappings, branches, false);
+            // First substitute fixed resistor currents. The remaining interior
+            // node diagonals then belong to the conductance Laplacian.
+            self.contacts.extend(self.order.iter().copied().filter(|&row| row < nodes && interior[row]));
+        }
+        if crate::topology::passive::linear_dynamic_enabled()
+            && branches.iter().any(|b| b.element.is_nonlinear() && b.element.fixed_resistance_thermal_row().is_none()) {
+            let (interior, currents) = crate::topology::passive::tree_rows(nodes, mappings, branches, true);
+            self.dynamic_cut = currents;
+            self.dynamic_cut.extend(self.order.iter().copied().filter(|&row| row < nodes && interior[row]));
         }
     }
 

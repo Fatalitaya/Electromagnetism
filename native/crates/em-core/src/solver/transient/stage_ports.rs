@@ -12,7 +12,14 @@ use std::sync::{Arc, Mutex};
 
 const SHUNT_SIEMENS: f64 = 0.001;
 type Pins = [Option<usize>; 2];
-type Entry = (Arc<Matrix>, bool, Arc<Response>);
+struct Entry {
+    fixed: Arc<Matrix>,
+    branches: Arc<Vec<DcBranch>>,
+    port_branches: Vec<usize>,
+    step_seconds: f64,
+    constraints: Vec<crate::solver::newton::InitialVoltageRow>,
+    response: Arc<Response>,
+}
 
 #[derive(Default)]
 pub(crate) struct Cache(Mutex<Vec<Entry>>);
@@ -157,10 +164,14 @@ impl TransientCircuit {
             .lock()
             .unwrap()
             .iter()
-            .find(|(key, constrained, _)| {
-                Arc::ptr_eq(key, fixed) && *constrained == !cutsets.is_empty()
+            .find(|entry| {
+                // The passive response also contains the ordered port columns,
+                // hot-wire coefficients and the actual replacement constraint rows.
+                Arc::ptr_eq(&entry.fixed, fixed) && Arc::ptr_eq(&entry.branches, &self.branches)
+                    && entry.step_seconds == h && entry.port_branches == indices
+                    && entry.constraints == cutsets
             })
-            .map(|(_, _, response)| response.clone());
+            .map(|entry| entry.response.clone());
         let response = if let Some(response) = cached {
             response
         } else {
@@ -247,7 +258,14 @@ impl TransientCircuit {
             if entries.len() == 4 {
                 entries.remove(0);
             }
-            entries.push((fixed.clone(), !cutsets.is_empty(), response.clone()));
+            entries.push(Entry {
+                fixed: fixed.clone(),
+                branches: self.branches.clone(),
+                port_branches: indices.to_vec(),
+                step_seconds: h,
+                constraints: cutsets.to_vec(),
+                response: response.clone(),
+            });
             response
         };
         let before: Vec<_> = pins.iter().map(|&p| voltage(p, anchor)).collect();
@@ -308,7 +326,7 @@ impl TransientCircuit {
         let mut residual = Vec::with_capacity(ports);
         for iteration in 0..20 {
             checkpoint().await;
-            let _iteration = crate::solver::progress::newton_iteration();
+            crate::solver::progress::newton_iteration();
             let mut laws = evaluate(&port_values);
             for (law, old) in laws.iter_mut().zip(&initial) {
                 law.0 -= old.0;
@@ -371,7 +389,6 @@ impl TransientCircuit {
                 .iter()
                 .map(|j| j.damping(&port_values, &dx))
                 .fold(1.0, f64::min);
-            crate::solver::replay_profile::newton_damping(alpha);
             for (v, d) in port_values.iter_mut().zip(dx) {
                 *v += alpha * d;
             }

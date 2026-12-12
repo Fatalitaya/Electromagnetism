@@ -49,7 +49,6 @@ impl TransientCircuit {
             };
             let mut next = (start + limit).min(end);
             if !policy.backward_euler() && !analytic && !sampled_radio && envelope.is_none()
-                && !super::super::reference_replay()
             {
                 next = next.min(start + seed.choke_step_limit(next - start, accuracy.minimum_step));
             }
@@ -190,6 +189,9 @@ impl TransientCircuit {
                         .analytic_interval(unit.accepted.time_seconds, end, &curves)
                         .await?;
                     rc.advance(unit, end).await?
+                } else if !policy.backward_euler() && let Some(response) = &island.two_state
+                    && let Some(state) = response.advance(&unit, end, Accuracy { energy: accuracy.energy / plans.islands.len() as f64, ..accuracy }).await {
+                    state
                 } else {
                     unit.advance_unit(end, accuracy, prefix, plans.protected > 0, policy).await?
                 };

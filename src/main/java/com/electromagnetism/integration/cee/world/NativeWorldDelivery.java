@@ -125,7 +125,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             var id=entry.getKey();
             if(!Objects.equals(entry.getValue(),frame.recipients().mechanicalNetworks().get(id))) {
                 var device=resolve(latest.recipients(),id);
-                if(device!=null && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor)motor.electromagnetism$motor(0,0,0,false);
+                if(device!=null && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor)motor.electromagnetism$motor(0,0,0,0,false);
                 if(device!=null && infrastructure.level.getBlockEntity(device.pos) instanceof AcMotorBlockEntity motor)motor.stopElectricalDrive();
             }
         }
@@ -148,7 +148,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             if(infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.content.electromechanics.excitation.ExcitationStatorBlockEntity field)field.nativeUnavailable();
             if(device instanceof NativeFuseHolder holder)holder.electromagnetism$slotsUnavailable();
             if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeCellDisplay cell)cell.electromagnetism$cellsUnavailable();
-            if(revokeMechanical && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor)motor.electromagnetism$motor(0,0,0,false);
+            if(revokeMechanical && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor)motor.electromagnetism$motor(0,0,0,0,false);
             if(revokeMechanical && infrastructure.level.getBlockEntity(device.pos) instanceof AcMotorBlockEntity motor)motor.stopElectricalDrive();
             if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeHvDisplay hv)hv.electromagnetism$arc(0,false);
             if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeSynchroscopeDisplay sync)sync.electromagnetism$synchroscope(Double.NaN,false);
@@ -319,12 +319,25 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                     && device.type == com.electromagnetism.registry.ModDeviceTypes.AC_MOTOR_TERMINALS.get()
                     && infrastructure.level.getBlockEntity(device.pos) instanceof AcMotorBlockEntity motor)
                 NativeInductionMotor.deliver(device, motor, live, historical, readings);
-            if(device instanceof com.george_vi.electroenergetics.content.electric_motor.ElectricMotorDevice
+            if(observations.accepted().end() > observations.accepted().start()
+                    && device instanceof com.george_vi.electroenergetics.content.electric_motor.ElectricMotorDevice
                     && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor
                     && SimulationCoordinator.currentMechanicalBranch(live,historical,branchId(device,"main"))) {
-                var shaft=readings.get(branchId(device,"main"));var copper=readings.get(branchId(device,"motor/copper"));var flux=readings.get(branchId(device,"motor/flux"));
-                if(shaft==null || copper==null || flux==null || shaft.torqueNewtonMetres().isEmpty())motor.electromagnetism$motor(0,0,0,false);
-                else motor.electromagnetism$motor(shaft.torqueNewtonMetres().getAsDouble(),shaft.meanVoltage()+copper.meanVoltage()+flux.meanVoltage(),shaft.activePower()+copper.activePower()+flux.activePower(),true);
+                var driveId = branchId(device,"motor/drive");
+                if (!SimulationCoordinator.currentMechanicalBranch(live,historical,driveId)) continue;
+                var drive = readings.get(driveId);
+                var exchange = ShaftExchange.from(historical, List.of(branchId(device,"main")), readings);
+                var input = readings.get(branchId(device,"motor/input"));
+                if (drive == null || exchange.isEmpty() || input == null) {
+                    motor.electromagnetism$motor(0,0,0,0,false);
+                } else {
+                    var shaft = exchange.get();
+                    CircuitMetrics.of(infrastructure.level).shaft(shaft);
+                    var k = ModConfigs.server().nativeMotorTorqueConstant.getF();
+                    var ohms = ModConfigs.server().nativeMotorWindingOhms.getF();
+                    double available = NativeLinearBridge.dcTorqueCapacity(drive.meanVoltage(), shaft.radiansPerSecond(), k, ohms);
+                    motor.electromagnetism$motor(shaft.torqueNewtonMetres(), available, drive.meanVoltage(), input.activePower(), true);
+                }
             }
             if(device instanceof com.george_vi.electroenergetics.content.accumulator.AccumulatorDevice accumulator
                     && infrastructure.level.getBlockEntity(device.pos) instanceof NativeCellDisplay display) {
@@ -336,7 +349,8 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                 }
             }
         }
-        alternators.apply(infrastructure,historical,live,readings);
+        if (observations.accepted().end() > observations.accepted().start())
+            alternators.apply(infrastructure,historical,live,readings);
         var mechanicalReadings=new HashMap<UUID,Reading>();observations.readings().stream().filter(r -> r.source()==ReadingSource.BRANCH).forEach(r->mechanicalReadings.put(r.branch(),r));
         mechanicalReadings.entrySet().removeIf(e->e.getValue().torqueNewtonMetres().isPresent() && !SimulationCoordinator.currentMechanicalBranch(live,historical,e.getKey()));
         trains.apply(infrastructure,mechanicalReadings,observations.accepted());

@@ -27,7 +27,6 @@ thread_local! {
 
 /// Forward-oriented junction voltages use global Newton coordinates. A missing node is ground.
 pub(super) struct Junction {
-    kind: &'static str,
     anode: Option<usize>,
     cathode: Option<usize>,
     thermal_volts: f64,
@@ -37,21 +36,21 @@ pub(super) struct Junction {
 impl Junction {
     pub(super) fn collect(branch: &DcBranch, map: &[Option<usize>], out: &mut Vec<Self>) {
         use crate::model::{element::Element, rectifier::Rectifier};
-        let mut add = |kind, a: usize, c: usize, reverse: bool, vt: f64, saturation: f64| {
+        let mut add = |a: usize, c: usize, reverse: bool, vt: f64, saturation: f64| {
             let (anode, cathode) = if reverse { (map[c], map[a]) } else { (map[a], map[c]) };
             let critical_volts = vt * (vt.ln() - saturation.ln() - std::f64::consts::LN_2 / 2.0);
-            out.push(Self { kind, anode, cathode, thermal_volts: vt, critical_volts });
+            out.push(Self { anode, cathode, thermal_volts: vt, critical_volts });
         };
         match &branch.element {
             Element::Diode { saturation_amperes, thermal_volts, .. } =>
-                add("diode", 0, 1, false, *thermal_volts, *saturation_amperes),
+                add(0, 1, false, *thermal_volts, *saturation_amperes),
             Element::Rectifier(_) =>
-                add("rectifier", 0, 1, false, Rectifier::FORWARD_THERMAL_VOLTS, Rectifier::FORWARD_SATURATION_AMPERES),
+                add(0, 1, false, Rectifier::FORWARD_THERMAL_VOLTS, Rectifier::FORWARD_SATURATION_AMPERES),
             Element::Bipolar(m) => {
-                add("bipolar", 3, 1, m.pnp, m.thermal_volts, m.saturation_amperes);
-                add("bipolar", 3, 0, m.pnp, m.thermal_volts, m.saturation_amperes);
+                add(3, 1, m.pnp, m.thermal_volts, m.saturation_amperes);
+                add(3, 0, m.pnp, m.thermal_volts, m.saturation_amperes);
             }
-            Element::Mosfet(m) => add("mosfet", 1, 0, m.p_channel, m.thermal_volts, m.saturation_amperes),
+            Element::Mosfet(m) => add(1, 0, m.p_channel, m.thermal_volts, m.saturation_amperes),
             _ => {}
         }
     }
@@ -84,6 +83,7 @@ pub(crate) struct StepPlan {
 
 #[derive(Default)]
 struct BranchRows {
+    active: Vec<usize>,
     linear: Vec<usize>,
     nonlinear: Vec<usize>,
     changing: Vec<usize>,
@@ -101,6 +101,7 @@ impl BranchRows {
         let mut rows = Self::default();
         for (i, branch) in branches.iter().enumerate() {
             if layout.mappings[i].is_empty() { continue; }
+            rows.active.push(i);
             if nonlinear_row(branch, &layout.mappings[i]) {
                 rows.nonlinear.push(i);
                 let map = &layout.mappings[i];
@@ -170,6 +171,7 @@ impl StepPlan {
     }
 }
 
+#[derive(Clone, PartialEq)]
 pub(crate) struct InitialVoltageRow {
     pub row: usize,
     pub coefficients: Vec<(usize, f64)>,
@@ -230,7 +232,7 @@ pub(crate) fn solve_compiled(
     time: f64,
     initial: Option<&DcOperatingPoint>,
     layout: &Layout,
-    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, Diagnostic>,
+    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, Diagnostic> + Sync,
 ) -> Result<DcOperatingPoint, Diagnostic> {
     super::cooperative::complete(solve_compiled_async(branches, time, initial, layout, &[], None, |branch, values| {
         evaluate(branch, values).map_err(Into::into)
@@ -244,7 +246,7 @@ pub(super) async fn solve_compiled_async(
     layout: &Layout,
     initial_voltage_rows: &[InitialVoltageRow],
     step: Option<(&StepPlan, f64)>,
-    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, super::SolveError>,
+    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, super::SolveError> + Sync,
 ) -> Result<DcOperatingPoint, super::SolveError> {
     let n = layout.size;
     let mut x = vec![0.0; n];
@@ -275,7 +277,7 @@ pub(super) async fn solve_compiled_async(
             return dc::point(branches, time, layout, &values).await.map_err(Into::into);
         }
     }
-    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, true, |i, values| evaluate(&branches[i], values).map(NewtonRows::Element)).await?;
+    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, |i, values| evaluate(&branches[i], values).map(NewtonRows::Element)).await?;
     dc::point(branches, time, layout, &x).await.map_err(Into::into)
 }
 
@@ -324,10 +326,30 @@ fn current_sum_error(previous: f64, contribution: f64, sum: f64) -> f64 {
     }
 }
 
+async fn evaluate_batch(
+    indices: &[usize],
+    layout: &Coordinates,
+    x: &[f64],
+    evaluate: &(impl Fn(usize, &[f64]) -> Result<NewtonRows, super::SolveError> + Sync),
+) -> Result<Vec<Result<NewtonRows, super::SolveError>>, super::SolveError> {
+    let mut rows = Vec::with_capacity(indices.len());
+    let mut local = Vec::new();
+    for &i in indices {
+        super::cooperative::checkpoint().await;
+        local.clear();
+        local.extend(layout.local_values(i, x));
+        let result = evaluate(i, &local);
+        let failed = result.is_err();
+        rows.push(result);
+        if failed { break; }
+    }
+    Ok(rows)
+}
+
 async fn iterate(
     branches: &[DcBranch], layout: &Coordinates, initial_voltage_rows: &[InitialVoltageRow],
-    step: Option<(&StepPlan, f64)>, mut x: Vec<f64>, full_coordinates: bool,
-    evaluate: impl Fn(usize, &[f64]) -> Result<NewtonRows, super::SolveError>,
+    step: Option<(&StepPlan, f64)>, mut x: Vec<f64>,
+    evaluate: impl Fn(usize, &[f64]) -> Result<NewtonRows, super::SolveError> + Sync,
 ) -> Result<(Vec<f64>, Vec<f64>), super::SolveError> {
     let n = layout.size;
     // At fixed time and step size, linear rows stay affine within a nonlinear domain. Cache
@@ -357,7 +379,7 @@ async fn iterate(
         generic = BranchRows::compile(branches, layout, initial_voltage_rows);
         &generic
     };
-    let BranchRows { linear, nonlinear, junctions, changing } = rows;
+    let BranchRows { active, linear, nonlinear, junctions, changing } = rows;
     let mut base_scales = vec![AMP_TOL; n];
     let mut local = Vec::new();
     for &i in linear {
@@ -465,15 +487,33 @@ async fn iterate(
             }
         }
         current_roundoff.fill(0.0);
-        let count = if direct { branches.len() } else { nonlinear.len() };
-        for index in 0..count {
-            let i = if direct { index } else { nonlinear[index] };
-            if layout.mappings[i].is_empty() { continue; }
+        let indices = if direct { active } else { nonlinear };
+        // Bound speculative work and live element Jacobians. Keep small assemblies streaming.
+        const MIN_BATCH: usize = 64;
+        const MAX_BATCH: usize = 128;
+        let mut pending = std::collections::VecDeque::new();
+        for (index, &i) in indices.iter().enumerate() {
             let b = &branches[i];
             super::cooperative::checkpoint().await;
-            local.clear();
-            local.extend(layout.local_values(i, x));
-            let evaluated = evaluate(i, &local)?;
+            let remaining = indices.len() - index;
+            if pending.is_empty() && remaining >= MIN_BATCH && super::cooperative::helper_available() {
+                let size = remaining.min(MAX_BATCH);
+                let (left, right) = indices[index..index + size].split_at(size / 2);
+                super::progress::newton_element_batch();
+                let (first, second) = super::cooperative::poll_pair(
+                    evaluate_batch(left, layout, x, &evaluate), evaluate_batch(right, layout, x, &evaluate),
+                ).await?;
+                pending.extend(first);
+                pending.extend(second);
+            }
+            // Report evaluation and stamping failures in serial branch order.
+            let evaluated = if let Some(row) = pending.pop_front() {
+                row?
+            } else {
+                local.clear();
+                local.extend(layout.local_values(i, x));
+                evaluate(i, &local)?
+            };
             let (local_residual, local_jacobian, local_units) = evaluated.equations();
             let nonlinear_branch = nonlinear_row(b, &layout.mappings[i]);
             for (lr, row) in layout.mappings[i].iter().enumerate() {
@@ -562,8 +602,7 @@ async fn iterate(
     let mut rhs = Vec::with_capacity(n);
     assemble(&x, &mut system, direct, None).await?;
     for _ in 0..ITERATIONS {
-        if full_coordinates { super::replay_profile::full_newton_iteration(); }
-        let _iteration = super::progress::newton_iteration();
+        super::progress::newton_iteration();
         let mut residual_norm = norm(&system.0, &system.2);
         if !direct && residual_norm <= 1.0 {
             // Before accepting a candidate, check the residual and undamped correction on the
@@ -654,17 +693,13 @@ async fn iterate(
         }
         if chord { reuse_count += 1; }
         let mut alpha = 1.0_f64;
-        let mut damping_device = "unlimited";
         for junction in junctions {
             super::cooperative::checkpoint().await;
             let bound = junction.damping(&x, &correction);
-            if bound < alpha { alpha = bound; damping_device = junction.kind; }
+            alpha = alpha.min(bound);
         }
         let mut accepted = false;
-        let mut attempts = 0;
-        let mut halvings = 0;
         for _ in 0..BACKTRACKS {
-            attempts += 1;
             super::progress::backtrack();
             trial.clear();
             trial.extend(x.iter().zip(&correction).map(|(v, d)| v + alpha * d));
@@ -675,22 +710,18 @@ async fn iterate(
                     Err(error) => {
                         if chord && error.retryable() { break; }
                         if !error.retryable() { return Err(error); }
-                        halvings += 1;
                         alpha *= 0.5;
                         continue;
                     }
                 };
                 if chord && merit > 0.5 * residual_norm { break; }
                 if search.accepts(merit) {
-                    super::replay_profile::newton_damping(alpha);
                     accepted = true;
                     break;
                 }
             }
-            halvings += 1;
             alpha *= 0.5;
         }
-        super::replay_profile::line_search(damping_device, attempts, halvings);
         if alpha < 1.0 || (chord && !accepted) { cached = None; }
         if !accepted && chord { continue; }
         if !accepted {

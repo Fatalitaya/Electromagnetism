@@ -20,11 +20,20 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
     protected NativeMotorBoundaryMixin(BlockEntityType<?> type,BlockPos pos,BlockState state){super(type,pos,state);}
     @Shadow protected KineticUnlockableScrollValueBehaviour generatedSpeed;
     @Unique private boolean electromagnetism$available;
-    @Unique private double electromagnetism$torque,electromagnetism$volts,electromagnetism$watts;
+    @Unique private double electromagnetism$availableTorque,electromagnetism$torque,electromagnetism$volts,electromagnetism$watts;
     @Override public float electromagnetism$shaftSpeedRpm(){return isOverStressed()?0:getSpeed();}
-    @Override public void electromagnetism$motor(double torque,double volts,double watts,boolean available){
+    @Override public double electromagnetism$driveGain() {
+        if (!electromagnetism$available || electromagnetism$volts == 0 || getSpeed() == 0 || capacity <= 0) return 1;
+        double backEmf = ModConfigs.server().nativeMotorTorqueConstant.getF() * getSpeed() * (Math.PI / 30);
+        double idleGain = backEmf / electromagnetism$volts;
+        // Full drive for plugging or regeneration. In the motoring quadrant,
+        // apply back EMF plus the requested share of the available resistive drop.
+        if (idleGain < 0 || idleGain >= 1) return 1;
+        return idleGain + (1 - idleGain) * Math.clamp((double) stress / capacity, 0, 1);
+    }
+    @Override public void electromagnetism$motor(double torque,double availableTorque,double volts,double watts,boolean available){
+        electromagnetism$availableTorque=availableTorque;
         electromagnetism$torque=torque;electromagnetism$volts=volts;electromagnetism$watts=watts;electromagnetism$available=available;
-        if(available)com.electromagnetism.integration.cee.world.CircuitMetrics.of(level).torque(torque);
         reActivateSource=true;sendData();
     }
     @Inject(method="tick()V",at=@At("HEAD"),cancellable=true)
@@ -34,8 +43,7 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
         float rpm=0;
         // An open spinning winding still has back EMF. It can only drive Create while
         // accepting electrical power and developing torque in the requested direction.
-        if(electromagnetism$available && electromagnetism$watts > 1e-9
-                && electromagnetism$torque * Math.signum(electromagnetism$volts) > 0 && generatedSpeed!=null) {
+        if(electromagnetism$available && electromagnetism$watts > 1e-9 && electromagnetism$availableTorque > 0 && generatedSpeed!=null) {
             double free=electromagnetism$volts/ModConfigs.server().nativeMotorTorqueConstant.getF()*60/(2*Math.PI);
             // Leave up to 1/16 rpm below ideal no-load speed for motoring current.
             double driveLimit = Math.max(0, Math.abs(free) - Math.min(1.0 / 16, Math.abs(free) * 0.01));
@@ -45,8 +53,8 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
     }
     @Inject(method="calculateAddedStressCapacity",at=@At("HEAD"),cancellable=true)
     private void electromagnetism$capacity(CallbackInfoReturnable<Float> cir){
-        double sign=Math.signum(getSpeed()==0?electromagnetism$volts:getSpeed());
-        float capacity=electromagnetism$available?(float)Math.max(0,electromagnetism$torque*sign/ModConfigs.server().nativeTorquePerBaseStress.getF()):0;
+        float capacity=electromagnetism$available && electromagnetism$watts > 1e-9
+                ? (float)(electromagnetism$availableTorque/ModConfigs.server().nativeTorquePerBaseStress.getF()) : 0;
         lastCapacityProvided=capacity;cir.setReturnValue(capacity);
     }
     @Inject(method="addToGoggleTooltip",at=@At("HEAD"),cancellable=true)
@@ -64,7 +72,7 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
         return Math.max(0,electromagnetism$watts);
     }
     @Inject(method="write",at=@At("TAIL"))
-    private void electromagnetism$write(CompoundTag tag,HolderLookup.Provider registry,boolean packet,CallbackInfo ci){if(packet){tag.putBoolean("NativeAvailable",electromagnetism$available);tag.putDouble("NativeTorque",electromagnetism$torque);tag.putDouble("NativeVolts",electromagnetism$volts);tag.putDouble("NativeWatts",electromagnetism$watts);}}
+    private void electromagnetism$write(CompoundTag tag,HolderLookup.Provider registry,boolean packet,CallbackInfo ci){if(packet){tag.putBoolean("NativeAvailable",electromagnetism$available);tag.putDouble("NativeTorqueCapacity",electromagnetism$availableTorque);tag.putDouble("NativeTorque",electromagnetism$torque);tag.putDouble("NativeVolts",electromagnetism$volts);tag.putDouble("NativeWatts",electromagnetism$watts);}}
     @Inject(method="read",at=@At("TAIL"))
-    private void electromagnetism$read(CompoundTag tag,HolderLookup.Provider registry,boolean packet,CallbackInfo ci){if(packet){electromagnetism$available=tag.getBoolean("NativeAvailable");electromagnetism$torque=tag.getDouble("NativeTorque");electromagnetism$volts=tag.getDouble("NativeVolts");electromagnetism$watts=tag.getDouble("NativeWatts");}}
+    private void electromagnetism$read(CompoundTag tag,HolderLookup.Provider registry,boolean packet,CallbackInfo ci){if(packet){electromagnetism$available=tag.getBoolean("NativeAvailable");electromagnetism$availableTorque=tag.getDouble("NativeTorqueCapacity");electromagnetism$torque=tag.getDouble("NativeTorque");electromagnetism$volts=tag.getDouble("NativeVolts");electromagnetism$watts=tag.getDouble("NativeWatts");}}
 }

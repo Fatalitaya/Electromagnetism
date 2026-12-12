@@ -4,6 +4,8 @@ import com.electromagnetism.config.ModConfigs;
 import com.electromagnetism.content.electromechanics.AcMotorBlockEntity;
 import com.electromagnetism.registry.ModBlocks;
 import com.electromagnetism.simulation.SimulationCoordinator;
+import com.electromagnetism.simulation.ShaftExchange;
+import com.electromagnetism.simulation.NativeLinearBridge;
 import com.electromagnetism.simulation.SimulationProtocol.*;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.InWorldNode;
@@ -16,7 +18,7 @@ import static com.electromagnetism.integration.cee.BranchIds.branchId;
 /** One pole pair, shorted rotor windings, all currents referred to the stationary stator axes. */
 public final class NativeInductionMotor {
     private static final double RUN_CAPACITANCE_FARADS = 0.0047;
-    private static final double CORE_LOSS_OHMS = 10_000;
+    static final double CORE_LOSS_OHMS = 10_000;
     private static final double COUPLING_FACTOR = 0.9;
     private static final double OPERATING_SLIP = 0.1;
     private final NativeCaptureContext context;
@@ -87,10 +89,11 @@ public final class NativeInductionMotor {
                 from = next;
             }
         }
+        double rotorOhms = motor.rotorResistance(resistance, inductance, mutual, RUN_CAPACITANCE_FARADS);
         for (int i = 0; i < axes; i++) {
             context.branches().add(new Branch(branchId(device, "windings/" + i), stator[i], common, "coupled_windings",
                     Map.of("primaryHenries", inductance, "secondaryHenries", inductance, "mutualHenries", mutual,
-                            "primaryOhms", 0.0, "secondaryOhms", resistance), List.of(rotor[i], common)));
+                            "primaryOhms", 0.0, "secondaryOhms", rotorOhms), List.of(rotor[i], common)));
         }
         context.descriptors().add(new DeviceInput(id, "ports", nodes, Map.of()));
     }
@@ -113,23 +116,23 @@ public final class NativeInductionMotor {
     public static void deliver(SimulatedDevice device, AcMotorBlockEntity motor, SimulationCoordinator.Frame live,
                         SimulationCoordinator.Frame historical, Map<UUID, Reading> readings) {
         int axes = motor.getBlockState().is(ModBlocks.THREE_PHASE_MOTOR.get()) ? 3 : 2;
-        double torque = 0;
+        var phases = new ArrayList<UUID>();
         // The rotor self-flux contributions cancel (i dot J i = 0).
         for (int i = 0; i < axes; i++) {
             for (int offset = 1; offset < axes; offset++) {
                 var branch = branchId(device, "mutual/" + i + "/" + ((i + offset) % axes));
-                var reading = readings.get(branch);
                 if (!SimulationCoordinator.currentMechanicalBranch(live, historical, branch)) return;
-                if (reading == null || reading.torqueNewtonMetres().isEmpty()) {
-                    motor.stopElectricalDrive();
-                    return;
-                }
-                torque += reading.torqueNewtonMetres().getAsDouble();
+                phases.add(branch);
             }
         }
-        var phase = new double[axes == 3 ? 3 : 1];
+        var exchange = ShaftExchange.from(historical, phases, readings);
+        if (exchange.isEmpty()) { motor.stopElectricalDrive(); return; }
+        int supplyAxes = axes == 3 ? 3 : 1;
+        var supplyPhasors = new double[2 * supplyAxes];
+        var windingId = branchId(device, "windings/0");
+        if (!SimulationCoordinator.currentMechanicalBranch(live, historical, windingId)) return;
         double hz = 0;
-        for (int i = 0; i < phase.length; i++) {
+        for (int i = 0; i < supplyAxes; i++) {
             var supply = readings.get(branchId(device, "supply/" + i));
             if (supply == null || supply.rmsVoltage() < 1e-5 || supply.phase().isEmpty() || supply.frequency().isEmpty()) {
                 motor.stopElectricalDrive();
@@ -141,12 +144,22 @@ public final class NativeInductionMotor {
                 motor.stopElectricalDrive();
                 return;
             }
-            phase[i] = supply.phase().getAsDouble();
+            double angle = supply.phase().getAsDouble();
+            double advance = 2 * Math.PI * frequency * (supply.windowEnd() - supply.windowStart());
+            if (!(advance > 0)) { motor.stopElectricalDrive(); return; }
+            // The native reading covers this tick, which can be a small part of a period.
+            // Convert its squared-voltage integral to the RMS amplitude of the supply phasor.
+            double scale = 1 - Math.cos(2 * angle + advance) * (Math.sin(advance) / advance);
+            if (scale <= 1e-10) { motor.stopElectricalDrive(); return; }
+            supplyPhasors[2 * i] = supply.rmsVoltage() / Math.sqrt(scale);
+            supplyPhasors[2 * i + 1] = angle;
         }
         // The single-phase capacitor permanently advances the auxiliary axis.
         double rotation = -1;
-        if (axes == 3)
-            rotation = Math.sin(phase[0] - phase[1]) + Math.sin(phase[1] - phase[2]) + Math.sin(phase[2] - phase[0]);
+        if (axes == 3) {
+            double a = supplyPhasors[1], b = supplyPhasors[3], c = supplyPhasors[5];
+            rotation = Math.sin(a - b) + Math.sin(b - c) + Math.sin(c - a);
+        }
         if (Math.abs(rotation) < 0.01) {
             motor.stopElectricalDrive();
             return;
@@ -155,6 +168,14 @@ public final class NativeInductionMotor {
         // operating point; the actual shaft speed is fed back to every native speed EMF.
         double limit = com.simibubi.create.infrastructure.config.AllConfigs.server().kinetics.maxRotationSpeed.get();
         double rpm = Math.min(limit, hz * 60 * (1 - OPERATING_SLIP));
-        motor.acceptElectricalDrive(Math.copySign(Math.rint(rpm * 16) / 16, rotation), torque);
+        var winding = historical.branches().stream().filter(b -> b.id().equals(windingId)).findFirst().orElseThrow();
+        var parameters = winding.parameters();
+        var shaft = exchange.get();
+        double available = NativeLinearBridge.inductionTorqueCapacity(supplyPhasors, hz, shaft.radiansPerSecond(),
+                ModConfigs.server().nativeMotorWindingOhms.getF(), parameters.get("primaryHenries"), parameters.get("mutualHenries"),
+                RUN_CAPACITANCE_FARADS);
+        motor.acceptSupply(supplyPhasors, hz);
+        motor.acceptElectricalDrive(Math.copySign(Math.rint(rpm * 16) / 16, rotation),
+                shaft, available);
     }
 }

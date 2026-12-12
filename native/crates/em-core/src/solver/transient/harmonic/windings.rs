@@ -7,11 +7,13 @@ impl Plan {
     }
 
     pub(super) fn winding_blocker(&self, c: &TransientCircuit) -> Option<&'static str> {
-        if radau::reference_replay() { return Some("reference-replay"); }
         if !c.accepted.sampler.channels.is_empty() { return Some("sampled-winding"); }
         if !self.reference.linear_electrical_storage { return Some("nonlinear-winding-network"); }
         if c.accepted.time_seconds < *self.retry_after.lock().unwrap() { return Some("winding-retry-delay"); }
-        if !c.linear_plan.get().and_then(Option::as_ref).is_some_and(|p| p.supports_winding_forcing()) {
+        let Some(plan) = c.linear_plan.get().and_then(Option::as_ref) else {
+            return Some("no-winding-forcing-plan");
+        };
+        if !plan.supports_winding_forcing() && !c.cold_winding_window() {
             return Some("no-winding-forcing-plan");
         }
         None
@@ -41,6 +43,9 @@ impl Plan {
             .zip(&self.reference.waves)
             .zip(&c.accepted.operating_point.branches)
             .all(|((branch, wave), p)| {
+                if matches!(branch.element, Element::Inductor { .. }) {
+                    return wave.local[2].matches_at(p.current, phase);
+                }
                 let Element::Windings(m) = branch.element else {
                     return true;
                 };
@@ -65,7 +70,9 @@ impl Plan {
             return Ok(None);
         }
         let period_step = h / count as f64;
-        if !near_periodic {
+        let winding_forcing = c.linear_plan.get().and_then(Option::as_ref)
+            .is_some_and(|plan| plan.supports_winding_forcing());
+        if !near_periodic && winding_forcing {
             // Resolve the steepest part at the initial boundary with dyadic
             // intervals. Grow by four in the tail before the regular grid.
             // Each refinement subdivides both the boundary layer and the tail.
@@ -74,6 +81,9 @@ impl Plan {
             }
         }
         knots.extend((1..=count).map(|j| h * j as f64 / count as f64));
+        // The general linear descriptor uses ordinary Radau stages. Only the
+        // winding-specific descriptor can lift a phase-corrected forcing term.
+        let forced = near_periodic && winding_forcing;
         let trajectory = async |substeps: usize| -> Result<Option<AcceptedState>, SolveError> {
             let mut state = c.accepted.clone();
             for interval in knots.windows(2) {
@@ -88,11 +98,11 @@ impl Plan {
                         return Ok(None);
                     }
                     let Some((mut next, first_watts)) =
-                        c.winding_substep(&state, t, near_periodic).await?
+                        c.winding_substep(&state, t, forced).await?
                     else {
                         return Ok(None);
                     };
-                    self.correct_work_split(c, &state, &mut next, &first_watts, near_periodic)?;
+                    self.correct_work_split(c, &state, &mut next, &first_watts, forced)?;
                     state = next;
                 }
             }

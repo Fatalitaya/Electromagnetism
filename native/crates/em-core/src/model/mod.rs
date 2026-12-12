@@ -5,6 +5,7 @@ use em_protocol::contract::Diagnostic;
 
 pub mod bipolar;
 pub mod element;
+pub mod motor;
 mod parameters;
 mod storage;
 pub mod mosfet;

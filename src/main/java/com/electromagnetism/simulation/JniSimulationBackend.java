@@ -167,7 +167,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         w.integer(inputs.inputs().size());
         for(var value:inputs.inputs()) {
             w.uuid(value.branch()).uuid(value.owner().instance()).longInteger(value.owner().generation());
-            if(value.radiansPerSecond()!=null)w.integer(1).number(value.radiansPerSecond());
+            if(value.kind()!=null)w.integer(value.kind().wireTag).number(value.value());
             else {w.integer(0);if(!tick)w.number(value.audioStart());for(double sample:value.samples())w.number(sample);}
         }
         return w;

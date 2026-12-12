@@ -10,6 +10,25 @@ use crate::solver::{
 use std::sync::{Arc, Mutex};
 
 mod windings;
+mod parallel;
+pub(super) mod tr_bdf2;
+
+/// Original Jacobian entries of Gx + Qx' = b in the selected circuit coordinates.
+/// Callers project special series and winding equations before visiting their stamps.
+pub(super) fn descriptor_entries<'a>(
+    coordinates: &'a crate::topology::Coordinates,
+    branch: usize,
+    evaluation: &'a crate::model::Evaluation,
+) -> impl Iterator<Item = (usize, usize, f64, f64)> + 'a {
+    coordinates.assembly[branch].iter().flat_map(move |row| {
+        row.derivatives.iter().filter_map(move |derivative| {
+            let g = evaluation.residual_jacobian[derivative.local];
+            let q = evaluation.charge_jacobian[derivative.local];
+            (g != 0.0 || q != 0.0).then_some((row.global, derivative.column, g, q))
+        })
+    })
+}
+
 
 const BUTCHER: [[f64; 2]; 2] = [[5.0 / 12.0, -1.0 / 12.0], [0.75, 0.25]];
 
@@ -50,15 +69,18 @@ fn compile_stages(size: usize, stamps: Vec<(usize, usize, f64, f64)>,
 }
 
 pub(crate) struct Plan {
+    pub(super) relay_mode: bool,
     stage_terms: Vec<StageTerm>,
     static_terms: Vec<(usize, usize, f64)>,
     storage_terms: Vec<(usize, usize, f64)>,
     size: usize,
+    parallel: Option<parallel::ParallelStorage>,
     symbolic: Symbolic,
     winding_equations: Option<windings::Equations>,
     source_rows: Vec<(usize, usize, f64)>,
     segment_currents: Vec<Option<usize>>,
     windows: Mutex<Vec<(u64, Arc<PreparedMatrix>)>>,
+    tr_bdf2: Option<tr_bdf2::Factors>,
 }
 
 impl TransientCircuit {
@@ -73,6 +95,13 @@ impl TransientCircuit {
         let shunts = ports.filter(|_| winding_network).map_or(&[][..], |p| p.shunts.as_slice());
         let size = coordinates.size + shunts.len();
         let max_size = if winding_network { crate::solver::sparse::BITSET_MAX_ROWS / 2 } else { 128 };
+        // A relay has a linear contact law between acknowledged events. Its
+        // active bit is part of the existing numerical plan key. Localization
+        // and the storage transfer on acknowledgement use the ordinary path.
+        static RELAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let relay_mode = !winding_network
+            && *RELAYS.get_or_init(|| std::env::var("EM_COMPILED_RELAY").as_deref() == Ok("1"))
+            && self.branches.iter().any(|b| matches!(b.element, Element::Relay { .. }));
         let supported = size <= max_size
             && self.branches.iter().all(|b| {
                 matches!(
@@ -84,8 +113,10 @@ impl TransientCircuit {
                         | Element::Capacitor { .. }
                         | Element::Inductor { .. }
                         | Element::Windings(_)
+                        | Element::IdealTransformer { .. }
                         | Element::Meter { .. }
-                ) || (ports.is_some() && matches!(b.element, Element::ThermalResistor(m) if m.coefficient_per_kelvin == 0.0))
+                ) || (relay_mode && matches!(b.element, Element::Relay { .. }))
+                    || (ports.is_some() && matches!(b.element, Element::ThermalResistor(m) if m.coefficient_per_kelvin == 0.0))
             })
             && self.branches.iter().any(|b| {
                 matches!(
@@ -103,6 +134,7 @@ impl TransientCircuit {
                 let mut segment_currents = vec![None; self.branches.len()];
                 let mut inverse_farads = Vec::new();
                 let mut stamps = Vec::new();
+                let parallel = parallel::ParallelStorage::compile(self, coordinates);
                 for (i, (b, map)) in self.branches.iter().zip(&coordinates.mappings).enumerate() {
                     checkpoint().await;
                     if map.is_empty() {
@@ -140,10 +172,13 @@ impl TransientCircuit {
                     }
                     if let Element::Resistor { ohms } = b.element && map[2].is_none() {
                         if !winding_network {
+                            let siemens = ports.and_then(|p| p.parallel_conductance(i, &self.branches))
+                                .unwrap_or_else(|| ohms.recip());
+                            if !siemens.is_finite() { return Ok(None); }
                             for (r, row_sign) in map[..2].iter().zip([1.0, -1.0]) {
                                 for (c, col_sign) in map[..2].iter().zip([1.0, -1.0]) {
                                     if let (Some(r), Some(c)) = (r, c) {
-                                        stamps.push((*r, *c, row_sign * col_sign / ohms, 0.0));
+                                        stamps.push((*r, *c, row_sign * col_sign * siemens, 0.0));
                                     }
                                 }
                             }
@@ -161,7 +196,11 @@ impl TransientCircuit {
                         stamps.push((current, current, -ohms, 0.0));
                         continue;
                     }
-                    let mut e = b.element.evaluate(&vec![0.0; map.len()], 0.0)?;
+                    let element = if let Some(groups) = &parallel {
+                        let Some(element) = groups.stamp_element(i, &b.element) else { continue };
+                        element
+                    } else { &b.element };
+                    let mut e = element.evaluate(&vec![0.0; map.len()], 0.0)?;
                     if let Some(p) = ports {
                         p.project(i, &mut e);
                     }
@@ -169,22 +208,18 @@ impl TransientCircuit {
                         | Element::AcShaft { .. } | Element::ShaftBoundary { .. }) && let Some(row)=map[2] {
                         source_rows.push((row,i,1.0));
                     }
-                    for row in &coordinates.assembly[i] {
-                        for d in &row.derivatives {
-                            let col = d.column;
-                            let (g, q) = (e.residual_jacobian[d.local], e.charge_jacobian[d.local]);
-                            if g != 0.0 || q != 0.0 {
-                                stamps.push((row.global, col, g, q));
-                            }
-                        }
-                    }
+                    stamps.extend(descriptor_entries(coordinates, i, &e));
                 }
                 let static_terms = stamps.iter().filter(|term| term.2 != 0.0)
                     .map(|&(row, col, g, _)| (row, col, g)).collect();
                 let storage_terms = stamps.iter().filter(|term| term.3 != 0.0)
                     .map(|&(row, col, _, q)| (row, col, q)).collect();
-                let stage_terms = compile_stages(size, stamps, inverse_farads);
-                let mut pattern = Matrix::new(2 * size)?;
+                let factor_size = parallel.as_ref().map_or(size, |groups| {
+                    groups.pack_terms(&mut stamps, &mut inverse_farads);
+                    groups.size()
+                });
+                let stage_terms = compile_stages(factor_size, stamps, inverse_farads);
+                let mut pattern = Matrix::new(2 * factor_size)?;
                 for slot in stage_terms.chunk_by(|a, b| a.row == b.row && a.col == b.col) {
                     pattern.append(slot[0].row, slot[0].col, 1.0)?;
                 }
@@ -194,10 +229,13 @@ impl TransientCircuit {
                 CACHE.publish(
                     key,
                     Plan {
+                        relay_mode,
                         storage_terms,
                         static_terms,
                         stage_terms,
+                        tr_bdf2: tr_bdf2::Factors::compile(self),
                         size,
+                        parallel,
                         symbolic: pattern.analyze()?,
                         winding_equations,
                         source_rows,
@@ -216,6 +254,7 @@ impl TransientCircuit {
 
 impl Plan {
     pub(super) fn supports_winding_forcing(&self) -> bool { self.winding_equations.is_some() }
+    pub(super) fn has_parallel_storage(&self) -> bool { self.parallel.is_some() }
 
     async fn transition(&self, h: f64) -> Result<Arc<PreparedMatrix>, SolveError> {
         let key = h.to_bits();
@@ -228,7 +267,7 @@ impl Plan {
         if let Some(hit) = lookup(&self.windows.lock().unwrap()) {
             return Ok(hit);
         }
-        let n = self.size;
+        let n = self.parallel.as_ref().map_or(self.size, |groups| groups.size());
         let mut matrix = Matrix::new(2 * n)?;
         for slot in self.stage_terms.chunk_by(|a, b| a.row == b.row && a.col == b.col) {
             checkpoint().await;
@@ -326,6 +365,7 @@ impl Plan {
                 }
             }
         }
+        if let Some(groups) = &self.parallel { groups.initial(seed, &mut initial)?; }
         if self.supports_winding_forcing() {
             if let Some(ports) = ports {
                 for (j, &i) in ports.shunts.iter().enumerate() {
@@ -353,7 +393,10 @@ impl Plan {
             }
         }
         let transition = self.transition(h).await?;
-        let mut x = transition.solve(&rhs, &self.symbolic).await?;
+        let mut x = if let Some(groups) = &self.parallel {
+            let packed = transition.solve(&groups.pack_rhs(&rhs, n), &self.symbolic).await?;
+            groups.recover(&packed, seed, &initial)?
+        } else { transition.solve(&rhs, &self.symbolic).await? };
         let mut flux = Vec::new();
         if self.supports_winding_forcing() {
             flux.resize(c.branches.len(), [[0.0; 2]; 2]);
@@ -427,6 +470,9 @@ impl Plan {
                     };
                     volts / ohms
                 });
+            }
+            if !ports.parallel_balanced(&c.branches, &c.layout.mappings, &recovered) {
+                return Err(rejected("Parallel resistor recovery failed its branch or port equation").into());
             }
             full.extend(recovered);
         }

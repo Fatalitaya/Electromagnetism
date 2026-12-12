@@ -31,7 +31,6 @@ pub(super) async fn solve(
         }
     }
 
-    let mut fill = 0;
     for block in blocks {
         for (k, &col) in block.iter().enumerate() {
             checkpoint().await;
@@ -52,7 +51,6 @@ pub(super) async fn solve(
                 for &j in &block[k + 1..] {
                     let update = -factor * a[col][j];
                     if update == 0.0 { continue; }
-                    fill += usize::from(a[row][j] == 0.0);
                     a[row][j] += update;
                     if !a[row][j].is_finite() {
                         return Err(rejected("Non-finite sparse coefficient sum").into());
@@ -65,7 +63,6 @@ pub(super) async fn solve(
             }
         }
     }
-    progress::InitializationProfile::fill(fill);
     progress::factored(timing, n, reduced);
     let timing = progress::timer();
     let mut x = vec![0.0; n];

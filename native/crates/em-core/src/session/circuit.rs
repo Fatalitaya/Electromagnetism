@@ -96,14 +96,12 @@ type TrialFuture = Pin<Box<dyn Future<Output = (Result<Trial, SolveError>, GameS
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrialPurpose {
     Advance,
-    Ringing,
     ProtectionProbe,
     ProtectionValidation,
 }
 
 #[derive(Default)]
 struct TrialCursor {
-    ringing_fallback_until: Option<f64>,
     window_end: Option<f64>,
     errors: crate::solver::progress::ErrorHistory,
     restart_end: Option<f64>,
@@ -119,13 +117,11 @@ impl TrialCursor {
     ) -> Poll<Result<Trial, SolveError>> {
         let anchor = seed.unwrap_or_else(|| kernel.accepted()).time_seconds;
         if !self.pending.as_ref().is_some_and(|p| p.0 == anchor && p.1 == end && p.2 == purpose) {
-            crate::solver::replay_profile::begin_trial();
             let trial = kernel.trial_seed(seed);
             let mut policy = self.policy;
             let mut unit_policies = std::mem::take(&mut self.unit_policies);
             self.pending = Some((anchor, end, purpose, Box::pin(async move {
                 let result = match accuracy {
-                    Some(accuracy) if purpose == TrialPurpose::Ringing => trial.ringing_macro(end, accuracy).await,
                     _ if purpose == TrialPurpose::ProtectionProbe => trial.protection_probe(end).await,
                     Some(accuracy) if policy.backward_euler() => trial.backward_euler_trial(end, accuracy, true).await,
                     Some(accuracy) => trial.refined_trial(end, accuracy, world_tick, &mut policy, &mut unit_policies).await,
@@ -136,9 +132,6 @@ impl TrialCursor {
         }
         let (_, _, _, future) = self.pending.as_mut().expect("installed trial");
         // Check cancellation between short polls even when the caller's deadline is distant.
-        let poll_start = crate::solver::replay_profile::trial_poll_start();
-        let iteration_start = crate::solver::progress::trial_iteration_start();
-        let backward_euler = self.policy.backward_euler();
         let result = loop {
             let remaining = budget.map_or(Duration::MAX, |budget| budget.saturating_sub(started.elapsed()));
             if cancelled.load(Ordering::Acquire) || remaining.is_zero() {
@@ -154,113 +147,35 @@ impl TrialCursor {
                         } else if self.policy.backward_euler() { "backward Euler" } else { "adaptive trial" },
                             anchor, end, trial.as_ref());
                     }
-                    crate::solver::replay_profile::finish_trial(trial.as_ref().err());
                     self.policy = policy;
                     self.unit_policies = policies;
                     break Poll::Ready(trial);
                 }
             }
         };
-        if let Some(start) = poll_start {
-            crate::solver::replay_profile::record_trial_time(start, |p| match purpose {
-                TrialPurpose::Advance => &mut p.advance_trials,
-                TrialPurpose::ProtectionProbe => &mut p.probe_trials,
-                TrialPurpose::ProtectionValidation => &mut p.validation_trials,
-                TrialPurpose::Ringing => &mut p.ringing_trials,
-            });
-        }
-        if let Some(before) = iteration_start {
-            let kind = match purpose {
-                TrialPurpose::Ringing => "ringing macro",
-                TrialPurpose::Advance => "advance",
-                TrialPurpose::ProtectionProbe => "probe",
-                TrialPurpose::ProtectionValidation => "validation",
-            };
-            let method = if backward_euler { "backward Euler" } else { "adaptive trial" };
-            crate::solver::progress::record_trial_poll(before, anchor, end, kind, method, &result);
-        }
         if result.is_ready() || cancelled.load(Ordering::Acquire) { self.pending = None; }
         result
     }
 }
 
-#[derive(Default, Debug)]
-pub struct TickProfile {
-    pub slices: u64,
-    pub resumed_trials: u64,
-    pub harmonic_trials: u64,
-    pub game_stages: u64,
-    pub newton_iterations: u64,
-    pub backtracks: u64,
-    pub factor_hits: u64,
-    pub recovery_failures: u64,
-    pub factorizations: u64,
-    pub factor_updates: [u64; 6],
-    pub symbolic_rebuilds: u64,
-    pub reduced_factorizations: u64,
-    pub max_reduced_unknowns: usize,
-    pub max_unknowns: usize,
-    pub max_nonzeros: usize,
-    pub assembly_us: u128,
-    pub factor_us: u128,
-    pub substitution_us: u128,
-    pub localization_us: u128,
-}
-
 /// Solve against one immutable input and publish the finished prefix under the original request
 /// revision.
 pub struct TickContinuation {
-    pub profile: TickProfile,
     candidate: CircuitSession,
     request: Advance,
     work: em_protocol::contract::AdvanceWork,
 }
 
 impl TickContinuation {
-    pub fn new(mut candidate: CircuitSession, request: Advance) -> Self {
-        if crate::solver::transient::reference_replay() && let Some(accuracy) = candidate.accuracy {
-            // Full and half implicit steps can both skip a fast discharge after
-            // a boundary edit. Seed the first reference step from accepted
-            // charge/flux rates. Later steps follow the usual error controller.
-            let start = candidate.accepted().time_seconds;
-            let limit = candidate.kernel.storage_step_limit(accuracy, 1.0);
-            candidate.suggested_step = candidate.suggested_step.min(limit).max(start.next_up() - start);
-        }
-        Self { candidate, request, work: Default::default(), profile: Default::default() }
-    }
-
-    pub fn poll(&mut self, cancelled: &AtomicBool) -> Result<Option<Accepted>, Diagnostic> {
-        self.poll_for(cancelled, u64::MAX)
+    pub fn new(candidate: CircuitSession, request: Advance) -> Self {
+        Self { candidate, request, work: Default::default() }
     }
 
     pub fn poll_for(&mut self, cancelled: &AtomicBool, remaining_nanos: u64) -> Result<Option<Accepted>, Diagnostic> {
         let start = self.candidate.accepted().time_seconds;
         let base = self.candidate.revision;
         let slice = Advance { accepted_start: start, budget_nanos: self.request.budget_nanos.min(remaining_nanos), ..self.request };
-        let profile = &mut self.profile;
-        profile.slices += 1;
-        profile.resumed_trials += u64::from(self.candidate.trial.pending.is_some());
         let mut result = self.candidate.advance_request(slice, cancelled, true, start > self.request.accepted_start)?;
-        let counters = crate::solver::last_advance_profile();
-        profile.harmonic_trials += counters.harmonic_trials;
-        profile.game_stages += counters.game_stages;
-        profile.newton_iterations += counters.newton_iterations;
-        profile.backtracks += counters.backtracks;
-        profile.factor_hits += counters.factor_hits;
-        profile.recovery_failures += counters.recovery_failures;
-        profile.factorizations += counters.factorizations;
-        profile.symbolic_rebuilds += counters.symbolic_rebuilds;
-        profile.reduced_factorizations += counters.reduced_factorizations;
-        profile.max_reduced_unknowns = profile.max_reduced_unknowns.max(counters.max_reduced_unknowns);
-        for (total, count) in profile.factor_updates.iter_mut().zip(counters.factor_update_counts()) {
-            *total += count;
-        }
-        profile.max_unknowns = profile.max_unknowns.max(counters.max_unknowns);
-        profile.max_nonzeros = profile.max_nonzeros.max(counters.max_nonzeros);
-        profile.assembly_us += counters.assembly_us;
-        profile.factor_us += counters.factor_us;
-        profile.substitution_us += counters.substitution_us;
-        profile.localization_us += counters.localization_validation_us + counters.localization_probe_us;
         let total = &mut self.work;
         let work = result.work;
         total.accepted_steps = total.accepted_steps.saturating_add(work.accepted_steps);
@@ -288,9 +203,6 @@ impl TickContinuation {
         Ok(Some(result))
     }
 
-    pub fn progress(&self) -> (f64, Option<(f64, f64)>) {
-        (self.candidate.accepted().time_seconds, self.candidate.trial.pending.as_ref().map(|p| (p.0, p.1)))
-    }
 
     pub fn into_candidate(self) -> CircuitSession { self.candidate }
 }
@@ -494,29 +406,8 @@ impl CircuitSession {
             .map_or(self.max_step_seconds, |a| self.max_step_seconds.min(self.kernel.storage_step_limit(a, 0.01)));
     }
 
-    /// Measure the first receiver load on the same candidate stages as energy and RMS.
-    pub fn observe_pilot(&mut self, branch: em_protocol::contract::Id) -> Result<(), Diagnostic> {
-        let index=*self.kernel.layout.branch_indices.get(&branch).ok_or_else(|| rejected("Missing pilot receiver"))?;
-        self.kernel.accepted.measurements.branches[index].pilot_quadrature=Some([self.kernel.accepted.time_seconds,0.0,0.0]);
-        Ok(())
-    }
-
     pub fn accepted(&self) -> &AcceptedState {
         self.kernel.accepted()
-    }
-
-    /// Evaluate both bridge formulations at identical stage times without committing a trajectory.
-    pub fn compare_bridge_stages(&self, seconds: f64)
-        -> Result<[[crate::solver::dc::DcOperatingPoint; 2]; 2], Diagnostic> {
-        crate::solver::cooperative::complete(self.kernel.bridge_stage_pair(seconds)).map_err(Into::into)
-    }
-
-    pub fn branches(&self) -> &[crate::solver::dc::DcBranch] { &self.kernel.branches }
-
-    /// Compare full and port-reduced equations at the captured boundary.
-    pub fn compare_port_stages(&self, seconds: f64)
-        -> Result<[[crate::solver::dc::DcOperatingPoint; 2]; 2], Diagnostic> {
-        crate::solver::cooperative::complete(self.kernel.compare_port_stages(seconds)).map_err(Into::into)
     }
 
     /// Exchange energy atomically with a capacity-limited, positive-voltage buffer. Queries
@@ -1120,14 +1011,13 @@ impl CircuitSession {
             let boundary = if exact_interval || dense_samples { request.requested_end }
                 else if advancing.has_radio() { request.requested_end.min(advancing.accepted().sampler.next_time()).min(advancing.next_audio_boundary()) }
                 else { request.requested_end.min(advancing.accepted().sampler.next_time()) };
-            let boundary = advancing.cycle_boundary().min(boundary);
+            let boundary = advancing.cycle_boundary(boundary);
             let anchor = advancing.accepted().time_seconds;
             let restart_end = cursor.restart_end.take();
             let mut end = restart_end.unwrap_or(anchor + h).min(boundary);
             if restart_end.is_none() && continuation.is_none() && self.localization.is_none()
                 && !exact_interval && !cursor.policy.backward_euler() && world_tick
                 && let Some(accuracy) = self.accuracy.filter(|a| a.gameplay())
-                && !crate::solver::transient::reference_replay()
             {
                 let limit = advancing.choke_step_limit(end - anchor, accuracy.minimum_step);
                 end = end.min(anchor + limit);
@@ -1144,20 +1034,10 @@ impl CircuitSession {
                 let middle = anchor + (boundary - anchor) * 0.5;
                 if middle > anchor && middle < end { end = middle; }
             }
-            let mut purpose = TrialPurpose::Advance;
-            if restart_end.is_none() && continuation.is_none() && world_tick
-                && self.localization.is_none() && cursor.ringing_fallback_until.is_none_or(|t| anchor >= t)
-                && let Some(right) = crate::solver::transient::ringing::macro_end(anchor, boundary)
-                && self.accuracy.is_some_and(Accuracy::gameplay)
-            {
-                end = right;
-                purpose = TrialPurpose::Ringing;
-            }
-            if let Some((trial_anchor, trial_end, pending_purpose)) = continuation.take()
+            if let Some((trial_anchor, trial_end, _)) = continuation.take()
                 && trial_anchor == anchor && trial_end <= boundary
             {
                 end = trial_end;
-                if pending_purpose == TrialPurpose::Ringing { purpose = pending_purpose; }
             }
             let saved = self.localization.take().filter(|bracket|
                 bracket.anchor == anchor && bracket.high.time_seconds <= request.requested_end);
@@ -1177,18 +1057,9 @@ impl CircuitSession {
                 else if h == self.suggested_step { 0 } else { 3 };
                 crate::solver::progress::step_limit(limit);
                 crate::solver::progress::trial(anchor, end, work);
-                let fallback_start = cursor.ringing_fallback_until.filter(|&t| anchor < t).map(|_| Instant::now());
-                let trial = cursor.poll(&advancing, None, end, self.accuracy, purpose, world_tick, start, budget, cancelled);
+                let trial = cursor.poll(&advancing, None, end, self.accuracy, TrialPurpose::Advance, world_tick, start, budget, cancelled);
                 steps = steps.saturating_add(1);
                 work.attempted_steps = work.attempted_steps.saturating_add(1);
-                if let Some(timer) = fallback_start {
-                    crate::solver::transient::ringing::fallback_time(anchor, timer.elapsed());
-                }
-                if purpose == TrialPurpose::Ringing && let Poll::Ready(Err(error)) = &trial && error.retryable() {
-                    cursor.ringing_fallback_until = Some(end);
-                    work.rejected_steps = work.rejected_steps.saturating_add(1);
-                    continue;
-                }
                 if game_window.is_some() && let Poll::Ready(result) = &trial
                     && let Some(retry_end) = cursor.policy.retry_end(anchor, end, result.as_ref())
                 {
@@ -1413,14 +1284,6 @@ impl CircuitSession {
                     break;
                 }
                 let ProtectionBracket { mut high, triggers, .. } = crossing;
-                if crate::solver::progress::tracing_trial_limits() {
-                    for &i in &triggers {
-                        let branch = &advancing.branches[i];
-                        let high_margin = advancing.protection_margin(i, &high.operating_point.branches[i]);
-                        eprintln!("verified_protection branch={:?} direction=armed_to_triggered anchor_s={anchor:.17e} bracket_offset_s=[{:.17e},{:.17e}] margin={high_margin:?}",
-                            branch.id.0, crossing.low - anchor, high.time_seconds - anchor);
-                    }
-                }
                 if self.next_event.checked_add(triggers.len() as u64).is_none() {
                     diagnostic = Diagnostic {
                         status: Status::Rejected,
@@ -1435,7 +1298,6 @@ impl CircuitSession {
                 }
                 work.accepted_steps = work.accepted_steps.saturating_add(1);
                 high.integration_budget = Default::default();
-                crate::solver::replay_profile::accepted(high.time_seconds - advancing.accepted().time_seconds);
                 advancing.commit_owned_candidate(high);
                 self.kernel = advancing.clone();
                 self.register_events(&triggers)?;
@@ -1456,10 +1318,7 @@ impl CircuitSession {
             }
             work.accepted_steps = work.accepted_steps.saturating_add(1);
             if candidate.time_seconds >= request.requested_end { candidate.integration_budget = Default::default(); }
-            crate::solver::replay_profile::accepted(candidate.time_seconds - advancing.accepted().time_seconds);
             advancing.commit_owned_candidate(candidate);
-            crate::solver::transient::choke_mode::accepted(&advancing);
-            crate::solver::transient::ringing::accepted(&advancing);
             allow_exact_interval = true;
         }
         self.reduced_anchor = (!allow_exact_interval && diagnostic.status == Status::Partial)

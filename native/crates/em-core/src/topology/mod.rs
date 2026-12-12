@@ -9,6 +9,7 @@ use em_protocol::contract::{Diagnostic, Id, PortId};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod chokes;
+pub(crate) mod passive;
 pub(crate) mod series;
 pub(crate) mod voltage_loop;
 
@@ -149,10 +150,6 @@ impl Layout {
     }
 
     pub(crate) fn compile_layout(branches: &[DcBranch], reference: Option<PortId>, reduce: bool) -> Result<Self, Diagnostic> {
-        use crate::solver::replay_profile::{Section, Timer};
-        let _layout = Timer::start(Section::Layout);
-        use crate::solver::progress::InitializationProfile;
-        let started = InitializationProfile::timer();
         if branches.len() > em_protocol::contract::MAX_BRANCHES {
             return Err(rejected("Circuit branch resource limit exceeded"));
         }
@@ -288,12 +285,8 @@ impl Layout {
                 for d in &row.derivatives { pattern.add(row.global, d.column, 1.0)?; }
             }
         }
-        let ordering = InitializationProfile::timer();
         let mut symbolic = pattern.analyze()?;
         symbolic.plan_series(node_count, &mappings, branches);
-        if let (Some(started), Some(ordering)) = (started, ordering) {
-            InitializationProfile::report_layout(started, ordering, size);
-        }
         Ok(Self {
             clock_branches,
             series: if reduce { series::SeriesPorts::compile(branches, &mappings, node_count, &unknown_units)? } else { None },

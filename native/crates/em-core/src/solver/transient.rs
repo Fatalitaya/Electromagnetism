@@ -22,9 +22,7 @@ pub(crate) use game::GameStepPolicy;
 mod harmonic;
 mod cycle;
 mod radau;
-pub mod ringing;
 pub(crate) use radau::StageAssemblyCache;
-pub(crate) use radau::reference_replay;
 #[cfg(feature = "bdf-window-observations")]
 pub(crate) mod bdf;
 pub(crate) mod stage_ports;
@@ -135,11 +133,10 @@ pub struct Accuracy {
 
 impl Accuracy {
     // Absolute energy accuracy of windows already accepted by the game (joules).
-    // A replay may tighten its tolerances for future windows.
     pub(crate) const GAME_ENERGY_JOULES: f64 = 1e-9;
 
     pub(crate) fn gameplay(self) -> bool {
-        !radau::reference_replay() && self.relative >= 1e-3 && self.voltage >= 1e-6 && self.current >= 1e-9 &&
+        self.relative >= 1e-3 && self.voltage >= 1e-6 && self.current >= 1e-9 &&
         self.charge >= 1e-15 && self.flux >= 1e-12 && self.energy >= Self::GAME_ENERGY_JOULES
     }
 
@@ -202,7 +199,6 @@ impl TransientCircuit {
         winding_constraints: Option<Vec<super::newton::InitialVoltageRow>>,
         reusable_layout: Option<std::sync::Arc<crate::topology::Layout>>,
     ) -> Result<Self, Diagnostic> {
-        let profile = super::progress::InitializationProfile::begin();
         let layout = match reusable_layout { Some(layout) => layout, None => std::sync::Arc::new(crate::topology::Layout::compile(&branches)?), };
         let mut source_phases = std::collections::HashMap::new();
         let mut clocks = std::collections::HashMap::new();
@@ -233,7 +229,6 @@ impl TransientCircuit {
                 );
             }
         }
-        let point_started = super::progress::InitializationProfile::timer();
         let point = if let Some(initial) = initial {
             let dynamic_count = branches.iter().filter(|b| b.element.is_dynamic()).count();
             if initial.len() != dynamic_count {
@@ -272,9 +267,6 @@ impl TransientCircuit {
         } else {
             dc::equilibrium(&branches, &layout)?
         };
-        if let (Some(profile), Some(started)) = (profile, point_started) {
-            profile.report_point(started, branches.len());
-        }
         let stored_joules = point.branches.iter().map(|b| b.stored_joules).sum();
         let energy = EnergyLedger {
             initial_stored_joules: stored_joules,
@@ -479,6 +471,9 @@ impl TransientCircuit {
                     && std::mem::discriminant(&next.element) == std::mem::discriminant(&old.element)
                     && next.element.unknown_count() == old.element.unknown_count()
                     && next.element.shunt_conductance().is_some() == old.element.shunt_conductance().is_some()
+                    && (!crate::topology::passive::enabled()
+                        || matches!(next.element, Element::DcVoltageSource { volts: 0.0 })
+                            == matches!(old.element, Element::DcVoltageSource { volts: 0.0 }))
                     && next.element.fixed_resistance_thermal_row() == old.element.fixed_resistance_thermal_row()
                     && next.element.internal_state() == old.element.internal_state()
                     && next.element.electrical_edges() == old.element.electrical_edges()
@@ -757,9 +752,6 @@ impl TransientCircuit {
                 })
             })
             .fold(impulse, f64::min)
-            .min(self.plans.get().and_then(|p| p.bridge.as_ref())
-                .filter(|_| radau::reference_replay() && self.game_interval && self.accepted.sampler.channels.is_empty())
-                .map_or(f64::INFINITY, |bridge| bridge.initial_step_limit(self)))
     }
 
     /// Reuse algebraic equilibrium only for the listed static models. Recompute after topology or
@@ -817,7 +809,7 @@ impl TransientCircuit {
         accuracy.validate()?;
         super::progress::refinement(0);
         if world_tick && accuracy.gameplay() && self.cycle_ready() {
-            return self.cycle_trial(end,accuracy).await;
+            if self.whole_cycle_bins(end) { return self.cycle_trial(end, accuracy).await; }
         }
         if world_tick && accuracy.gameplay() && !self.constant_electrical() {
             self.prepare_game_units().await?;
@@ -846,7 +838,7 @@ impl TransientCircuit {
         // absolute times, account for clock resolution when enforcing the minimum step.
         let clock_spacing = start.next_up() - start;
         if (world_tick || self.game_interval)
-            && (accuracy.gameplay() || radau::reference_replay() || accuracy.minimum_step <= 4.0 * clock_spacing)
+            && (accuracy.gameplay() || accuracy.minimum_step <= 4.0 * clock_spacing)
             && end <= (start + accuracy.minimum_step).max(start.next_up())
         {
             return self.refine_step_floor(end, accuracy).await;
@@ -938,20 +930,14 @@ impl TransientCircuit {
             return Err(super::SolveError::Subdivide(rejected("Resolve initial bridge winding transient")));
         }
         let linear_storage = self.linear_storage_plan().await?.is_some();
-        let stage_limit = if radau::reference_replay() && radau::enabled(false) {
-            // Explicit full-transient references also exercise the general sparse
-            // solver. Both stages must fit the same matrix resource limit.
-            4 * em_protocol::contract::MAX_BRANCHES
-        } else {
-            super::sparse::BITSET_MAX_ROWS / 2
-        };
+        let stage_limit = super::sparse::BITSET_MAX_ROWS / 2;
         if (linear_storage || heavy && radau::enabled(open_bridge)) && self.layout.size <= stage_limit
             && !self.constant_electrical()
             && self.branches.iter().all(|b| !matches!(b.element, Element::Broadcast(_) | Element::Impulse { .. } | Element::Audio(_) | Element::RadioTransmitter { .. } | Element::Arc(_))) {
             match self.radau_pair(end, middle, accuracy).await {
                 Ok(trial) => return Ok(trial),
                 Err(e @ super::SolveError::Subdivide(_)) => return Err(e),
-                Err(e) if e.retryable() && (radau::reference_replay() || linear_storage) => return Err(e),
+                Err(e) if e.retryable() && linear_storage => return Err(e),
                 Err(e) if e.retryable() => super::progress::radau_fallback(),
                 Err(e) => return Err(e),
             }
@@ -1024,10 +1010,7 @@ impl TransientCircuit {
                 return Ok(trial);
             }
         }
-        let collocation = radau::reference_replay() && self.supports_game_stage()
-            && self.layout.size <= super::sparse::BITSET_MAX_ROWS / 2
-            && !self.branches.iter().any(|b| matches!(b.element, Element::Arc(_)));
-        let method = if collocation { "Radau pair" } else { "backward Euler" };
+        let method = "backward Euler";
         let time_at = |offset: f64| if offset == duration { end } else { origin + offset };
         let mut previous = None;
         let mut bracket = Vec::new();
@@ -1046,14 +1029,14 @@ impl TransientCircuit {
             let pair = async {
                 let last_sample = if right == duration { sample } else { None };
                 let (coarse, (half, fine)) = super::cooperative::trajectories(
-                    true, self.floor_substep(seed, time_at(right), right - left, last_sample, collocation),
+                    true, self.trial_for_duration(seed, time_at(right), right - left, last_sample),
                     async {
-                        let half = self.floor_substep(seed, time_at(middle), middle - left, None, collocation).await?;
-                        let fine = self.floor_substep(&half, time_at(right), right - middle, last_sample, collocation).await?;
+                        let half = self.trial_for_duration(seed, time_at(middle), middle - left, None).await?;
+                        let fine = self.trial_for_duration(&half, time_at(right), right - middle, last_sample).await?;
                         Ok((half, fine))
                     },
                 ).await?;
-                let error = self.refinement_error(seed, &coarse, &fine, accuracy, collocation, right-left).await?;
+                let error = self.refinement_error(seed, &coarse, &fine, accuracy, false, right-left).await?;
                 Ok::<_, super::SolveError>((half, fine, error))
             }.await;
             let (half, fine, error) = match pair {
@@ -1098,27 +1081,6 @@ impl TransientCircuit {
             left = right;
         }
         Err(super::permanent(&super::progress::accuracy_failure("Accuracy cannot be met within bounded minimum-step refinement", &self.branches)))
-    }
-
-    async fn floor_substep(&self, seed: &AcceptedState, end: f64, h: f64, sample: Option<f64>, collocation: bool)
-        -> Result<AcceptedState, super::SolveError> {
-        if !collocation {
-            return self.trial_for_duration(seed, end, h, sample).await;
-        }
-        let stage_time = seed.time_seconds + h / 3.0;
-        let phases = [self.phases_after(seed, h / 3.0).await?, self.phases_after(seed, h).await?];
-        let [a, b] = self.full_radau_stages(seed, h, [stage_time, end], &phases).await?;
-        let [pa,pb] = phases;
-        let (crossing, result) = self.settle_radau(seed, end, h, a, b, pa, pb, sample, false, true, Collocation::Radau).await?;
-        if crossing {
-            if stage_time <= seed.time_seconds || stage_time >= end {
-                return Err(super::permanent(&super::progress::accuracy_failure("Cannot order interior Radau protection boundary", &self.branches)));
-            }
-            if !result.operating_point.branches.iter().enumerate().any(|(i,p)| self.protection_triggered(i,p)) {
-                return Err(super::SolveError::Subdivide(rejected("Resolve interior Radau protection crossing")));
-            }
-        }
-        Ok(result)
     }
 
     // Compare the contribution of this interval even when both trajectories inherit
@@ -1635,7 +1597,6 @@ impl TransientCircuit {
 
     async fn local_backward_euler_point(&self, accepted: &AcceptedState, end: f64, h: f64, source_phases: &Phases)
         -> Result<dc::DcOperatingPoint, super::SolveError> {
-        ringing::network_solve(accepted.time_seconds);
         if self.branches.iter().any(|b|matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
             super::progress::carrier_step(false);
         }

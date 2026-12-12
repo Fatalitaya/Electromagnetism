@@ -255,6 +255,9 @@ pub struct Snapshot {
 pub enum IntervalValue {
     Audio { start: f64, samples: std::sync::Arc<[f64; 800]> },
     ShaftSpeed(f64),
+    /// Dimensionless secondary voltage divided by primary voltage.
+    TurnsGain(f64),
+    SecondaryOhms(f64),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct BranchInterval { pub branch: Id, pub owner: DeviceId, pub value: IntervalValue }

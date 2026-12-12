@@ -388,8 +388,6 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                             w.string("Tick deadline expired");
                             return Ok(w.0);
                         }
-                        let first_slice = slot.is_none();
-                        let clock = std::time::Instant::now();
                         let mut continuation = if let Some((_, _, pending)) = slot.take() {
                             pending
                         } else {
@@ -397,37 +395,9 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                                 && base==Some(previous_base) && revision.sequence<=previous_candidate.sequence {
                                 return Err("Expired candidate revision".into());
                             }
-                            capture_tick(&session, bytes, world_tick, revision.sequence, "switch");
-                            // A sub-window request includes the committed boundary state
-                            // and the real edits for the remainder of this world tick.
-                            if offset > 0.0 {
-                                capture_tick(&session, bytes, world_tick, revision.sequence, "subwindow");
-                            }
-                            if revision.topology != session.revision().topology ||
-                                revision.parameters != session.revision().parameters {
-                                capture_tick(&session, bytes, world_tick, revision.sequence, "edit");
-                            }
                             prepare_tick(&session, revision, start, offset, seconds, edits, &entry.cancelled, deadline)?
                         };
-                        static TICK_LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
-                        let log = TICK_LOG.get_or_init(|| {
-                            let path = std::env::var_os("EM_NATIVE_TICK_LOG")?;
-                            std::fs::OpenOptions::new().create(true).append(true).open(path)
-                                .map(Mutex::new).map_err(|e| eprintln!("Opening native tick log: {e}")).ok()
-                        });
-                        let result = if log.is_some() {
-                            em_core::solver::profile_advance(|| continuation.poll_for(&entry.cancelled, remaining().max(1)))
-                        } else { continuation.poll_for(&entry.cancelled, remaining().max(1)) };
-                        if first_slice && (clock.elapsed().as_millis() >= 10 || result.is_err()) {
-                            capture_tick(&session, bytes, world_tick, revision.sequence, "slow");
-                        }
-                        if continuation.profile.slices == 100 {
-                            // The accepted session is still intact while its candidate is pending.
-                            capture_tick(&session, bytes, world_tick, revision.sequence, "stalled");
-                        }
-                        if result.as_ref().map_or(true, |r| r.as_ref().is_some_and(|v| v.diagnostic.status == Status::Rejected)) {
-                            capture_tick(&session, bytes, world_tick, revision.sequence, "rejected");
-                        }
+                        let result = continuation.poll_for(&entry.cancelled, remaining().max(1));
                         if remaining() == 0 {
                             w.u32(2);
                             w.string("Tick deadline expired");
@@ -443,22 +413,11 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                             w.string("Tick cancelled");
                             return Ok(w.0);
                         }
-                        if let Some(log) = log {
-                            use std::io::Write;
-                            let record = format!("tick={world_tick} revision={revision:?} profile={:?} work={:?} status={:?}\n",
-                                continuation.profile, result.work, result.diagnostic.status);
-                            if let Ok(mut file) = log.lock() {
-                                let _ = file.write_all(record.as_bytes());
-                            }
-                        }
                         let candidate = continuation.into_candidate();
                         if result.diagnostic.status == Status::Rejected || result.diagnostic.status!=Status::Ready && candidate.pending_events().is_empty() {
                             w.u32(if result.diagnostic.status==Status::Partial {3} else {2});
                             w.string(&result.diagnostic.reason);
                             return Ok(w.0);
-                        }
-                        if !candidate.pending_events().is_empty() {
-                            capture_tick(&session, bytes, world_tick, revision.sequence, "protection");
                         }
                         w.u32(1);
                         w.revision(result.revision);
@@ -484,44 +443,6 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
         }
     }
     Ok(w.0)
-}
-
-// Each capture contains only the accepted electrical snapshot and one tick request.
-fn capture_tick(session: &CircuitSession, request: &[u8], world_tick: u64, sequence: u64, kind: &str) {
-    use std::io::Write;
-    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("EM_TICK_CAPTURE_DIR").map(Into::into)) else { return; };
-    let id = session.revision().session.0;
-    // An optional marker selects a named experiment before the world-thread switch.
-    // Keep the first request for each event, domain and trigger independently.
-    let event = match std::fs::read_to_string(dir.join("event")) {
-        Ok(name) => {
-            let name = name.trim();
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return; }
-            name.to_owned()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && kind != "switch" => "default".to_owned(),
-        Err(_) => return,
-    };
-    let group = dir.join(format!("{event}-{:016x}-{:016x}-{kind}", id[0], id[1]));
-    let path = group.join(format!("{world_tick}-{sequence}.tick"));
-    let save = || -> std::io::Result<()> {
-        match std::fs::create_dir(&group) {
-            Ok(()) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(e) => return Err(e),
-        }
-        let temporary = group.join("capture.partial");
-        let mut file = std::fs::File::create_new(&temporary)?;
-        let snapshot = session.snapshot();
-        file.write_all(&(snapshot.len() as u64).to_le_bytes())?;
-        file.write_all(&snapshot)?;
-        file.write_all(request)?;
-        file.flush()?;
-        drop(file);
-        std::fs::rename(temporary, &path)
-    };
-    if let Err(error) = save() { eprintln!("Tick capture {path:?}: {error}"); }
 }
 
 fn prepare_tick(session: &CircuitSession, revision: em_protocol::contract::Revision,
@@ -550,16 +471,6 @@ fn prepare_tick(session: &CircuitSession, revision: em_protocol::contract::Revis
     let advance=em_protocol::contract::Advance {revision,accepted_start:start,
         requested_end:start+seconds,max_steps:i32::MAX as u32,budget_nanos:10_000_000};
     Ok(TickContinuation::new(candidate, advance))
-}
-
-/// Reconstruct the same candidate and ordered edits as the JNI tick dispatcher.
-pub fn replay_tick(snapshot: &[u8], request: &[u8]) -> Result<TickContinuation, String> {
-    let session = CircuitSession::from_snapshot(snapshot).map_err(|d| d.reason)?;
-    let Command::Tick { base, revision, world_tick, offset, seconds, edits, .. } =
-        wire::decode(request)?.command else { return Err("Expected a tick request".into()); };
-    if base.is_some_and(|r| r != session.revision()) { return Err("Replay base mismatch".into()); }
-    prepare_tick(&session, revision, world_tick as f64 * 0.05 + offset, offset, seconds,
-        edits, &AtomicBool::new(false), None)
 }
 
 fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut CircuitSession) -> Result<Vec<u8>,String> {

@@ -14,6 +14,7 @@ struct Pivot {
 pub(crate) struct Reduced {
     matrix: Matrix,
     kept: Vec<usize>,
+    full_solve_countdown: std::sync::atomic::AtomicU8,
     boundary_factors: std::sync::Mutex<Vec<(std::sync::Arc<Matrix>,std::sync::Arc<FactorCache>)>>,
     inverse: Vec<usize>,
     blocks: Vec<Vec<usize>>,
@@ -23,15 +24,20 @@ pub(crate) struct Reduced {
 
 impl Reduced {
     pub(super) async fn compile(original: &Matrix, symbolic: &Symbolic) -> Result<Option<Self>, SolveError> {
-        Self::compile_inner(original, symbolic, None).await
+        Self::compile_inner(original, symbolic, None, &[]).await
     }
 
     pub(super) async fn compile_stage(original: &Matrix, symbolic: &Symbolic, changing: &[usize])
         -> Result<Option<Self>, SolveError> {
-        Self::compile_inner(original, symbolic, Some(changing)).await
+        if !symbolic.dynamic_cut.is_empty() {
+            if let Some(plan) = Self::compile_inner(original, symbolic, Some(changing), &symbolic.dynamic_cut).await? {
+                return Ok(Some(plan));
+            }
+        }
+        Self::compile_inner(original, symbolic, Some(changing), &[]).await
     }
 
-    async fn compile_inner(original: &Matrix, symbolic: &Symbolic, changing: Option<&[usize]>)
+    async fn compile_inner(original: &Matrix, symbolic: &Symbolic, changing: Option<&[usize]>, dynamic_cut: &[usize])
         -> Result<Option<Self>, SolveError> {
         if changing.is_none() && symbolic.pivots.is_empty() && symbolic.contacts.is_empty() { return Ok(None); }
         let n = original.rows.len();
@@ -48,16 +54,26 @@ impl Reduced {
         let pairs = symbolic.pivots.iter().copied()
             .chain(symbolic.contacts.iter().map(|&current| (current, current)));
         let diagonals = symbolic.order.iter().copied().map(|i| (i, i));
-        for (node, current) in pairs.chain(diagonals.filter(|_| changing.is_some())) {
+        // Eliminate both stages' current equations before the interior KCL
+        // rows. Retained port equations then include cross-stage derivatives.
+        let dynamic = dynamic_cut.iter().map(|&row| (row, row));
+        for (index, (node, current)) in dynamic.chain(pairs).chain(diagonals.filter(|_| changing.is_some())).enumerate() {
+            let dynamic_pivot = index < dynamic_cut.len();
             if removed[node] || removed[current] || changing.is_some_and(|rows|
-                rows.binary_search(&node).is_ok() || rows.binary_search(&current).is_ok()) { continue; }
+                rows.binary_search(&node).is_ok() || rows.binary_search(&current).is_ok()) {
+                if dynamic_pivot { return Ok(None); }
+                continue;
+            }
             checkpoint().await;
             // Verify that KCL determines current and the constitutive row determines voltage.
             // Storage initialization may change these constraints.
             let kcl = &matrix.rows[node];
             let diagonal_pivot = node == current;
             if diagonal_pivot {
-                if removed[current] || kcl.get(&current).is_none() { continue; }
+                if kcl.get(&current).is_none() {
+                    if dynamic_pivot { return Ok(None); }
+                    continue;
+                }
             } else if kcl.get(&current).is_none_or(|v| v.abs() != 1.0)
                 || kcl.get(&node).is_some()
                 || matrix.rows[current].get(&node).is_none_or(|v| v.abs() != 1.0)
@@ -115,13 +131,22 @@ impl Reduced {
                 .filter(|&i| i != usize::MAX).collect();
             (!indices.is_empty()).then_some(indices)
         }).collect();
-        Ok(Some(Self { matrix: reduced, kept, inverse, boundary_factors:Default::default(), blocks, work, pivots }))
+        Ok(Some(Self { matrix: reduced, kept, inverse, full_solve_countdown: Default::default(), boundary_factors:Default::default(), blocks, work, pivots }))
     }
 
     pub(super) async fn solve(&self, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>)
         -> Result<Option<Vec<f64>>, SolveError>
     {
         self.solve_with(&self.matrix, original, rhs, cache, false).await
+    }
+
+    // Unstable recovery often persists across adjacent solves at the same
+    // step size. Probe the full system first for the next few right-hand sides.
+    pub(crate) fn prefer_full_solve(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let remaining = self.full_solve_countdown.load(Relaxed);
+        remaining > 0 && self.full_solve_countdown
+            .compare_exchange(remaining, remaining - 1, Relaxed, Relaxed).is_ok()
     }
 
     pub(crate) async fn solve_stage(
@@ -177,14 +202,16 @@ impl Reduced {
             cached.push(entry.clone());
             entry
         };
-        self.solve_with(&boundary, jacobian, rhs, Some(&factors), false)
-            .await
+        let recovered = self.solve_with(&boundary, jacobian, rhs, Some(&factors), false).await?;
+        if recovered.is_none() {
+            self.full_solve_countdown.store(4, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(recovered)
     }
 
     async fn solve_with(&self, matrix: &Matrix, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>, preconditioned: bool)
         -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() { return Err(crate::solver::permanent("Invalid series system dimension")); }
-        let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::ReducedRecovery);
         let record = |outcome| {
             if preconditioned { crate::solver::progress::factor_update(outcome); }
         };
@@ -196,13 +223,12 @@ impl Reduced {
         // equation a large componentwise relative error. Refine against the full
         // Jacobian using the existing factors, checking every original row again.
         for attempt in 0..=2 {
-            let Some((row, error)) = Self::first_backward_error(original, rhs, &x).await else {
+            let Some((_, error)) = Self::first_backward_error(original, rhs, &x).await else {
                 record(FactorUpdate::Accepted);
                 return Ok(Some(x));
             };
             if attempt == 2 || !error.is_finite() || !cache.is_some_and(|factors| factors.get().is_some()) {
                 record(if error.is_finite() && attempt == 2 { FactorUpdate::RejectedLimit } else { FactorUpdate::RejectedResidual });
-                if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }
             let mut defect = Vec::with_capacity(rhs.len());
@@ -218,7 +244,6 @@ impl Reduced {
                 for (value, change) in x.iter_mut().zip(correction) { *value += change; }
             } else {
                 record(if defect.iter().all(|r| r.is_finite()) { FactorUpdate::RejectedSubstitution } else { FactorUpdate::RejectedResidual });
-                if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }
         }
@@ -268,7 +293,6 @@ impl Reduced {
     }
 
     async fn first_backward_error(original: &Matrix, rhs: &[f64], x: &[f64]) -> Option<(usize, f64)> {
-        let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::BackwardError);
         for (row, &value) in rhs.iter().enumerate() {
             checkpoint().await;
             let (product, magnitude) = original.product_and_magnitude(row, x);

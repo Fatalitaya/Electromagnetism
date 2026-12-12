@@ -7,127 +7,6 @@ thread_local! {
     static ACTIVE: RefCell<Option<Progress>> = const { RefCell::new(None) };
 }
 
-/// Per-process replay diagnostics. A suspended outer trial can span several
-/// JNI slices, each with a fresh Progress. Keep its iteration count until it
-/// returns, and report protection probes separately from ordinary advances.
-#[derive(Default)]
-struct TrialHistogram {
-    origin: Option<f64>,
-    pending: Option<(f64, f64, &'static str, u64)>,
-    bins: std::collections::BTreeMap<(i64, &'static str, &'static str, Option<[u64; 2]>, &'static str), [u64; 3]>,
-}
-
-thread_local! {
-    static TRIAL_HISTOGRAM: RefCell<Option<TrialHistogram>> = const { RefCell::new(None) };
-}
-
-pub fn profile_trial_limits(run: impl FnOnce()) {
-    TRIAL_HISTOGRAM.with_borrow_mut(|slot| *slot = Some(TrialHistogram::default()));
-    run();
-    let histogram = TRIAL_HISTOGRAM.with_borrow_mut(Option::take).unwrap();
-    for ((offset_ms, purpose, method, branch, quantity), [passed, rejected, newton]) in histogram.bins {
-        eprintln!("offset_ms={offset_ms} purpose={purpose} method={method:?} branch={branch:?} quantity={quantity:?} passed={passed} rejected={rejected} newton={newton}");
-    }
-}
-
-pub(crate) fn tracing_trial_limits() -> bool {
-    TRIAL_HISTOGRAM.with_borrow(Option::is_some)
-}
-
-pub(crate) fn trial_iteration_start() -> Option<u64> {
-    TRIAL_HISTOGRAM.with_borrow(|slot| slot.as_ref().and_then(|_| {
-        ACTIVE.with_borrow(|p| p.as_ref().map(|p| p.newton_iterations))
-    }))
-}
-
-pub(crate) fn record_trial_poll(before: u64, start: f64, end: f64, purpose: &'static str,
-    method: &'static str, result: &std::task::Poll<Result<super::transient::Trial, super::SolveError>>) {
-    TRIAL_HISTOGRAM.with_borrow_mut(|slot| {
-        let Some(h) = slot else { return };
-        ACTIVE.with_borrow(|active| {
-            let Some(p) = active else { return };
-            let origin = *h.origin.get_or_insert(start);
-            let iterations = p.newton_iterations - before + h.pending.take()
-                .filter(|(a,b,k,_)| (*a,*b,*k) == (start,end,purpose)).map_or(0, |v| v.3);
-            let std::task::Poll::Ready(result) = result else {
-                h.pending = Some((start, end, purpose, iterations));
-                return;
-            };
-            let estimate = result.as_ref().ok().and_then(|trial|
-                [p.errors.estimate, p.errors.previous].into_iter().flatten()
-                    .find(|e| e.score == trial.error && e.start >= start && e.start < end));
-            let passed = result.as_ref().is_ok_and(|trial| trial.error <= 1.0);
-            let quantity = estimate.map_or(if result.is_err() { "solver failure" } else { "unattributed" }, |e| e.quantity);
-            let key = (((start-origin)*1000.0).floor() as i64, purpose, estimate.map_or(method, |e| e.method),
-                estimate.and_then(|e| e.branch.map(|id| id.0)), quantity);
-            let counts = h.bins.entry(key).or_default();
-            counts[usize::from(!passed)] += 1;
-            counts[2] += iterations;
-        });
-    });
-}
-
-/// Return the latest advance counters on this thread, including worker contributions.
-/// EM_NATIVE_PROGRESS_LOG enables additional timing.
-#[derive(Clone, Copy, Default)]
-pub struct AdvanceProfile {
-    pub harmonic_trials: u64,
-    pub game_stages: u64,
-    pub symbolic_rebuilds: u64,
-    pub sample_points: u64,
-    pub sampling_us: u128,
-    pub envelope_validation_us: u128,
-    pub fixed_assembly_us: u128,
-    pub fixed_cache_hits: u64,
-    pub carrier_steps: u64,
-    pub envelope_steps: u64,
-    pub envelope_batches: u64,
-    pub max_reduced_unknowns: usize,
-    pub radau_fallbacks: u64,
-    pub newton_iterations: u64,
-    pub backtracks: u64,
-    pub linear_solves: u64,
-    pub factorizations: u64,
-    pub reduced_factorizations: u64,
-    pub recovery_failures: u64,
-    pub second_rhs_solves: u64,
-    pub factor_hits: u64,
-    pub factor_update_attempts: u64,
-    pub factor_update_accepted: u64,
-    pub factor_update_rejected_contraction: u64,
-    pub factor_update_rejected_residual: u64,
-    pub factor_update_rejected_limit: u64,
-    pub factor_update_rejected_substitution: u64,
-    pub factor_us: u128,
-    pub assembly_us: u128,
-    pub substitution_us: u128,
-    pub max_unknowns: usize,
-    pub max_nonzeros: usize,
-    pub localization_probe_us: u128,
-    pub localization_validation_us: u128,
-    pub localization_newton_iterations: u64,
-    pub localization_factorizations: u64,
-}
-impl AdvanceProfile {
-    /// Attempts, accepted updates, then contraction, residual, iteration and substitution failures.
-    pub fn factor_update_counts(&self) -> [u64; 6] {
-        [self.factor_update_attempts, self.factor_update_accepted, self.factor_update_rejected_contraction,
-            self.factor_update_rejected_residual, self.factor_update_rejected_limit, self.factor_update_rejected_substitution]
-    }
-}
-thread_local! {
-    static LAST: std::cell::Cell<AdvanceProfile> = Default::default();
-    static PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub fn profile_advance<T>(advance: impl FnOnce() -> T) -> T {
-    struct Reset(bool);
-    impl Drop for Reset { fn drop(&mut self) { PROFILE.set(self.0); } }
-    let _reset = Reset(PROFILE.replace(true));
-    advance()
-}
-pub fn last_advance_profile() -> AdvanceProfile { LAST.get() }
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ErrorEstimate {
     method: &'static str,
@@ -204,6 +83,7 @@ pub(super) struct Progress {
     mixed_intervals: u64,
     periodic_fallbacks: u64,
     newton_trials: u64,
+    newton_element_batches: u64,
     largest_error: f64,
     error_branch: Option<Id>,
     error_quantity: &'static str,
@@ -252,10 +132,10 @@ pub(crate) fn begin(request: Advance) -> Guard {
         errors: Default::default(), request, started: now, reported: now, time: request.accepted_start,
         step: 0.0, smallest_step: f64::INFINITY, work: AdvanceWork::default(),
         plan: (0,0,0,0,"unexamined"), final_validation: Duration::ZERO, failed_probes: 0, localization: [Duration::ZERO; 2], localization_counts: [0; 5],
-        newton_iterations: 0, backtracks: 0, linear_solves: 0,
+        newton_iterations: 0, backtracks: 0, linear_solves: 0, newton_element_batches: 0,
         fast_trials: 0, harmonic_trials: 0, mixed_intervals: 0, periodic_fallbacks: 0, newton_trials: 0, largest_error: 0.0, error_branch: None,
         error_quantity: "", step_limits: [0; 5], trajectory_time: [Duration::ZERO; 3], refinement: [0; 5], harmonic_plan: "unexamined", limiting_components: Default::default(), radau_fallbacks: 0, phase: "advance", last_failure: None,
-        profile: PROFILE.get() || std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some(),
+        profile: std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some(),
         assembly: Duration::ZERO, factorization: Duration::ZERO, substitution: Duration::ZERO,
         factor_updates: [0; 5], factorizations: 0, cache_hits: 0, reduced_factorizations: 0, recovery_failures: 0, second_rhs_solves: 0, winding_error: None, largest_matrix: 0, largest_factor: 0, peak_nonzeros: 0,
     }));
@@ -278,7 +158,7 @@ impl Progress {
             self.substitution.as_micros(), self.factorizations, self.cache_hits,
             self.largest_matrix, self.largest_factor, self.peak_nonzeros, self.harmonic_trials, self.mixed_intervals, self.periodic_fallbacks, self.error_quantity, self.step_limits[0], self.step_limits[1], self.step_limits[2], self.step_limits[3], self.step_limits[4], self.trajectory_time[0].as_micros(), self.trajectory_time[1].as_micros(), self.trajectory_time[2].as_micros(), dominant_limiter, self.radau_fallbacks, self.localization[0].as_micros(), self.localization[1].as_micros(), self.localization_counts[0], self.localization_counts[1], self.localization_counts[2], self.localization_counts[3], self.localization_counts[4], self.plan.0, self.plan.1, self.plan.2, self.plan.3, self.plan.4, self.final_validation.as_micros(), self.failed_probes, self.harmonic_plan, self.refinement[0], self.refinement[1], self.refinement[2], self.refinement[3], self.refinement[4],self.symbolic_rebuilds,self.sample_points,self.carrier_steps,self.envelope_steps,self.max_reduced_unknowns,self.game_stages,self.fixed_assembly.as_micros(),self.fixed_cache_hits,self.sampling.as_micros(),self.envelope_validation.as_micros(),
         );
-        let line = format!("{line} rejection_counts={:?} first_rejection={:?} last_rejection={:?} window_maximum={:?}", self.limiting_components, self.errors.first_rejected, self.errors.rejected, self.errors.maximum);
+        let line = format!("{line} newton_element_batches={} rejection_counts={:?} first_rejection={:?} last_rejection={:?} window_maximum={:?}", self.newton_element_batches, self.limiting_components, self.errors.first_rejected, self.errors.rejected, self.errors.maximum);
         if let Some((id, values, _)) = self.winding_error {
             let _ = writeln!(std::io::stderr().lock(),
                 "[em-winding-error] branch={id:?} coarse_minus_fine_dot_v={} return_v={} differential_v={} common_v={} secondary_a={} primary_wb={} secondary_wb={} stored_j={}",
@@ -298,16 +178,15 @@ fn update(f: impl FnOnce(&mut Progress)) {
     ACTIVE.with(|slot| {
         if let Some(progress) = slot.borrow_mut().as_mut() {
             f(progress);
-            progress.report(false);
         }
     });
 }
 
 pub(crate) fn trial(start: f64, end: f64, work: AdvanceWork) {
-    super::replay_profile::trial(end - start);
     update(|p| {
         p.time = start; p.step = end - start; p.smallest_step = p.smallest_step.min(p.step);
         p.work = work; p.phase = "trial";
+        p.report(false);
     });
 }
 pub(super) fn refinement(index: usize) { update(|p| p.refinement[index] += 1); }
@@ -402,10 +281,8 @@ pub(super) fn substituted(start: Option<Instant>, cached: bool) {
     }
 }
 
-pub(crate) fn newton_iteration() -> Option<super::replay_profile::Timer> {
+pub(crate) fn newton_iteration() {
     update(|p| { p.newton_iterations += 1; p.phase = "newton"; });
-    super::replay_profile::newton_iteration();
-    super::replay_profile::Timer::start(super::replay_profile::Section::Newton)
 }
 pub(crate) fn backtrack() {
     update(|p| { p.backtracks += 1; p.phase = "line-search"; });
@@ -418,6 +295,7 @@ pub(crate) fn mixed_interval() { update(|p| p.mixed_intervals += 1); }
 pub(crate) fn periodic_fallback() { update(|p| p.periodic_fallbacks += 1); }
 pub(crate) fn fast_trial() { update(|p| p.fast_trials += 1); }
 pub(crate) fn newton_trial() { update(|p| p.newton_trials += 1); }
+pub(super) fn newton_element_batch() { update(|p| p.newton_element_batches += 1); }
 pub(crate) fn accuracy_failure(reason: &str, branches: &[super::dc::DcBranch]) -> String {
     let history = errors();
     let mut message = reason.to_string();
@@ -505,28 +383,6 @@ pub(crate) fn failure(reason: &str) { update(|p| p.last_failure = Some(reason.to
 pub(crate) fn complete(time: f64, work: AdvanceWork, diagnostic: &Diagnostic) {
     update(|p| {
         p.time = time; p.work = work; p.phase = "complete";
-        LAST.set(AdvanceProfile {
-            harmonic_trials: p.harmonic_trials,
-            sampling_us:p.sampling.as_micros(),envelope_validation_us:p.envelope_validation.as_micros(),
-            fixed_assembly_us:p.fixed_assembly.as_micros(),fixed_cache_hits:p.fixed_cache_hits,
-            game_stages:p.game_stages,symbolic_rebuilds:p.symbolic_rebuilds,sample_points:p.sample_points,carrier_steps:p.carrier_steps,
-            envelope_steps:p.envelope_steps,envelope_batches:p.envelope_batches,max_reduced_unknowns:p.max_reduced_unknowns,
-            radau_fallbacks: p.radau_fallbacks,
-            newton_iterations: p.newton_iterations, backtracks: p.backtracks, linear_solves: p.linear_solves,
-            reduced_factorizations: p.reduced_factorizations, recovery_failures: p.recovery_failures,
-            factor_update_attempts: p.factor_updates.iter().sum(),
-            factor_update_accepted: p.factor_updates[0],
-            factor_update_rejected_contraction: p.factor_updates[1],
-            factor_update_rejected_residual: p.factor_updates[2],
-            factor_update_rejected_limit: p.factor_updates[3],
-            factor_update_rejected_substitution: p.factor_updates[4],
-            second_rhs_solves: p.second_rhs_solves, factor_hits: p.cache_hits,
-            factorizations: p.factorizations, factor_us: p.factorization.as_micros(),
-            assembly_us: p.assembly.as_micros(), substitution_us: p.substitution.as_micros(),
-            max_unknowns: p.largest_matrix, max_nonzeros: p.peak_nonzeros,
-            localization_probe_us: p.localization[0].as_micros(), localization_validation_us: p.localization[1].as_micros(),
-            localization_newton_iterations: p.localization_counts[2], localization_factorizations: p.localization_counts[3],
-        });
         if std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some() || p.started.elapsed() >= Duration::from_secs(1) {
             p.report(true);
             let _ = writeln!(std::io::stderr().lock(), "[em-native-progress] result={diagnostic:?}");
@@ -537,56 +393,13 @@ impl Drop for Guard {
     fn drop(&mut self) { ACTIVE.with(|slot| { slot.borrow_mut().take(); }); }
 }
 
-// Initialization fill counts include all Newton solves used to obtain the first operating point.
-thread_local! {
-    static INIT_FILL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+pub(super) fn request() -> Option<Advance> {
+    ACTIVE.with(|slot| slot.borrow().as_ref().map(|p| p.request))
 }
 
-pub(crate) struct InitializationProfile {
-    previous: Option<usize>,
-}
-
-impl InitializationProfile {
-    pub(crate) fn begin() -> Option<Self> {
-        std::env::var_os("EM_NATIVE_PROFILE_INIT")?;
-        Some(Self { previous: INIT_FILL.replace(Some(0)) })
-    }
-
-    pub(crate) fn timer() -> Option<Instant> {
-        INIT_FILL.get().map(|_| Instant::now())
-    }
-
-    pub(crate) fn fill(entries: usize) {
-        if let Some(count) = INIT_FILL.get() { INIT_FILL.set(Some(count + entries)); }
-    }
-
-    pub(crate) fn report_point(&self, started: Instant, branches: usize) {
-        let _ = writeln!(std::io::stderr().lock(),
-            "[em-native-init] branches={branches} operating_point_us={} numeric_fill_insertions={}",
-            started.elapsed().as_micros(), INIT_FILL.get().unwrap_or_default());
-    }
-
-    pub(crate) fn report_layout(started: Instant, ordering: Instant, size: usize) {
-        let _ = writeln!(std::io::stderr().lock(),
-            "[em-native-init] unknowns={size} layout_us={} symbolic_us={}",
-            ordering.duration_since(started).as_micros(), ordering.elapsed().as_micros());
-    }
-}
-
-impl Drop for InitializationProfile {
-    fn drop(&mut self) { INIT_FILL.set(self.previous); }
-}
-
-pub(super) fn request() -> Option<(Advance, bool)> {
-    ACTIVE.with(|slot| slot.borrow().as_ref().map(|p| (p.request, p.profile)))
-}
-
-pub(super) fn on_worker<T>(request: Option<(Advance, bool)>, work: impl FnOnce() -> T) -> (T, Option<Progress>) {
-    let run = || {
-        let _guard = request.map(|(advance, _)| begin(advance));
-        (work(), ACTIVE.with(|slot| slot.take()))
-    };
-    if request.is_some_and(|(_, profile)| profile) { profile_advance(run) } else { run() }
+pub(super) fn on_worker<T>(request: Option<Advance>, work: impl FnOnce() -> T) -> (T, Option<Progress>) {
+    let _guard = request.map(begin);
+    (work(), ACTIVE.with(|slot| slot.take()))
 }
 
 pub(super) fn merge_worker(worker: Option<Progress>) {
@@ -613,6 +426,7 @@ pub(super) fn merge_worker(worker: Option<Progress>) {
             p.radau_fallbacks += w.radau_fallbacks;
             p.newton_iterations += w.newton_iterations;
             p.newton_trials += w.newton_trials;
+            p.newton_element_batches += w.newton_element_batches;
             p.fast_trials += w.fast_trials;
             p.backtracks += w.backtracks;
             p.linear_solves += w.linear_solves;

@@ -6,6 +6,7 @@ use em_protocol::contract::{Diagnostic, Status};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Element {
     ControlledGain { full_scale: f64, bias: f64, span: f64 },
+    IdealTransformer { gain: f64 },
     AntennaPair { siemens: f64, coupling: f64 },
     Broadcast(super::broadcast::Station),
     FieldAcShaft {
@@ -224,7 +225,7 @@ impl Element {
             },
             Self::FieldShaft { .. } | Self::FieldAcShaft { .. } | Self::Relay { .. }
             | Self::Converter { .. } | Self::Mixer { .. } | Self::RadioTransmitter { .. }
-            | Self::AntennaPair { .. } | Self::ControlledGain { .. } => match row {
+            | Self::IdealTransformer { .. } | Self::AntennaPair { .. } | Self::ControlledGain { .. } => match row {
                 0 => col == 2,
                 1 => col >= 2 && col % 2 == 0,
                 6 => matches!(col, 4 | 6),
@@ -260,7 +261,7 @@ impl Element {
             Self::Broadcast(_) | Self::Audio(_) | Self::Impulse { .. } | Self::SineVoltageSource { .. }
             | Self::AcShaft { .. } | Self::FieldAcShaft { .. }
             | Self::RadioTransmitter { .. } | Self::Mixer { .. } => false,
-            Self::ControlledGain { .. } | Self::AntennaPair { .. } | Self::FieldShaft { .. } | Self::Regulator(_) | Self::Arc(_)
+            Self::ControlledGain { .. } | Self::IdealTransformer { .. } | Self::AntennaPair { .. } | Self::FieldShaft { .. } | Self::Regulator(_) | Self::Arc(_)
             | Self::TappedWire(_) | Self::Relay { .. } | Self::Converter { .. }
             | Self::BatteryContact { .. } | Self::ShaftBoundary { .. } | Self::Meter { .. }
             | Self::Rectifier(_) | Self::ThermalResistor(_) | Self::Windings(_) | Self::Bipolar(_)
@@ -386,7 +387,7 @@ impl Element {
     }
     pub fn port_count(&self) -> usize {
         if matches!(self, Self::ControlledGain { .. }) { return 6; }
-        if matches!(self, Self::AntennaPair { .. }) { return 4; }
+        if matches!(self, Self::IdealTransformer { .. } | Self::AntennaPair { .. }) { return 4; }
         if matches!(self, Self::FieldAcShaft { .. }) {
             return 4;
         }
@@ -419,7 +420,7 @@ impl Element {
     }
     pub fn electrical_edges(&self) -> Vec<(usize, usize)> {
         if matches!(self, Self::ControlledGain { .. }) { return vec![(0,1),(2,3),(4,5)]; }
-        if matches!(self, Self::AntennaPair { .. }) { return vec![(0,1),(2,3)]; }
+        if matches!(self, Self::IdealTransformer { .. } | Self::AntennaPair { .. }) { return vec![(0,1),(2,3)]; }
         if matches!(self, Self::FieldAcShaft { .. }) {
             return vec![(0, 1), (2, 3)];
         }
@@ -493,6 +494,7 @@ impl Element {
             }
             .validate(),
             Self::ControlledGain { full_scale, bias, span } if full_scale.is_finite() && full_scale > 0.0 && bias.is_finite() && span.is_finite() => Ok(()),
+            Self::IdealTransformer { gain } if gain.is_finite() && gain >= 0.0 => Ok(()),
             Self::AntennaPair { siemens, coupling } if siemens.is_finite() && siemens > 0.0 && coupling.abs() < 1.0 => Ok(()),
             Self::Broadcast(ref station) => station.validate(),
             Self::RadioTransmitter {
@@ -800,13 +802,13 @@ impl DeviceModel for Element {
             }
             .evaluate(values, time_seconds);
         }
-        if let Self::Mixer {
-            hertz,
-            phase,
-            ratio,
-        } = *self
-        {
-            let gain = ratio * super::catalog::sin_cos(std::f64::consts::TAU * hertz * time_seconds + phase).1;
+        let turns_gain = match *self {
+            Self::IdealTransformer { gain } => Some(gain),
+            Self::Mixer { hertz, phase, ratio } =>
+                Some(ratio * super::catalog::sin_cos(std::f64::consts::TAU * hertz * time_seconds + phase).1),
+            _ => None,
+        };
+        if let Some(gain) = turns_gain {
             let mut jac = super::catalog::four_terminal_jacobian();
             jac[14] = -gain;
             jac[15] = gain;
@@ -1062,7 +1064,7 @@ impl DeviceModel for Element {
             | Self::RadioTransmitter { .. }
             | Self::FieldShaft { .. }
             | Self::FieldAcShaft { .. }
-            | Self::ControlledGain { .. } | Self::AntennaPair { .. }
+            | Self::ControlledGain { .. } | Self::IdealTransformer { .. } | Self::AntennaPair { .. }
             | Self::Meter { .. } => {
                 unreachable!("multiport evaluation handled above")
             }

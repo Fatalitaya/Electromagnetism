@@ -8,6 +8,7 @@ use em_protocol::contract::{Id, PortId};
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
 mod rc;
+mod two_state;
 mod multirate;
 
 #[derive(Clone)]
@@ -27,6 +28,7 @@ struct Island {
     branches: Arc<Vec<DcBranch>>,
     layout: Arc<Layout>,
     rc: Option<rc::Response>,
+    two_state: Option<Arc<two_state::Response>>,
     linear_plan: Arc<std::sync::OnceLock<Option<Arc<super::linear_storage::Plan>>>>,
     newton_plan: Arc<std::sync::OnceLock<Arc<crate::solver::newton::StepPlan>>>,
     same_equations_as_previous: bool,
@@ -176,7 +178,10 @@ impl Plans {
                 Arc::new(Layout::compile_island(&branches, independent_trajectory)?)
             };
             let rc = rc::Response::compile(&branches, &layout).await?;
-            if single && rc.is_none() {
+            let two_state = if rc.is_none() {
+                two_state::Response::compile(&branches, &layout).await.ok().flatten().map(Arc::new)
+            } else { None };
+            if single && rc.is_none() && two_state.is_none() {
                 break;
             }
             // Number ports by first terminal occurrence, distinguishing references even when they
@@ -199,6 +204,7 @@ impl Plans {
             }
             let same_equations_as_previous = independent_trajectory && islands.last().is_some_and(|previous: &Arc<Island>| {
                 previous_port_pattern == port_pattern && previous.layout.mappings == layout.mappings
+                    && previous.two_state.is_some() == two_state.is_some()
                     && previous.branches.iter().zip(branches.iter()).all(|(a, b)| a.element == b.element)
                     && match (&rc, &previous.rc) {
                         (Some(a), Some(b)) => a.same_response(b, &ports, &previous.ports),
@@ -212,6 +218,7 @@ impl Plans {
                 branches,
                 layout,
                 rc,
+                two_state,
                 linear_plan: Default::default(),
                 newton_plan: Default::default(),
                 same_equations_as_previous,
@@ -397,6 +404,9 @@ impl TransientCircuit {
             let local = Self::island_seed(island, &candidate);
             let state = if let Some(response) = &island.rc {
                 response.advance(local, end).await?
+            } else if let Some(response) = &island.two_state
+                && let Some(state) = response.advance(&local, end, Accuracy { energy: accuracy.energy / islands.len() as f64, ..accuracy }).await {
+                state
             } else {
                 // Distribute the domain's absolute energy tolerance among its islands.
                 let local_accuracy = Accuracy {

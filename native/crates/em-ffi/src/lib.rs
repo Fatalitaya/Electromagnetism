@@ -2,9 +2,40 @@ pub mod bridge;
 
 use jni::{
     JNIEnv,
-    objects::{JByteArray, JClass},
+    objects::{JByteArray, JClass, JDoubleArray},
     sys::jbyteArray,
 };
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_dcTorqueCapacity(
+    _env: JNIEnv, _class: JClass, volts: f64, omega: f64, k: f64, ohms: f64,
+) -> f64 {
+    em_core::model::motor::dc_capacity(volts, omega, k, ohms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_inductionTorqueCapacity(
+    env: JNIEnv, _class: JClass, supply: JDoubleArray, hz: f64, omega: f64,
+    ohms: f64, self_henries: f64, mutual_henries: f64, farads: f64,
+) -> f64 {
+    let Ok(len @ (2 | 6)) = env.get_array_length(&supply) else { return 0.0 };
+    let mut values = [0.0; 6];
+    let axes = &mut values[..len as usize];
+    if env.get_double_array_region(&supply, 0, axes).is_err() { return 0.0; }
+    em_core::model::motor::induction_torque(axes, hz, omega, ohms, ohms, self_henries, mutual_henries, farads)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_inductionRotorResistance(
+    env: JNIEnv, _class: JClass, supply: JDoubleArray, hz: f64, omega: f64,
+    ohms: f64, self_henries: f64, mutual_henries: f64, farads: f64, load: f64,
+) -> f64 {
+    let Ok(len @ (2 | 6)) = env.get_array_length(&supply) else { return ohms };
+    let mut values = [0.0; 6];
+    let axes = &mut values[..len as usize];
+    if env.get_double_array_region(&supply, 0, axes).is_err() { return ohms; }
+    em_core::model::motor::rotor_resistance(axes, hz, omega, ohms, self_henries, mutual_henries, farads, load)
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_initializeCatalog(

@@ -14,6 +14,7 @@ struct Edge {
     child: usize,
     sign: f64,
     flow: Currents,
+    thermal_pairs: Vec<(usize, usize, f64)>,
 }
 
 struct Junction {
@@ -28,8 +29,9 @@ pub(super) struct Binding {
     load: Option<BusLoad>,
     shafts: [usize; 3],
     roots: [usize; 5],
+    bus_readings: [(usize, usize); 2],
+    neutral_reading: (usize, usize),
     terminals: Vec<[usize; 2]>,
-    neutral: usize,
     reference: usize,
     edges: Vec<Edge>,
     junctions: [Junction; 6],
@@ -168,6 +170,7 @@ impl Binding {
                         child,
                         sign,
                         flow: [0.0; 6],
+                        thermal_pairs: Vec::new(),
                     });
                     stack.push((child, i));
                 }
@@ -237,7 +240,20 @@ impl Binding {
                 withdrawals[edge.parent][j] += subtree;
                 edge.flow[j] = edge.sign * subtree;
             }
+            if matches!(c.branches[edge.branch].element, Element::ThermalResistor(_)) {
+                for (j, &a) in edge.flow.iter().enumerate().filter(|(_, a)| **a != 0.0) {
+                    for (k, &b) in edge.flow.iter().enumerate().filter(|(_, b)| **b != 0.0) {
+                        edge.thermal_pairs.push((j, k, a * b));
+                    }
+                }
+            }
         }
+        let reading = |node| {
+            let i = terminals.iter().position(|pair| pair.contains(&node))?;
+            Some((i, usize::from(terminals[i][1] == node)))
+        };
+        let bus_readings = [reading(roots[HIGH])?, reading(roots[LOW])?];
+        let neutral_reading = reading(neutral)?;
         use crate::solver::coefficients::{Cache, Key};
         static CACHE: Cache<Coefficients> = Cache::new();
         let key = Key::new(&c.branches, &c.layout);
@@ -276,8 +292,9 @@ impl Binding {
             load,
             shafts,
             roots,
+            bus_readings,
+            neutral_reading,
             terminals,
-            neutral,
             reference,
             edges,
             junctions,
@@ -321,7 +338,6 @@ impl Binding {
         let result = self
             .solve_stages(c, old, end, phases, &mut iterations)
             .await;
-        crate::solver::replay_profile::bridge_solve(iterations, result.is_none());
         result
     }
 
@@ -383,20 +399,14 @@ impl Binding {
                 nodes[self.roots[phase]][s] = b.element.source_voltage(phases[s][&b.clock_id()])?;
             }
         }
-        let voltage = |node| {
-            let i = self
-                .terminals
-                .iter()
-                .position(|pair| pair.contains(&node))?;
-            Some(points[i].local_values[usize::from(self.terminals[i][1] == node)])
-        };
+        let voltage = |(i, terminal): (usize, usize)| points[i].local_values[terminal];
         let mut x = [0.0; 16];
         for s in 0..2 {
             for (j, b) in self.junctions.iter().enumerate() {
                 x[8 * s + j] = points[b.diode].voltage;
             }
-            for g in [HIGH, LOW] {
-                x[8 * s + g + 3] = voltage(self.roots[g])? - voltage(self.neutral)?;
+            for (bus, &reading) in self.bus_readings.iter().enumerate() {
+                x[8 * s + 6 + bus] = voltage(reading) - voltage(self.neutral_reading);
             }
         }
         // d(junction drop at s)/d(total junction current at u), excluding thermal feedback.
@@ -419,7 +429,7 @@ impl Binding {
             let predict = cfg!(feature = "pwl-rectifier") && iteration == 0;
             *iterations += 1;
             crate::solver::cooperative::checkpoint().await;
-            let _iteration = crate::solver::progress::newton_iteration();
+            crate::solver::progress::newton_iteration();
             let mut total = [[0.0; 6]; 2];
             let mut slope = [[[0.0; 6]; 2]; 2];
             let mut impedance = fixed;
@@ -496,12 +506,8 @@ impl Binding {
                                 if feedback == 0.0 {
                                     continue;
                                 }
-                                for (j, &a) in
-                                    edge.flow.iter().enumerate().filter(|(_, a)| **a != 0.0)
-                                {
-                                    for (k, &b) in edge.flow.iter().enumerate() {
-                                        impedance[s][u][j][k] += a * feedback * b;
-                                    }
+                                for &(j, k, product) in &edge.thermal_pairs {
+                                    impedance[s][u][j][k] += product * feedback;
                                 }
                             }
                         }
@@ -595,7 +601,6 @@ impl Binding {
                         }
                     }
                 }
-                drop(_iteration);
                 let times = [old.time_seconds + h / 3.0, end];
                 if !balanced
                     || !c
@@ -630,7 +635,6 @@ impl Binding {
                 scale = scale.min((0.25 - x[i]).max(0.25) / dx[i]);
             }
             let current = x;
-            crate::solver::replay_profile::newton_damping(scale);
             for (v, d) in x.iter_mut().zip(dx) {
                 *v += scale * d;
             }
