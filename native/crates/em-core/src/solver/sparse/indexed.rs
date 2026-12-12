@@ -80,6 +80,7 @@ pub(super) async fn solve(
         }
     }
     let mut tail = Vec::new();
+    let mut fill = 0;
     for block in blocks {
         for &col in block {
             checkpoint().await;
@@ -140,6 +141,7 @@ pub(super) async fn solve(
                     if !exists {
                         rows[physical][j / 128] |= bit;
                         columns[j][row / 128] |= 1 << (row % 128);
+                        fill += 1;
                     } else if *slot == 0.0 {
                         rows[physical][j / 128] &= !bit;
                         columns[j][row / 128] &= !(1 << (row % 128));
@@ -152,6 +154,7 @@ pub(super) async fn solve(
             }
         }
     }
+    progress::InitializationProfile::fill(fill);
     progress::factored(timing, n, reduced);
     let timing = progress::timer();
     let mut x = vec![0.0; n];

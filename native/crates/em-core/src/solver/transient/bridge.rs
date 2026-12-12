@@ -32,6 +32,7 @@ pub(super) struct Binding {
     bus_readings: [(usize, usize); 2],
     neutral_reading: (usize, usize),
     terminals: Vec<[usize; 2]>,
+    neutral: usize,
     reference: usize,
     edges: Vec<Edge>,
     junctions: [Junction; 6],
@@ -295,6 +296,7 @@ impl Binding {
             bus_readings,
             neutral_reading,
             terminals,
+            neutral,
             reference,
             edges,
             junctions,
@@ -338,6 +340,7 @@ impl Binding {
         let result = self
             .solve_stages(c, old, end, phases, &mut iterations)
             .await;
+        crate::solver::replay_profile::bridge_solve(iterations, result.is_none());
         result
     }
 
@@ -429,7 +432,7 @@ impl Binding {
             let predict = cfg!(feature = "pwl-rectifier") && iteration == 0;
             *iterations += 1;
             crate::solver::cooperative::checkpoint().await;
-            crate::solver::progress::newton_iteration();
+            let _iteration = crate::solver::progress::newton_iteration();
             let mut total = [[0.0; 6]; 2];
             let mut slope = [[[0.0; 6]; 2]; 2];
             let mut impedance = fixed;
@@ -601,6 +604,7 @@ impl Binding {
                         }
                     }
                 }
+                drop(_iteration);
                 let times = [old.time_seconds + h / 3.0, end];
                 if !balanced
                     || !c
@@ -635,6 +639,7 @@ impl Binding {
                 scale = scale.min((0.25 - x[i]).max(0.25) / dx[i]);
             }
             let current = x;
+            crate::solver::replay_profile::newton_damping(scale);
             for (v, d) in x.iter_mut().zip(dx) {
                 *v += scale * d;
             }

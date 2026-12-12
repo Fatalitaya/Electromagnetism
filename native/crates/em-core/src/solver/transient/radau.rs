@@ -5,7 +5,7 @@ use crate::solver::{SolveError, cooperative::checkpoint, progress, sparse::Matri
 pub(super) const INVERSE: [[f64; 2]; 2] = [[1.5, 0.5], [-4.5, 2.5]];
 
 #[derive(Clone, Copy)]
-pub(super) enum StageAssembly<'a> { Lobatto, Automatic, Unforced, PolishBridge(&'a [Vec<f64>; 2]) }
+pub(super) enum StageAssembly<'a> { Full, Lobatto, Automatic, Unforced, RequirePorts, PolishBridge(&'a [Vec<f64>; 2]), Partition(ringing::Partition<'a>) }
 
 // The layout owns the row maps, while parameter edits can change which
 // devices are affine. Keep one immutable plan per equation mode and owner.
@@ -147,6 +147,12 @@ impl Drop for StageMatrix {
     }
 }
 
+// Standalone replays hold the integration and error-control policy fixed across tolerances.
+pub(crate) fn reference_replay() -> bool {
+    static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REFERENCE.get_or_init(|| ["EM_GAME_REFERENCE","EM_BRIDGE_REFERENCE"].iter().any(|key|std::env::var(key).as_deref()==Ok("1")))
+}
+
 pub(super) fn enabled(open_bridge: bool) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     OVERRIDE.get_or_init(|| std::env::var_os("EM_RADAU").map(|s| s == "1")).unwrap_or(open_bridge)
@@ -154,7 +160,7 @@ pub(super) fn enabled(open_bridge: bool) -> bool {
 
 pub(super) fn reduced_bridge_enabled() -> bool {
     static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *REDUCED.get_or_init(|| std::env::var("EM_BRIDGE_REDUCED").as_deref() == Ok("1"))
+    !reference_replay() && *REDUCED.get_or_init(|| std::env::var("EM_BRIDGE_REDUCED").as_deref() == Ok("1"))
 }
 
 /// Match an unloaded six-pulse bridge after collapsing its winding and wire impedances.
@@ -355,16 +361,51 @@ impl TransientCircuit {
         Ok(Some((point, first_watts)))
     }
 
+    pub(crate) async fn bridge_stage_pair(&self, seconds: f64)
+        -> Result<[[dc::DcOperatingPoint; 2]; 2], SolveError> {
+        let seed = &self.accepted;
+        let end = seed.time_seconds + seconds;
+        let h = end - seed.time_seconds;
+        let times = [seed.time_seconds + h/3.0, end];
+        if !(seed.time_seconds < times[0] && times[0] < end && end.is_finite()) {
+            return Err(rejected("Expected representable bridge stage times").into());
+        }
+        let phases = [self.phases_after(seed, h/3.0).await?, self.phases_after(seed,h).await?];
+        let binding = bridge::Binding::compile(self).or_else(|| bridge::Binding::compile_loaded(self))
+            .ok_or_else(|| rejected("Unsupported bridge topology"))?;
+        let full = self.radau_stages(seed, h, times, &phases, StageAssembly::Full).await?;
+        let reduced = binding.stages(self, seed, end, &phases).await
+            .ok_or_else(|| rejected("Fixed-step reduced bridge requires fallback"))?;
+        Ok([full, reduced])
+    }
+
     pub(super) async fn full_radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2], phases: &[Phases; 2])
         -> Result<[dc::DcOperatingPoint; 2], SolveError> {
-        if let Some(bridge) = self.plans.get().and_then(|p| p.bridge.as_ref())
+        if !reference_replay()
+            && let Some(bridge) = self.plans.get().and_then(|p| p.bridge.as_ref())
             && (!bridge.loaded() || reduced_bridge_enabled()) {
             if let Some(stages) = bridge.stages(self, seed, t[1], phases).await {
                 return Ok(stages);
             }
             progress::radau_fallback();
         }
-        self.radau_stages(seed, h, t, phases, StageAssembly::Automatic).await
+        let mode = if reference_replay() { StageAssembly::Full } else { StageAssembly::Automatic };
+        self.radau_stages(seed, h, t, phases, mode).await
+    }
+
+    pub(crate) async fn compare_port_stages(&self, seconds: f64)
+        -> Result<[[dc::DcOperatingPoint; 2]; 2], SolveError> {
+        let seed = &self.accepted;
+        let end = seed.time_seconds + seconds;
+        let h = end - seed.time_seconds;
+        let times = [seed.time_seconds + h / 3.0, end];
+        if !(seed.time_seconds < times[0] && times[0] < end && end.is_finite()) {
+            return Err(rejected("Expected representable stage times").into());
+        }
+        let phases = [self.phases_after(seed, h / 3.0).await?, self.phases_after(seed, h).await?];
+        let full = self.radau_stages(seed, h, times, &phases, StageAssembly::Full).await?;
+        let ports = self.radau_stages(seed, h, times, &phases, StageAssembly::RequirePorts).await?;
+        Ok([full, ports])
     }
 
     pub(super) async fn polish_bridge_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2],
@@ -379,14 +420,19 @@ impl TransientCircuit {
 
     pub(super) async fn radau_stages(&self, seed: &AcceptedState, h: f64, t: [f64; 2],
         phases: &[Phases; 2], mode: StageAssembly<'_>) -> Result<[dc::DcOperatingPoint; 2], SolveError> {
+        if !matches!(mode, StageAssembly::Partition(_)) {
+            ringing::network_solve(seed.time_seconds);
+        }
         let rule = if matches!(mode, StageAssembly::Lobatto) { Collocation::Lobatto } else { Collocation::Radau };
-        let full_equations = matches!(mode, StageAssembly::PolishBridge(_));
+        let full_equations = matches!(mode, StageAssembly::Full | StageAssembly::PolishBridge(_) | StageAssembly::Partition(_));
         progress::game_stage();
         if self.branches.iter().any(|b| matches!(b.element,Element::Mixer{..}|Element::RadioTransmitter{..})) {
             progress::carrier_step(false);
         }
         let end = t[1];
-        if !full_equations && rule == Collocation::Radau && let Some(plan) = self.linear_storage_plan().await? {
+        if !full_equations && rule == Collocation::Radau && let Some(plan) = self.linear_storage_plan().await?
+            && (!matches!(mode, StageAssembly::RequirePorts) || self.layout.series.as_ref()
+                .is_some_and(|p| p.reduces_linear_stages())) {
             let n = self.layout.size;
             let forcing = matches!(mode, StageAssembly::Automatic).then(|| self.radau_forcing(seed, h))
                 .flatten().map(|f| f.storage_rows(&self.branches));
@@ -549,6 +595,21 @@ impl TransientCircuit {
             }
             Ok(())
         };
+
+        if let StageAssembly::Partition(block) = mode {
+            let cutsets = self.short_step_cutsets(&history, h)?;
+            let stages = block.solve(self, x, cutsets.as_deref().map_or(&[][..], Vec::as_slice),
+                |x, delta, jac, residual, tolerance| {
+                    for i in 0..self.branches.len() {
+                        stamp(i, x, delta, Some(&mut *jac), residual, tolerance)?;
+                    }
+                    Ok(())
+                }).await?;
+            return Ok([
+                dc::point(&self.branches, t[0], &self.layout, &stages[..n]).await?,
+                dc::point(&self.branches, t[1], &self.layout, &stages[n..]).await?,
+            ]);
+        }
 
         // Eliminate i = I(v) from terminal KCL. Neither the junction law nor its
         // differential conductance depends on temperature. Recover current and the
@@ -713,7 +774,8 @@ impl TransientCircuit {
         let iteration_limit = if matches!(mode, StageAssembly::PolishBridge(_)) { 3 } else { 20 };
         while iterations < iteration_limit {
             checkpoint().await;
-            progress::newton_iteration();
+            crate::solver::replay_profile::full_newton_iteration();
+            let _iteration = progress::newton_iteration();
             let assembly = progress::timer();
             jacobian.restore_rows(&fixed, &changing);
             tolerance.clone_from(&base_tolerance);
@@ -799,7 +861,11 @@ impl TransientCircuit {
             };
             let dx = match reduced {
                 Some(dx) => dx,
+                None if matches!(mode, StageAssembly::RequirePorts) => {
+                    return Err(rejected("Port stage comparison requires a successful reduced solve").into());
+                }
                 None if reduction.is_some() => {
+                    let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::StageFallback);
                     jacobian.solve_after_reduction(&rhs, symbolic).await.map_err(SolveError::radau_newton)?
                 }
                 None if affine.is_some() => affine.as_ref().unwrap().solve(&rhs,symbolic).await.map_err(SolveError::radau_newton)?,
@@ -831,6 +897,7 @@ impl TransientCircuit {
                 alpha = alpha.min(junction.damping(&x[..n], &dx[..n]));
                 alpha = alpha.min(junction.damping(&x[n..], &dx[n..]));
             }
+            crate::solver::replay_profile::radau_update(alpha, residual_norm);
             for (r, correction) in dx.into_iter().enumerate() {
                 let change = alpha * correction;
                 delta[r] += change;

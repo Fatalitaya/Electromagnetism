@@ -18,6 +18,7 @@ import static com.electromagnetism.integration.cee.BranchIds.branchId;
 /** One pole pair, shorted rotor windings, all currents referred to the stationary stator axes. */
 public final class NativeInductionMotor {
     private static final double RUN_CAPACITANCE_FARADS = 0.0047;
+    private static final boolean MAP_ROTOR_LOAD = "1".equals(System.getenv("EM_INDUCTION_ROTOR_LOAD"));
     static final double CORE_LOSS_OHMS = 10_000;
     private static final double COUPLING_FACTOR = 0.9;
     private static final double OPERATING_SLIP = 0.1;
@@ -89,7 +90,8 @@ public final class NativeInductionMotor {
                 from = next;
             }
         }
-        double rotorOhms = motor.rotorResistance(resistance, inductance, mutual, RUN_CAPACITANCE_FARADS);
+        double rotorOhms = MAP_ROTOR_LOAD
+                ? motor.rotorResistance(resistance, inductance, mutual, RUN_CAPACITANCE_FARADS) : resistance;
         for (int i = 0; i < axes; i++) {
             context.branches().add(new Branch(branchId(device, "windings/" + i), stator[i], common, "coupled_windings",
                     Map.of("primaryHenries", inductance, "secondaryHenries", inductance, "mutualHenries", mutual,
@@ -174,7 +176,7 @@ public final class NativeInductionMotor {
         double available = NativeLinearBridge.inductionTorqueCapacity(supplyPhasors, hz, shaft.radiansPerSecond(),
                 ModConfigs.server().nativeMotorWindingOhms.getF(), parameters.get("primaryHenries"), parameters.get("mutualHenries"),
                 RUN_CAPACITANCE_FARADS);
-        motor.acceptSupply(supplyPhasors, hz);
+        if (MAP_ROTOR_LOAD) motor.acceptSupply(supplyPhasors, hz);
         motor.acceptElectricalDrive(Math.copySign(Math.rint(rpm * 16) / 16, rotation),
                 shaft, available);
     }

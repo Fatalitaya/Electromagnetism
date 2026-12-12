@@ -178,7 +178,7 @@ impl Plans {
                 Arc::new(Layout::compile_island(&branches, independent_trajectory)?)
             };
             let rc = rc::Response::compile(&branches, &layout).await?;
-            let two_state = if rc.is_none() {
+            let two_state = if rc.is_none() && !super::reference_replay() {
                 two_state::Response::compile(&branches, &layout).await.ok().flatten().map(Arc::new)
             } else { None };
             if single && rc.is_none() && two_state.is_none() {

@@ -27,6 +27,7 @@ thread_local! {
 
 /// Forward-oriented junction voltages use global Newton coordinates. A missing node is ground.
 pub(super) struct Junction {
+    kind: &'static str,
     anode: Option<usize>,
     cathode: Option<usize>,
     thermal_volts: f64,
@@ -36,21 +37,21 @@ pub(super) struct Junction {
 impl Junction {
     pub(super) fn collect(branch: &DcBranch, map: &[Option<usize>], out: &mut Vec<Self>) {
         use crate::model::{element::Element, rectifier::Rectifier};
-        let mut add = |a: usize, c: usize, reverse: bool, vt: f64, saturation: f64| {
+        let mut add = |kind, a: usize, c: usize, reverse: bool, vt: f64, saturation: f64| {
             let (anode, cathode) = if reverse { (map[c], map[a]) } else { (map[a], map[c]) };
             let critical_volts = vt * (vt.ln() - saturation.ln() - std::f64::consts::LN_2 / 2.0);
-            out.push(Self { anode, cathode, thermal_volts: vt, critical_volts });
+            out.push(Self { kind, anode, cathode, thermal_volts: vt, critical_volts });
         };
         match &branch.element {
             Element::Diode { saturation_amperes, thermal_volts, .. } =>
-                add(0, 1, false, *thermal_volts, *saturation_amperes),
+                add("diode", 0, 1, false, *thermal_volts, *saturation_amperes),
             Element::Rectifier(_) =>
-                add(0, 1, false, Rectifier::FORWARD_THERMAL_VOLTS, Rectifier::FORWARD_SATURATION_AMPERES),
+                add("rectifier", 0, 1, false, Rectifier::FORWARD_THERMAL_VOLTS, Rectifier::FORWARD_SATURATION_AMPERES),
             Element::Bipolar(m) => {
-                add(3, 1, m.pnp, m.thermal_volts, m.saturation_amperes);
-                add(3, 0, m.pnp, m.thermal_volts, m.saturation_amperes);
+                add("bipolar", 3, 1, m.pnp, m.thermal_volts, m.saturation_amperes);
+                add("bipolar", 3, 0, m.pnp, m.thermal_volts, m.saturation_amperes);
             }
-            Element::Mosfet(m) => add(1, 0, m.p_channel, m.thermal_volts, m.saturation_amperes),
+            Element::Mosfet(m) => add("mosfet", 1, 0, m.p_channel, m.thermal_volts, m.saturation_amperes),
             _ => {}
         }
     }
@@ -277,7 +278,7 @@ pub(super) async fn solve_compiled_async(
             return dc::point(branches, time, layout, &values).await.map_err(Into::into);
         }
     }
-    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, |i, values| evaluate(&branches[i], values).map(NewtonRows::Element)).await?;
+    let (x, _) = iterate(branches, layout, initial_voltage_rows, step, x, true, |i, values| evaluate(&branches[i], values).map(NewtonRows::Element)).await?;
     dc::point(branches, time, layout, &x).await.map_err(Into::into)
 }
 
@@ -348,7 +349,7 @@ async fn evaluate_batch(
 
 async fn iterate(
     branches: &[DcBranch], layout: &Coordinates, initial_voltage_rows: &[InitialVoltageRow],
-    step: Option<(&StepPlan, f64)>, mut x: Vec<f64>,
+    step: Option<(&StepPlan, f64)>, mut x: Vec<f64>, full_coordinates: bool,
     evaluate: impl Fn(usize, &[f64]) -> Result<NewtonRows, super::SolveError> + Sync,
 ) -> Result<(Vec<f64>, Vec<f64>), super::SolveError> {
     let n = layout.size;
@@ -602,7 +603,8 @@ async fn iterate(
     let mut rhs = Vec::with_capacity(n);
     assemble(&x, &mut system, direct, None).await?;
     for _ in 0..ITERATIONS {
-        super::progress::newton_iteration();
+        if full_coordinates { super::replay_profile::full_newton_iteration(); }
+        let _iteration = super::progress::newton_iteration();
         let mut residual_norm = norm(&system.0, &system.2);
         if !direct && residual_norm <= 1.0 {
             // Before accepting a candidate, check the residual and undamped correction on the
@@ -693,13 +695,17 @@ async fn iterate(
         }
         if chord { reuse_count += 1; }
         let mut alpha = 1.0_f64;
+        let mut damping_device = "unlimited";
         for junction in junctions {
             super::cooperative::checkpoint().await;
             let bound = junction.damping(&x, &correction);
-            alpha = alpha.min(bound);
+            if bound < alpha { alpha = bound; damping_device = junction.kind; }
         }
         let mut accepted = false;
+        let mut attempts = 0;
+        let mut halvings = 0;
         for _ in 0..BACKTRACKS {
+            attempts += 1;
             super::progress::backtrack();
             trial.clear();
             trial.extend(x.iter().zip(&correction).map(|(v, d)| v + alpha * d));
@@ -710,18 +716,22 @@ async fn iterate(
                     Err(error) => {
                         if chord && error.retryable() { break; }
                         if !error.retryable() { return Err(error); }
+                        halvings += 1;
                         alpha *= 0.5;
                         continue;
                     }
                 };
                 if chord && merit > 0.5 * residual_norm { break; }
                 if search.accepts(merit) {
+                    super::replay_profile::newton_damping(alpha);
                     accepted = true;
                     break;
                 }
             }
+            halvings += 1;
             alpha *= 0.5;
         }
+        super::replay_profile::line_search(damping_device, attempts, halvings);
         if alpha < 1.0 || (chord && !accepted) { cached = None; }
         if !accepted && chord { continue; }
         if !accepted {

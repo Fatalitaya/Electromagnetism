@@ -7,6 +7,7 @@ impl Plan {
     }
 
     pub(super) fn winding_blocker(&self, c: &TransientCircuit) -> Option<&'static str> {
+        if radau::reference_replay() { return Some("reference-replay"); }
         if !c.accepted.sampler.channels.is_empty() { return Some("sampled-winding"); }
         if !self.reference.linear_electrical_storage { return Some("nonlinear-winding-network"); }
         if c.accepted.time_seconds < *self.retry_after.lock().unwrap() { return Some("winding-retry-delay"); }

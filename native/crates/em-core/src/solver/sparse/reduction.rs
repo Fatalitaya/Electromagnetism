@@ -212,6 +212,7 @@ impl Reduced {
     async fn solve_with(&self, matrix: &Matrix, original: &Matrix, rhs: &[f64], cache: Option<&FactorCache>, preconditioned: bool)
         -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() { return Err(crate::solver::permanent("Invalid series system dimension")); }
+        let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::ReducedRecovery);
         let record = |outcome| {
             if preconditioned { crate::solver::progress::factor_update(outcome); }
         };
@@ -223,12 +224,13 @@ impl Reduced {
         // equation a large componentwise relative error. Refine against the full
         // Jacobian using the existing factors, checking every original row again.
         for attempt in 0..=2 {
-            let Some((_, error)) = Self::first_backward_error(original, rhs, &x).await else {
+            let Some((row, error)) = Self::first_backward_error(original, rhs, &x).await else {
                 record(FactorUpdate::Accepted);
                 return Ok(Some(x));
             };
             if attempt == 2 || !error.is_finite() || !cache.is_some_and(|factors| factors.get().is_some()) {
                 record(if error.is_finite() && attempt == 2 { FactorUpdate::RejectedLimit } else { FactorUpdate::RejectedResidual });
+                if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }
             let mut defect = Vec::with_capacity(rhs.len());
@@ -244,6 +246,7 @@ impl Reduced {
                 for (value, change) in x.iter_mut().zip(correction) { *value += change; }
             } else {
                 record(if defect.iter().all(|r| r.is_finite()) { FactorUpdate::RejectedSubstitution } else { FactorUpdate::RejectedResidual });
+                if !preconditioned { crate::solver::replay_profile::failed_recovery_row(row, original, rhs); }
                 break;
             }
         }
@@ -293,6 +296,7 @@ impl Reduced {
     }
 
     async fn first_backward_error(original: &Matrix, rhs: &[f64], x: &[f64]) -> Option<(usize, f64)> {
+        let _timer = crate::solver::replay_profile::Timer::start(crate::solver::replay_profile::Section::BackwardError);
         for (row, &value) in rhs.iter().enumerate() {
             checkpoint().await;
             let (product, magnitude) = original.product_and_magnitude(row, x);

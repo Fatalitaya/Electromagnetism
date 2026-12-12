@@ -114,6 +114,7 @@ impl Response {
                 | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Windings(_)
                 | Element::Regulator(_) | Element::ThermalResistor(_) | Element::TappedWire(_) => {}
                 _ => {
+                    super::super::replay_profile::harmonic_unsupported(branch);
                     return Err("unsupported-device");
                 }
             }
@@ -545,7 +546,8 @@ impl RadauForcing<'_> {
 
 impl TransientCircuit {
     pub(super) fn radau_forcing(&self, seed: &AcceptedState, h: f64) -> Option<RadauForcing<'_>> {
-        if !self.linear_plan.get().is_some_and(|plan| plan.as_ref().is_none_or(|p| p.supports_winding_forcing())) {
+        if radau::reference_replay()
+            || !self.linear_plan.get().is_some_and(|plan| plan.as_ref().is_none_or(|p| p.supports_winding_forcing())) {
             return None;
         }
         let plan = self.harmonic.get()?.as_ref().ok()?;
@@ -667,7 +669,8 @@ impl TransientCircuit {
     }
 
     fn cold_winding_window(&self) -> bool {
-        self.accepted.sampler.channels.is_empty()
+        !radau::reference_replay()
+            && self.accepted.sampler.channels.is_empty()
             && self.layout.size <= 1024
             && self.branches.iter().any(|b| matches!(b.element, Element::FieldShaft { .. } | Element::AcShaft { .. }))
             && self.branches.iter().any(|b| matches!(b.element, Element::Windings(_)))
@@ -706,6 +709,7 @@ impl TransientCircuit {
             else { None };
         if let Some(reason) = disabled {
             super::super::progress::harmonic_plan(reason);
+            super::super::replay_profile::harmonic_decision(reason);
             return Ok(None);
         }
         if self.harmonic.get().is_none() {
@@ -730,6 +734,7 @@ impl TransientCircuit {
         let plan = match self.harmonic.get().expect("examined harmonic plan") {
             Err(reason) => {
                 super::super::progress::harmonic_plan(reason);
+                super::super::replay_profile::harmonic_decision(reason);
                 return Ok(None);
             }
             Ok(plan) => plan,
@@ -748,13 +753,16 @@ impl TransientCircuit {
         if plan.due(self) {
             if let Ok(Some(trial)) = plan.candidate(self, end, accuracy).await {
                 super::super::progress::harmonic_trial();
+                super::super::replay_profile::harmonic_decision("periodic-candidate");
                 return Ok(Some(trial));
             }
             if !plan.reference.requires_cycle_validation && self.accepted.sampler.channels.is_empty() && let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await {
                 super::super::progress::mixed_interval();
+                super::super::replay_profile::harmonic_decision("mixed-candidate");
                 return Ok(Some(trial));
             }
             super::super::progress::periodic_fallback();
+            super::super::replay_profile::harmonic_decision("periodic-fallback");
             *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
             if end - self.accepted.time_seconds > self.source_step_limit() {
                 return Err(rejected("Periodic candidate requires transient resolution").into());
@@ -764,15 +772,19 @@ impl TransientCircuit {
             match plan.winding_window(self, end, accuracy).await {
                 Ok(Some(trial)) => {
                     super::super::progress::mixed_interval();
+                    super::super::replay_profile::harmonic_decision("winding-candidate");
                     return Ok(Some(trial));
                 }
                 Err(error) if !error.retryable() => return Err(error),
                 _ => {}
             }
+            super::super::replay_profile::harmonic_decision("winding-fallback");
             *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
             if end - self.accepted.time_seconds > self.source_step_limit() {
                 return Err(rejected("Winding window requires transient subdivision").into());
             }
+        } else {
+            super::super::replay_profile::harmonic_decision("short-winding-window");
         }
         Ok(None)
     }

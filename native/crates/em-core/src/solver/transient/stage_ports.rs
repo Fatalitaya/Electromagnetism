@@ -326,7 +326,7 @@ impl TransientCircuit {
         let mut residual = Vec::with_capacity(ports);
         for iteration in 0..20 {
             checkpoint().await;
-            crate::solver::progress::newton_iteration();
+            let _iteration = crate::solver::progress::newton_iteration();
             let mut laws = evaluate(&port_values);
             for (law, old) in laws.iter_mut().zip(&initial) {
                 law.0 -= old.0;
@@ -389,6 +389,7 @@ impl TransientCircuit {
                 .iter()
                 .map(|j| j.damping(&port_values, &dx))
                 .fold(1.0, f64::min);
+            crate::solver::replay_profile::newton_damping(alpha);
             for (v, d) in port_values.iter_mut().zip(dx) {
                 *v += alpha * d;
             }

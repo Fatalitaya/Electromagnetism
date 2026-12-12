@@ -7,6 +7,8 @@ pub mod newton;
 pub mod sparse;
 pub mod transient;
 pub(crate) mod progress;
+pub mod replay_profile;
+pub use progress::{last_advance_profile, profile_advance, profile_trial_limits, AdvanceProfile};
 
 pub(crate) mod cooperative;
 pub use cooperative::with_helper;

@@ -155,7 +155,8 @@ impl Response {
     ) -> Option<AcceptedState> {
         let before = &circuit.accepted;
         let duration = end - before.time_seconds;
-        if !duration.is_finite() || duration <= 0.0 || !before.sampler.channels.is_empty() {
+        if !duration.is_finite() || duration <= 0.0 || !before.sampler.channels.is_empty()
+            || before.measurements.branches.iter().any(|m| m.pilot_quadrature.is_some()) {
             return None;
         }
         // Each span has at most 64 extrema of either modal signal. Carry
@@ -518,5 +519,65 @@ impl Window {
             }
         }
         (sum.is_finite() && magnitude * f64::EPSILON <= 1e-12 * (1.0 + sum.abs())).then_some(sum)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::cooperative::complete;
+    use crate::state::{InitialConditions, InitialStorage};
+    use em_protocol::contract::DeviceId;
+
+    // Discharge a 1 F capacitor through a series resistor and 1 H inductor.
+    fn discharge(resistance_ohms: f64) -> TransientCircuit {
+        let port = |n| PortId {
+            device: DeviceId { instance: Id([0, n]), generation: 0 },
+            terminal: 0,
+        };
+        let branch = |n, a, b, element| DcBranch {
+            id: Id([1, n]), positive: port(a), negative: port(b), additional_ports: vec![], element,
+        };
+        let branches = vec![
+            branch(0, 1, 0, Element::Capacitor { farads: 1.0 }),
+            branch(1, 1, 2, Element::Inductor { henries: 1.0 }),
+            branch(2, 2, 0, Element::Resistor { ohms: resistance_ohms }),
+        ];
+        let initial = InitialConditions::from([
+            (branches[0].id, InitialStorage::ChargeCoulombs(1.0)),
+            (branches[1].id, InitialStorage::FluxWebers(0.0)),
+        ]);
+        TransientCircuit::new(branches, Some(&initial)).unwrap()
+    }
+
+    #[test]
+    fn discharge_matches_closed_form_for_real_and_oscillatory_modes() {
+        let t = 0.75_f64;
+        let slow = (-0.5 * t).exp();
+        let fast = (-2.0 * t).exp();
+        let omega = 3.0_f64.sqrt() / 2.0;
+        let (sin, cos) = (omega * t).sin_cos();
+        let accuracy = Accuracy {
+            relative: 1e-3, voltage: 1e-6, current: 1e-9,
+            charge: 1e-15, flux: 1e-12, energy: 1e-9, minimum_step: 1e-12,
+        };
+        for (ohms, volts, amps) in [
+            (2.5, (4.0 * slow - fast) / 3.0, 2.0 * (slow - fast) / 3.0),
+            (1.0, slow * (cos + sin / (2.0 * omega)), slow * sin / omega),
+        ] {
+            let circuit = discharge(ohms);
+            let response = complete(Response::compile(&circuit.branches, &circuit.layout)).unwrap().unwrap();
+            let state = complete(async { Ok(response.advance(&circuit, t, accuracy).await) }).unwrap().unwrap();
+            assert!((state.operating_point.branches[0].voltage - volts).abs() < 1e-11);
+            assert!((state.operating_point.branches[1].current - amps).abs() < 1e-11);
+            let heat_joules = 0.5 * (1.0 - volts * volts - amps * amps);
+            assert!((state.measurements.branches[2].dissipated_joules - heat_joules).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn repeated_pole_falls_back_to_transient_solver() {
+        let circuit = discharge(2.0);
+        assert!(complete(Response::compile(&circuit.branches, &circuit.layout)).unwrap().is_none());
     }
 }

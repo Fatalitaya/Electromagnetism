@@ -49,6 +49,7 @@ impl TransientCircuit {
             };
             let mut next = (start + limit).min(end);
             if !policy.backward_euler() && !analytic && !sampled_radio && envelope.is_none()
+                && !super::super::reference_replay()
             {
                 next = next.min(start + seed.choke_step_limit(next - start, accuracy.minimum_step));
             }
