@@ -11,6 +11,7 @@ use crate::{
 use em_protocol::contract::Diagnostic;
 
 mod collocation;
+pub(crate) mod choke_mode;
 pub(crate) use collocation::Collocation;
 mod islands;
 mod broadcast;
@@ -22,6 +23,7 @@ mod harmonic;
 mod cycle;
 mod radau;
 pub mod ringing;
+pub(crate) use radau::StageAssemblyCache;
 pub(crate) use radau::reference_replay;
 #[cfg(feature = "bdf-window-observations")]
 pub(crate) mod bdf;
@@ -100,7 +102,7 @@ pub struct TransientCircuit {
     pub(crate) linear_plan: std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<linear_storage::Plan>>>>,
     pub(crate) newton_plan: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::newton::StepPlan>>>,
     pub(crate) qualification: harmonic::Qualification,
-    pub(crate) harmonic: std::sync::Arc<std::sync::OnceLock<Option<harmonic::Plan>>>,
+    pub(crate) harmonic: std::sync::Arc<std::sync::OnceLock<Result<harmonic::Plan, &'static str>>>,
     pub(crate) plans: std::sync::Arc<std::sync::OnceLock<islands::Plans>>,
 }
 
@@ -477,6 +479,9 @@ impl TransientCircuit {
                     && std::mem::discriminant(&next.element) == std::mem::discriminant(&old.element)
                     && next.element.unknown_count() == old.element.unknown_count()
                     && next.element.shunt_conductance().is_some() == old.element.shunt_conductance().is_some()
+                    && (!crate::topology::passive::enabled()
+                        || matches!(next.element, Element::DcVoltageSource { volts: 0.0 })
+                            == matches!(old.element, Element::DcVoltageSource { volts: 0.0 }))
                     && next.element.fixed_resistance_thermal_row() == old.element.fixed_resistance_thermal_row()
                     && next.element.internal_state() == old.element.internal_state()
                     && next.element.electrical_edges() == old.element.electrical_edges()
@@ -815,7 +820,7 @@ impl TransientCircuit {
         accuracy.validate()?;
         super::progress::refinement(0);
         if world_tick && accuracy.gameplay() && self.cycle_ready() {
-            return self.cycle_trial(end,accuracy).await;
+            if self.whole_cycle_bins(end) { return self.cycle_trial(end, accuracy).await; }
         }
         if world_tick && accuracy.gameplay() && !self.constant_electrical() {
             self.prepare_game_units().await?;

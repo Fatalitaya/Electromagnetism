@@ -92,6 +92,12 @@ pub struct AdvanceProfile {
     pub recovery_failures: u64,
     pub second_rhs_solves: u64,
     pub factor_hits: u64,
+    pub factor_update_attempts: u64,
+    pub factor_update_accepted: u64,
+    pub factor_update_rejected_contraction: u64,
+    pub factor_update_rejected_residual: u64,
+    pub factor_update_rejected_limit: u64,
+    pub factor_update_rejected_substitution: u64,
     pub factor_us: u128,
     pub assembly_us: u128,
     pub substitution_us: u128,
@@ -101,6 +107,13 @@ pub struct AdvanceProfile {
     pub localization_validation_us: u128,
     pub localization_newton_iterations: u64,
     pub localization_factorizations: u64,
+}
+impl AdvanceProfile {
+    /// Attempts, accepted updates, then contraction, residual, iteration and substitution failures.
+    pub fn factor_update_counts(&self) -> [u64; 6] {
+        [self.factor_update_attempts, self.factor_update_accepted, self.factor_update_rejected_contraction,
+            self.factor_update_rejected_residual, self.factor_update_rejected_limit, self.factor_update_rejected_substitution]
+    }
 }
 thread_local! {
     static LAST: std::cell::Cell<AdvanceProfile> = Default::default();
@@ -191,6 +204,7 @@ pub(super) struct Progress {
     mixed_intervals: u64,
     periodic_fallbacks: u64,
     newton_trials: u64,
+    newton_element_batches: u64,
     largest_error: f64,
     error_branch: Option<Id>,
     error_quantity: &'static str,
@@ -219,6 +233,7 @@ pub(super) struct Progress {
     substitution: Duration,
     factorizations: u64,
     cache_hits: u64,
+    factor_updates: [u64; 5],
     reduced_factorizations: u64,
     recovery_failures: u64,
     second_rhs_solves: u64,
@@ -238,12 +253,12 @@ pub(crate) fn begin(request: Advance) -> Guard {
         errors: Default::default(), request, started: now, reported: now, time: request.accepted_start,
         step: 0.0, smallest_step: f64::INFINITY, work: AdvanceWork::default(),
         plan: (0,0,0,0,"unexamined"), final_validation: Duration::ZERO, failed_probes: 0, localization: [Duration::ZERO; 2], localization_counts: [0; 5],
-        newton_iterations: 0, backtracks: 0, linear_solves: 0,
+        newton_iterations: 0, backtracks: 0, linear_solves: 0, newton_element_batches: 0,
         fast_trials: 0, harmonic_trials: 0, mixed_intervals: 0, periodic_fallbacks: 0, newton_trials: 0, largest_error: 0.0, error_branch: None,
         error_quantity: "", step_limits: [0; 5], trajectory_time: [Duration::ZERO; 3], refinement: [0; 5], harmonic_plan: "unexamined", limiting_components: Default::default(), radau_fallbacks: 0, phase: "advance", last_failure: None,
         profile: PROFILE.get() || std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some(),
         assembly: Duration::ZERO, factorization: Duration::ZERO, substitution: Duration::ZERO,
-        factorizations: 0, cache_hits: 0, reduced_factorizations: 0, recovery_failures: 0, second_rhs_solves: 0, winding_error: None, largest_matrix: 0, largest_factor: 0, peak_nonzeros: 0,
+        factor_updates: [0; 5], factorizations: 0, cache_hits: 0, reduced_factorizations: 0, recovery_failures: 0, second_rhs_solves: 0, winding_error: None, largest_matrix: 0, largest_factor: 0, peak_nonzeros: 0,
     }));
     Guard
 }
@@ -264,7 +279,7 @@ impl Progress {
             self.substitution.as_micros(), self.factorizations, self.cache_hits,
             self.largest_matrix, self.largest_factor, self.peak_nonzeros, self.harmonic_trials, self.mixed_intervals, self.periodic_fallbacks, self.error_quantity, self.step_limits[0], self.step_limits[1], self.step_limits[2], self.step_limits[3], self.step_limits[4], self.trajectory_time[0].as_micros(), self.trajectory_time[1].as_micros(), self.trajectory_time[2].as_micros(), dominant_limiter, self.radau_fallbacks, self.localization[0].as_micros(), self.localization[1].as_micros(), self.localization_counts[0], self.localization_counts[1], self.localization_counts[2], self.localization_counts[3], self.localization_counts[4], self.plan.0, self.plan.1, self.plan.2, self.plan.3, self.plan.4, self.final_validation.as_micros(), self.failed_probes, self.harmonic_plan, self.refinement[0], self.refinement[1], self.refinement[2], self.refinement[3], self.refinement[4],self.symbolic_rebuilds,self.sample_points,self.carrier_steps,self.envelope_steps,self.max_reduced_unknowns,self.game_stages,self.fixed_assembly.as_micros(),self.fixed_cache_hits,self.sampling.as_micros(),self.envelope_validation.as_micros(),
         );
-        let line = format!("{line} rejection_counts={:?} first_rejection={:?} last_rejection={:?} window_maximum={:?}", self.limiting_components, self.errors.first_rejected, self.errors.rejected, self.errors.maximum);
+        let line = format!("{line} newton_element_batches={} rejection_counts={:?} first_rejection={:?} last_rejection={:?} window_maximum={:?}", self.newton_element_batches, self.limiting_components, self.errors.first_rejected, self.errors.rejected, self.errors.maximum);
         if let Some((id, values, _)) = self.winding_error {
             let _ = writeln!(std::io::stderr().lock(),
                 "[em-winding-error] branch={id:?} coarse_minus_fine_dot_v={} return_v={} differential_v={} common_v={} secondary_a={} primary_wb={} secondary_wb={} stored_j={}",
@@ -356,6 +371,18 @@ pub(super) fn winding_error(id: Id, score: f64, values: impl FnOnce() -> [f64; 8
         }
     });
 }
+pub(super) enum FactorUpdate {
+    Accepted,
+    RejectedContraction,
+    RejectedResidual,
+    RejectedLimit,
+    RejectedSubstitution,
+}
+
+pub(super) fn factor_update(outcome: FactorUpdate) {
+    update(|p| p.factor_updates[outcome as usize] += 1);
+}
+
 pub(super) fn recovery_failed() { update(|p| p.recovery_failures += 1); }
 pub(super) fn game_stage() { update(|p| p.game_stages+=1); }
 pub(crate) fn samples(count: usize) { update(|p| p.sample_points+=count as u64); }
@@ -392,6 +419,7 @@ pub(crate) fn mixed_interval() { update(|p| p.mixed_intervals += 1); }
 pub(crate) fn periodic_fallback() { update(|p| p.periodic_fallbacks += 1); }
 pub(crate) fn fast_trial() { update(|p| p.fast_trials += 1); }
 pub(crate) fn newton_trial() { update(|p| p.newton_trials += 1); }
+pub(super) fn newton_element_batch() { update(|p| p.newton_element_batches += 1); }
 pub(crate) fn accuracy_failure(reason: &str, branches: &[super::dc::DcBranch]) -> String {
     let history = errors();
     let mut message = reason.to_string();
@@ -488,6 +516,12 @@ pub(crate) fn complete(time: f64, work: AdvanceWork, diagnostic: &Diagnostic) {
             radau_fallbacks: p.radau_fallbacks,
             newton_iterations: p.newton_iterations, backtracks: p.backtracks, linear_solves: p.linear_solves,
             reduced_factorizations: p.reduced_factorizations, recovery_failures: p.recovery_failures,
+            factor_update_attempts: p.factor_updates.iter().sum(),
+            factor_update_accepted: p.factor_updates[0],
+            factor_update_rejected_contraction: p.factor_updates[1],
+            factor_update_rejected_residual: p.factor_updates[2],
+            factor_update_rejected_limit: p.factor_updates[3],
+            factor_update_rejected_substitution: p.factor_updates[4],
             second_rhs_solves: p.second_rhs_solves, factor_hits: p.cache_hits,
             factorizations: p.factorizations, factor_us: p.factorization.as_micros(),
             assembly_us: p.assembly.as_micros(), substitution_us: p.substitution.as_micros(),
@@ -570,6 +604,7 @@ pub(super) fn merge_worker(worker: Option<Progress>) {
             }
             p.game_stages+=w.game_stages;
             p.symbolic_rebuilds+=w.symbolic_rebuilds;
+            for (total, worker) in p.factor_updates.iter_mut().zip(w.factor_updates) { *total += worker; }
             p.sampling+=w.sampling; p.envelope_validation+=w.envelope_validation;
             p.fixed_assembly+=w.fixed_assembly; p.fixed_cache_hits+=w.fixed_cache_hits;
             p.sample_points+=w.sample_points;
@@ -580,6 +615,7 @@ pub(super) fn merge_worker(worker: Option<Progress>) {
             p.radau_fallbacks += w.radau_fallbacks;
             p.newton_iterations += w.newton_iterations;
             p.newton_trials += w.newton_trials;
+            p.newton_element_batches += w.newton_element_batches;
             p.fast_trials += w.fast_trials;
             p.backtracks += w.backtracks;
             p.linear_solves += w.linear_solves;

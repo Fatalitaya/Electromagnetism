@@ -246,6 +246,7 @@ final class NativeWireCodec {
             }
             case "radio_transmitter" -> radioModel();
             case "voltage_controlled_gain" -> new Model(34,"fullScaleVolts","biasRatio","spanRatio");
+            case "ideal_transformer" -> new Model(36,"secondaryTurnsPerPrimaryTurn");
             case "antenna_pair" -> new Model(35,"conductanceSiemens","coupling");
             case "carrier_mixer" -> new Model(25,"frequencyHz","phaseRadians","ratio");
             case "audio_source" -> audioModel();
@@ -293,7 +294,7 @@ final class NativeWireCodec {
         if(name.equals("tapped_wire")){double count=values.getOrDefault("portCount",Double.NaN);if(!Double.isFinite(count)||count!=Math.rint(count)||count<2||count>32)throw rejected("Invalid tapped conductor ports");return (int)count;}
         return portCount(name);
     }
-    private static int portCount(String name) { int tag=model(name).tag(); return tag==34?6:(tag==35 || tag==11 || tag==29 || tag==17 || tag==19 || tag==25 || tag==26 || tag==27 || tag==28)?4:(tag>=7 && tag<=10 || tag==14 || tag==16 || tag==22)?3:2; }
+    private static int portCount(String name) { int tag=model(name).tag(); return tag==34?6:(tag==36 || tag==35 || tag==11 || tag==29 || tag==17 || tag==19 || tag==25 || tag==26 || tag==27 || tag==28)?4:(tag>=7 && tag<=10 || tag==14 || tag==16 || tag==22)?3:2; }
     static double[] parameters(String name, Map<String, Double> values) {
         Model model = model(name);
         if (!values.keySet().equals(Set.of(model.parameters()))) throw rejected("Unexpected/missing SI parameters for " + name);

@@ -10,7 +10,7 @@ pub(super) async fn solve(
     ports: &SeriesPorts,
     step: Option<(&StepPlan, f64)>,
     x: &[f64],
-    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, SolveError>,
+    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, SolveError> + Sync,
 ) -> Result<Option<Vec<f64>>, SolveError> {
     let Some(mut laws) = dc::PortLaws::compile(branches, ports, |b| evaluate(b, &[0.0; 3])).await?
     else {
@@ -55,7 +55,7 @@ pub(super) async fn solve(
         return Ok(None);
     };
     laws.restore_shunts(ports, layout, &mut full);
-    let mut valid = true;
+    let mut valid = ports.parallel_balanced(branches, &layout.mappings, &full);
     let mut full_correction = vec![0.0; layout.size];
     for (&r, &d) in ports.kept.iter().zip(&correction) {
         full_correction[r] = d;
@@ -120,29 +120,13 @@ pub(super) async fn solve(
     Ok(valid.then_some(full))
 }
 
-fn affine(residual: [f64; 3], jacobian: [f64; 9]) -> Evaluation {
-    Evaluation {
-        residual: residual.to_vec(),
-        residual_jacobian: jacobian.to_vec(),
-        residual_units: vec![
-            ResidualUnit::Ampere,
-            ResidualUnit::Ampere,
-            ResidualUnit::Volt,
-        ],
-        charge: vec![0.0; 3],
-        charge_jacobian: vec![0.0; 9],
-        stored_joules: 0.0,
-        dissipated_watts: 0.0,
-    }
-}
-
 fn evaluate_port(
     ports: &SeriesPorts,
     laws: &dc::PortLaws,
     i: usize,
     values: &[f64],
     evaluate: impl Fn(usize, &[f64]) -> Result<Evaluation, SolveError>,
-) -> Result<Evaluation, SolveError> {
+) -> Result<NewtonRows, SolveError> {
     if let Some(j) = ports.path_for[i] {
         let (ohms, volts) = laws.ports[j];
         // A pure source uses the same KCL rows and voltage pivot as a resistor.
@@ -157,16 +141,16 @@ fn evaluate_port(
             e.residual_jacobian[10] -= ohms;
             e.residual_jacobian[11] *= seg.sign;
             e.residual_jacobian[14] *= seg.sign;
-            return Ok(e);
+            return Ok(NewtonRows::Element(e));
         }
-        Ok(affine(
+        Ok(NewtonRows::Affine(
             [amps, -amps, values[0] - values[1] - volts - ohms * amps],
             [0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, -1.0, -ohms],
         ))
     } else if ports.coordinates.mappings[i][2].is_none() {
-        let (g, offset) = laws.segments[i];
+        let (g, offset) = laws.shunt_stamp(i);
         let amps = g * (values[0] - values[1]) + offset;
-        Ok(affine(
+        Ok(NewtonRows::Affine(
             [amps, -amps, 0.0],
             [g, -g, 0.0, -g, g, 0.0, 0.0, 0.0, 0.0],
         ))
@@ -180,8 +164,8 @@ fn evaluate_port(
         local[output] = input.map_or(0.0, |j| -local[j]);
         let mut e = evaluate(i, local)?;
         ports.project(i, &mut e);
-        Ok(e)
+        Ok(NewtonRows::Element(e))
     } else {
-        evaluate(i, values)
+        evaluate(i, values).map(NewtonRows::Element)
     }
 }

@@ -41,6 +41,9 @@ pub(crate) struct SeriesPorts {
     pub thermal: Vec<usize>,
     pub returns: Vec<Option<(usize, Option<usize>)>>,
     pub shunts: Vec<usize>,
+    /// Representative to original parallel resistors, in capture order. Numerical
+    /// conductances belong to the current parameter set, not to this layout.
+    parallel: std::collections::HashMap<usize, Vec<usize>>,
     pub path_for: Vec<Option<usize>>,
 }
 
@@ -183,6 +186,7 @@ impl SeriesPorts {
             .iter()
             .map(|b| match b.element {
                 Element::Windings(_)
+                | Element::IdealTransformer { .. }
                 | Element::FieldShaft { .. }
                 | Element::FieldAcShaft { .. }
                 | Element::Mixer { .. }
@@ -230,6 +234,27 @@ impl SeriesPorts {
             .collect();
         for &i in &shunts {
             removed[maps[i][2].unwrap()] = true;
+        }
+        let mut parallel = std::collections::HashMap::<usize, Vec<usize>>::new();
+        // The winding stage solver retains individual shunt current rows to avoid
+        // cancellation across very low resistance rails.
+        let explicit_winding_currents = branches.iter().any(|b| matches!(b.element, Element::FieldShaft { .. }))
+            && !branches.iter().any(|b| matches!(b.element, Element::Inductor { .. } | Element::Capacitor { .. }));
+        if super::passive::enabled() && !explicit_winding_currents {
+            let mut representatives = std::collections::HashMap::new();
+            for &i in &shunts {
+                let b = &branches[i];
+                let (a, z) = (maps[i][0], maps[i][1]);
+                if b.element.shunt_conductance().is_none() || a == z {
+                    continue;
+                }
+                let key = (a.min(z), a.max(z));
+                let first = *representatives.entry(key).or_insert(i);
+                if first != i {
+                    parallel.entry(first).or_insert_with(|| vec![first]).push(i);
+                    included[i] = true;
+                }
+            }
         }
         let mut sensors = vec![None; branches.len()];
         for (i, winding) in branches.iter().enumerate() {
@@ -350,7 +375,44 @@ impl SeriesPorts {
             thermal,
             sensors,
             shunts,
+            parallel,
         }))
+    }
+
+    pub(crate) fn parallel_conductance(&self, i: usize, branches: &[DcBranch]) -> Option<f64> {
+        let members = self.parallel.get(&i)?;
+        Some(members.iter().map(|&j| branches[j].element.shunt_conductance().unwrap()).sum())
+    }
+
+    /// Check the recovered currents in the representative's direction, as well
+    /// as each resistor's voltage law and finite individual dissipation.
+    pub(crate) fn parallel_balanced(&self, branches: &[DcBranch], maps: &[Vec<Option<usize>>], full: &[f64]) -> bool {
+        let voltage = |row: Option<usize>| row.map_or(0.0, |r| full[r]);
+        for (&representative, members) in &self.parallel {
+            let pins = &maps[representative];
+            let volts = voltage(pins[0]) - voltage(pins[1]);
+            let mut recovered = 0.0;
+            for &i in members {
+                let Element::Resistor { ohms } = branches[i].element else { return false };
+                let local = &maps[i];
+                let amps = full[local[2].unwrap()];
+                let signed = if local[0] == pins[0] { amps } else { -amps };
+                let drop = signed * ohms;
+                if !drop.is_finite() || !(signed * volts).is_finite()
+                    || (volts - drop).abs() > 1e-10 + 1e-9 * volts.abs()
+                {
+                    return false;
+                }
+                recovered += signed;
+            }
+            let port_amps = volts * self.parallel_conductance(representative, branches).unwrap();
+            if !recovered.is_finite() || !port_amps.is_finite()
+                || (recovered - port_amps).abs() > 1e-12 + 1e-9 * port_amps.abs()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Restore the private voltages from each segment's own drop. Check the

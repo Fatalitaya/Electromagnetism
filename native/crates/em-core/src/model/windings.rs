@@ -107,12 +107,28 @@ impl Windings {
         Ok(())
     }
     pub fn fluxes(self, primary: f64, secondary: f64) -> (f64, f64) {
+        if let Some(tap) = self.tap {
+            // Refer the secondary current to the primary of the ideal transformer.
+            let gain = tap.secondary_turns_per_primary_turn;
+            let core = tap.magnetizing_henries * gain.mul_add(secondary, primary);
+            return (tap.leakage_henries.mul_add(primary, core),
+                gain.mul_add(core, tap.leakage_henries * secondary));
+        }
         (
             self.primary_henries * primary + self.mutual_henries * secondary,
             self.mutual_henries * primary + self.secondary_henries * secondary,
         )
     }
     pub fn currents(self, primary: f64, secondary: f64) -> (f64, f64) {
+        if let Some(tap) = self.tap {
+            let gain = tap.secondary_turns_per_primary_turn;
+            let leakage = tap.leakage_henries;
+            let magnetizing = tap.magnetizing_henries;
+            let denominator = magnetizing.mul_add(gain.mul_add(gain, 1.0), leakage);
+            let differential = gain.mul_add(primary, -secondary);
+            return ((primary + magnetizing * gain * (differential / leakage)) / denominator,
+                (secondary - magnetizing * (differential / leakage)) / denominator);
+        }
         let det = self.primary_henries * self.secondary_henries - self.mutual_henries.powi(2);
         (
             (self.secondary_henries * primary - self.mutual_henries * secondary) / det,
@@ -120,6 +136,11 @@ impl Windings {
         )
     }
     pub fn energy(self, primary: f64, secondary: f64) -> f64 {
+        if let Some(tap) = self.tap {
+            let excitation = tap.secondary_turns_per_primary_turn.mul_add(secondary, primary);
+            return 0.5 * (tap.magnetizing_henries * excitation.powi(2)
+                + tap.leakage_henries * (primary.powi(2) + secondary.powi(2)));
+        }
         let (a, b) = self.fluxes(primary, secondary);
         0.5 * (a * primary + b * secondary)
     }
@@ -139,7 +160,7 @@ impl Windings {
             x[6],
             is + x[6],
         ];
-        let stored_joules = 0.5 * (fp * ip + fs * is);
+        let stored_joules = self.energy(ip, is);
         let dissipated_watts = self.primary_ohms * ip * ip + self.secondary_ohms * is * is;
         if residual.iter().any(|v| !v.is_finite()) || !fp.is_finite() || !fs.is_finite()
             || !stored_joules.is_finite() || !dissipated_watts.is_finite() || stored_joules < 0.0 {

@@ -41,7 +41,6 @@ public abstract class NativeRotorAccessMixin extends KineticBlockEntity implemen
         electromagnetism$torque=torque;electromagnetism$available=available;
         float load=calculateStressApplied();
         var metrics=com.electromagnetism.integration.cee.world.CircuitMetrics.of(level);
-        if(available)metrics.torque(torque);
         if(hasNetwork()) {
             getOrCreateNetwork().updateStressFor(this,load);
             metrics.stressUpdated();

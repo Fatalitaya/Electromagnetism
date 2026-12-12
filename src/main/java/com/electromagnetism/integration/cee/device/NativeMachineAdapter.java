@@ -42,9 +42,17 @@ final class NativeMachineAdapter implements NativeDeviceAdapter {
         } else         if(device instanceof com.george_vi.electroenergetics.content.electric_motor.ElectricMotorDevice) {
             if(!(infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor))throw new IllegalArgumentException("Missing motor shaft boundary");
             var winding=new PortId(id,3);
-            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal,winding),Map.of()));
+            var driveOutput=new PortId(id,4);
+            var supply=new PortId(id,5);
+            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal,winding,driveOutput,supply),Map.of()));
+            branches.add(new Branch(branchId(device,"motor/input"),p0,p1,"wattmeter_contact",
+                    Map.of("resistanceOhms",0.001),List.of(supply)));
+            branches.add(new Branch(branchId(device,"motor/core-loss"),supply,p1,"resistor",
+                    Map.of("resistanceOhms",NativeInductionMotor.CORE_LOSS_OHMS)));
+            branches.add(new Branch(branchId(device,"motor/drive"),supply,p1,"ideal_transformer",
+                    Map.of("secondaryTurnsPerPrimaryTurn",motor.electromagnetism$driveGain()),List.of(driveOutput,p1)));
             branches.add(new Branch(main,internal,p1,"shaft_boundary",Map.of("newtonMetresPerAmpere",(double)ModConfigs.server().nativeMotorTorqueConstant.getF(),"radiansPerSecond",motor.electromagnetism$shaftSpeedRpm()*Math.PI/30)));
-            branches.add(new Branch(branchId(device,"motor/copper"),p0,winding,"thermal_fuse",thermal(ModConfigs.server().nativeMotorWindingOhms.getF(),100,1,393.15)));
+            branches.add(new Branch(branchId(device,"motor/copper"),driveOutput,winding,"thermal_fuse",thermal(ModConfigs.server().nativeMotorWindingOhms.getF(),100,1,393.15)));
             branches.add(new Branch(branchId(device,"motor/flux"),winding,internal,"inductor",Map.of("inductanceHenries",(double)ModConfigs.server().nativeMotorWindingHenries.getF())));
             devicesByBranch.put(branchId(device,"motor/copper"),device);devicesByBranch.put(main,device);
         } else         if(device instanceof com.george_vi.electroenergetics.content.electric_pump.ElectricPumpDevice) {

@@ -7,6 +7,7 @@ import com.electromagnetism.config.ModConfigs;
 import com.electromagnetism.simulation.SimulationProtocol.*;
 import com.electromagnetism.simulation.WorldRecipients;
 import com.electromagnetism.simulation.SimulationCoordinator;
+import com.electromagnetism.simulation.ShaftExchange;
 import com.george_vi.electroenergetics.content.rotor.*;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.InWorldNode;
@@ -130,7 +131,8 @@ public final class NativeAlternators {
             // have 120° offsets.
             branches.add(new Branch(source,a,armatureReturn,"ac_shaft",Map.of("newtonMetresPerAmpere",k,"radiansPerSecond",omega,"polePairs",1.0,"phaseRadians",-phase*2*Math.PI/phases)));
             branches.add(new Branch(branch(rotor,"phase/"+phase+"/flux"),b,a,"inductor",Map.of("inductanceHenries",(double)ModConfigs.server().nativeMotorWindingHenries.getF())));
-            branches.add(new Branch(branch(rotor,"phase/"+phase+"/copper"),terminals.get(phase+1),b,"thermal_fuse",Map.of("ambientOhms",(double)ModConfigs.server().nativeMotorWindingOhms.getF(),"coefficientPerKelvin",0.0039,"heatCapacityJoulesPerKelvin",100.0,"conductanceWattsPerKelvin",1.0,"ambientKelvin",293.15,"tripKelvin",393.15)));
+            var copper = NativeProtection.thermal(ModConfigs.server().nativeMotorWindingOhms.getF(), 100, 1, 393.15);
+            branches.add(new Branch(branch(rotor,"phase/"+phase+"/copper"),terminals.get(phase+1),b,"thermal_fuse",copper));
             consumers.put(branch(rotor,"phase/"+phase+"/copper"),device);
         }
         devices.add(new DeviceInput(rotorId,"ports",internals,Map.of()));
@@ -148,13 +150,14 @@ public final class NativeAlternators {
     public void apply(InfrastructureSavedData sd,SimulationCoordinator.Frame historical,SimulationCoordinator.Frame live,Map<UUID,Reading> readings){
         for(var assembly:historical.recipients().assemblies()) {
             if(assembly.phases().stream().anyMatch(id->!SimulationCoordinator.currentMechanicalBranch(live,historical,id)))continue;
-            double torque=0;boolean valid=true;
-            for(UUID phase:assembly.phases()){var value=readings.get(phase);if(value==null){valid=false;break;}torque+=value.torqueNewtonMetres().orElse(0);}
+            var exchange = ShaftExchange.from(historical, assembly.phases(), readings);
+            double torque = exchange.map(ShaftExchange::torqueNewtonMetres).orElse(0.0);
+            exchange.ifPresent(com.electromagnetism.integration.cee.world.CircuitMetrics.of(sd.level)::shaft);
             for(UUID member:assembly.members()) {
                 Long position=historical.recipients().positions().get(new DeviceId(member,0));if(position==null)continue;
                 if(sd.level.isLoaded(net.minecraft.core.BlockPos.of(position)) && sd.level.getBlockEntity(net.minecraft.core.BlockPos.of(position)) instanceof AlternatorRotorBlockEntity rotor
                         && ((NativeRotorBoundary)rotor).electromagnetism$rotorIdentity().equals(member)) {
-                    lastRotors.add(rotor);((NativeRotorBoundary)rotor).electromagnetism$torque(torque/assembly.members().size(),valid);
+                    lastRotors.add(rotor);((NativeRotorBoundary)rotor).electromagnetism$torque(torque/assembly.members().size(),exchange.isPresent());
                 }
             }
         }

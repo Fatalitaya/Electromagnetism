@@ -94,18 +94,33 @@ pub(super) async fn trajectories<A: Send, B>(
     full: impl Future<Output = Result<A, super::SolveError>> + Send,
     halves: impl Future<Output = Result<B, super::SolveError>>,
 ) -> Result<(A, B), super::SolveError> {
-    let mut full = pin!(super::progress::timed_trajectory(0, full));
-    let mut halves = pin!(super::progress::timed_trajectory(1, halves));
-    if !heavy || !HELPER.get() {
+    let full = super::progress::timed_trajectory(0, full);
+    let halves = super::progress::timed_trajectory(1, halves);
+    if !heavy || !helper_available() {
         return Ok((full.await?, halves.await?));
     }
-    let mut coarse = None;
-    let mut fine = None;
+    poll_pair(full, halves).await
+}
+
+pub(super) fn helper_available() -> bool {
+    HELPER.get() && SLICE.get().is_some()
+}
+
+/// Poll two independent jobs under the current JNI slice and spare worker permit.
+/// A resumed request may run on another thread or have no spare permit.
+pub(super) async fn poll_pair<A: Send, B>(
+    first: impl Future<Output = Result<A, super::SolveError>> + Send,
+    second: impl Future<Output = Result<B, super::SolveError>>,
+) -> Result<(A, B), super::SolveError> {
+    let mut first = pin!(first);
+    let mut second = pin!(second);
+    let mut first_result = None;
+    let mut second_result = None;
     poll_fn(|cx| {
         let slice = SLICE.get();
         if HELPER.get()
-            && coarse.is_none()
-            && fine.is_none()
+            && first_result.is_none()
+            && second_result.is_none()
             && let Some(slice) = slice
         {
             let request = super::progress::request();
@@ -123,43 +138,44 @@ pub(super) async fn trajectories<A: Send, B>(
                         pool.in_place_scope(|scope| {
                             scope.spawn(|_| {
                                 worker_result = Some(super::progress::on_worker(request, || {
-                                    poll(full.as_mut(), slice.started, slice.budget, cancelled)
+                                    poll(first.as_mut(), slice.started, slice.budget, cancelled)
                                 }));
                             });
-                            if let Poll::Ready(result) = halves.as_mut().poll(cx) {
-                                fine = Some(result);
+                            // The worker holds this permit until the scope joins.
+                            if let Poll::Ready(result) = with_helper(false, || second.as_mut().poll(cx)) {
+                                second_result = Some(result);
                             }
                         })
                     });
-                } else if let Poll::Ready(result) = full.as_mut().poll(cx) {
-                    coarse = Some(result);
+                } else if let Poll::Ready(result) = first.as_mut().poll(cx) {
+                    first_result = Some(result);
                 }
             });
             if let Some((result, counts)) = worker_result {
                 super::progress::merge_worker(counts);
                 if let Poll::Ready(value) = result {
-                    coarse = Some(value);
+                    first_result = Some(value);
                 }
             }
         } else {
-            if coarse.is_none() {
-                match full.as_mut().poll(cx) {
+            if first_result.is_none() {
+                match first.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(value) => coarse = Some(value),
+                    Poll::Ready(value) => first_result = Some(value),
                 }
             }
-            if fine.is_none()
-                && let Poll::Ready(value) = halves.as_mut().poll(cx)
+            if second_result.is_none()
+                && let Poll::Ready(value) = second.as_mut().poll(cx)
             {
-                fine = Some(value);
+                second_result = Some(value);
             }
         }
-        match (coarse.take(), fine.take()) {
+        match (first_result.take(), second_result.take()) {
             (Some(Err(error)), _) => Poll::Ready(Err(error)),
-            (Some(Ok(full)), Some(halves)) => Poll::Ready(halves.map(|halves| (full, halves))),
-            (pending_full, pending_halves) => {
-                coarse = pending_full;
-                fine = pending_halves;
+            (Some(Ok(first)), Some(second)) => Poll::Ready(second.map(|second| (first, second))),
+            (pending_first, pending_second) => {
+                first_result = pending_first;
+                second_result = pending_second;
                 Poll::Pending
             }
         }

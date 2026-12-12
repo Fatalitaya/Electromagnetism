@@ -184,6 +184,7 @@ pub(crate) struct Symbolic {
     newton_factors: std::sync::Mutex<Option<refactor::Factors>>,
     pivots: Vec<(usize, usize)>,
     contacts: Vec<usize>,
+    dynamic_cut: Vec<usize>,
     affine_stages: std::sync::Mutex<Vec<(u64, Matrix, std::sync::Arc<PreparedMatrix>)>>,
     stage_reductions: std::sync::Mutex<Vec<(std::sync::Arc<Matrix>, Vec<usize>, u64, Option<std::sync::Arc<reduction::Reduced>>)>>,
     matrices: std::sync::Mutex<Vec<CachedMatrix>>,
@@ -396,7 +397,7 @@ impl Matrix {
             let mut block: Vec<_> = block.into_iter().map(|old| inverse[old]).collect();
             block.sort_unstable(); block
         }).collect();
-        Ok(Symbolic { newton_factors: Default::default(), pivots: Vec::new(), contacts: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
+        Ok(Symbolic { newton_factors: Default::default(), pivots: Vec::new(), contacts: Vec::new(), dynamic_cut: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
     }
 
     pub(crate) fn solve_symbolic(&self, rhs: &[f64], symbolic: &Symbolic) -> Result<Vec<f64>, Diagnostic> {
@@ -441,6 +442,23 @@ impl Matrix {
                 Err(full_error)
             }
         }
+    }
+
+    pub(super) async fn solve_after_reduction(
+        &self, rhs: &[f64], symbolic: &Symbolic,
+    ) -> Result<Vec<f64>, super::SolveError> {
+        if self.rows.len() <= BITSET_MAX_ROWS {
+            return self.solve_newton_async(rhs, symbolic).await;
+        }
+        // The stage reduction already failed its original-equation check.
+        // Try the full pivoted system before compiling a second reduction.
+        let full = self.permute(symbolic).await?;
+        if let Ok(solution) = full.solve_permuted(rhs, symbolic, None).await {
+            return Ok(solution);
+        }
+        // Full elimination can also exhaust its fill/work budget on a
+        // system that the ordinary static condensation can still solve.
+        self.solve_newton_async(rhs, symbolic).await
     }
 
     async fn permute(&self, symbolic: &Symbolic) -> Result<Self, super::SolveError> {
@@ -552,7 +570,7 @@ impl Matrix {
         if n <= small::LIMIT && cache.is_none() && max_entries >= n * n && work >= n * n * (n + 2) {
             return small::solve(self, rhs, blocks, timing, reduced).await;
         }
-        if cache.is_none() && (129..=BITSET_MAX_ROWS).contains(&n) && max_entries >= n*n {
+        if cache.is_none() && (129..=indexed::MAX_ROWS).contains(&n) && max_entries >= n*n {
             return indexed::solve(self, rhs, blocks, work, timing, reduced).await;
         }
         let cached = cache.and_then(FactorCache::get);
@@ -818,7 +836,8 @@ impl Symbolic {
         let blocks = self.blocks.iter().map(|block| block.iter().flat_map(|&i| [2*i, 2*i+1]).collect()).collect();
         let pivots=self.pivots.iter().flat_map(|&(a,b)| [(a,b),(a+n,b+n)]).collect();
         let contacts=self.contacts.iter().flat_map(|&i| [i,i+n]).collect();
-        Self { newton_factors: Default::default(), order, inverse, blocks, work: MAX_WORK, pivots, contacts, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
+        let dynamic_cut = self.dynamic_cut.iter().flat_map(|&row| [row, n + row]).collect();
+        Self { newton_factors: Default::default(), order, inverse, blocks, work: MAX_WORK, pivots, contacts, dynamic_cut, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
     }
 
     /// Each pair eliminates a degree-two node voltage and a redundant series current.
@@ -854,6 +873,37 @@ impl Symbolic {
                     self.pivots.push((node, *current));
                 }
             }
+        }
+        if crate::topology::passive::enabled() {
+            // A zero-volt source is an actual equipotential connection. At a
+            // junction otherwise touched only by positive fixed resistances,
+            // its own signed current is determined by the original KCL row.
+            let fixed_currents: BTreeSet<_> = branches.iter().zip(mappings)
+                .filter(|(branch, _)| branch.element.shunt_conductance().is_some())
+                .filter_map(|(_, map)| map[2]).collect();
+            for (branch, map) in branches.iter().zip(mappings) {
+                if !matches!(branch.element, Element::DcVoltageSource { volts: 0.0 })
+                    || map[0] == map[1] { continue; }
+                let current = map[2].unwrap();
+                if used.contains(&current) { continue; }
+                if let Some(&node) = map[..2].iter().flatten().find(|&&node| {
+                    incident[node].len() > 2 && incident[node].iter().all(|i|
+                        i.is_some_and(|i| i == current || fixed_currents.contains(&i)))
+                }) {
+                    self.pivots.push((node, current));
+                    used.insert(current);
+                }
+            }
+            let (interior, _) = crate::topology::passive::tree_rows(nodes, mappings, branches, false);
+            // First substitute fixed resistor currents. The remaining interior
+            // node diagonals then belong to the conductance Laplacian.
+            self.contacts.extend(self.order.iter().copied().filter(|&row| row < nodes && interior[row]));
+        }
+        if crate::topology::passive::linear_dynamic_enabled()
+            && branches.iter().any(|b| b.element.is_nonlinear() && b.element.fixed_resistance_thermal_row().is_none()) {
+            let (interior, currents) = crate::topology::passive::tree_rows(nodes, mappings, branches, true);
+            self.dynamic_cut = currents;
+            self.dynamic_cut.extend(self.order.iter().copied().filter(|&row| row < nodes && interior[row]));
         }
     }
 

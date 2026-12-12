@@ -58,7 +58,7 @@ public final class SimulationProtocol {
                 parameters = legacy;
             }
             if (audioModel(model) != (audio != null) || audio != null && (!audio.branch().equals(id)
-                    || !audio.owner().equals(positive.device()) || audio.radiansPerSecond()!=null))
+                    || !audio.owner().equals(positive.device()) || audio.samples == null))
                 throw new IllegalArgumentException("Audio window does not match branch");
             Objects.requireNonNull(model); parameters = Map.copyOf(parameters);
             additionalPorts = List.copyOf(additionalPorts);
@@ -98,7 +98,7 @@ public final class SimulationProtocol {
     public record BranchParameters(UUID id, String model, Map<String, Double> parameters, IntervalValue audio) {
         public BranchParameters(UUID id,String model,Map<String,Double> parameters) { this(id,model,parameters,null); }
         public BranchParameters {
-            if (audio!=null && (!audioModel(model) || !id.equals(audio.branch()) || audio.radiansPerSecond()!=null))
+            if (audio!=null && (!audioModel(model) || !id.equals(audio.branch()) || audio.samples == null))
                 throw new IllegalArgumentException("Audio parameter target mismatch");
             Objects.requireNonNull(id); Objects.requireNonNull(model); parameters = Map.copyOf(parameters);
             parameters.values().forEach(SimulationProtocol::finite);
@@ -252,23 +252,40 @@ public final class SimulationProtocol {
     private static void nonnegative(long value) { if (value < 0) throw new IllegalArgumentException("Negative identity/version"); }
     private static void positive(double value) { finite(value); if (value < 0) throw new IllegalArgumentException("Negative magnitude/time"); }
     private static void finite(double value) { if (!Double.isFinite(value)) throw new IllegalArgumentException("Non-finite value"); }
-    public record IntervalValue(UUID branch, DeviceId owner, double[] samples, double audioStart, Double radiansPerSecond) {
+    public enum ScalarInput {
+        SHAFT_SPEED(1), TURNS_GAIN(2), SECONDARY_OHMS(3);
+        final int wireTag;
+        ScalarInput(int wireTag) { this.wireTag = wireTag; }
+    }
+    public record IntervalValue(UUID branch, DeviceId owner, double[] samples, double audioStart,
+                                ScalarInput kind, double value) {
+        public IntervalValue(UUID branch, DeviceId owner, double[] samples, double audioStart, Double radiansPerSecond) {
+            this(branch, owner, samples, audioStart, radiansPerSecond == null ? null : ScalarInput.SHAFT_SPEED,
+                    radiansPerSecond == null ? 0 : radiansPerSecond);
+        }
+        public IntervalValue(UUID branch, DeviceId owner, ScalarInput kind, double value) {
+            this(branch, owner, null, 0, kind, value);
+        }
         public IntervalValue {
             Objects.requireNonNull(branch); Objects.requireNonNull(owner);
-            if ((samples == null) == (radiansPerSecond == null)) throw new IllegalArgumentException("Exactly one interval value required");
+            if ((samples == null) == (kind == null)) throw new IllegalArgumentException("Exactly one interval value required");
+            finite(value);
             if (samples != null) {
                 samples=samples.clone();
-                if(samples.length!=800 || !Double.isFinite(audioStart) || audioStart<0)throw new IllegalArgumentException("Invalid audio interval");
+                if(value!=0 || samples.length!=800 || !Double.isFinite(audioStart) || audioStart<0)throw new IllegalArgumentException("Invalid audio interval");
                 for(double v:samples)if(!Double.isFinite(v)||Math.abs(v)>1)throw new IllegalArgumentException("Invalid audio sample");
-            } else if(!Double.isFinite(radiansPerSecond))throw new IllegalArgumentException("Invalid shaft speed");
+            } else if (kind != ScalarInput.SHAFT_SPEED && value < 0) {
+                throw new IllegalArgumentException("Negative " + kind);
+            }
         }
+        public Double radiansPerSecond() { return kind == ScalarInput.SHAFT_SPEED ? value : null; }
         @Override public boolean equals(Object other) {
             return other instanceof IntervalValue v && branch.equals(v.branch) && owner.equals(v.owner)
-                    && Double.compare(audioStart,v.audioStart)==0 && Objects.equals(radiansPerSecond,v.radiansPerSecond)
+                    && Double.compare(audioStart,v.audioStart)==0 && kind == v.kind && Double.compare(value,v.value)==0
                     && Arrays.equals(samples,v.samples);
         }
         @Override public int hashCode() {
-            return 31*Objects.hash(branch,owner,audioStart,radiansPerSecond)+Arrays.hashCode(samples);
+            return 31*Objects.hash(branch,owner,audioStart,kind,value)+Arrays.hashCode(samples);
         }
         @Override public double[] samples(){return samples==null?null:samples.clone();}
     }

@@ -226,7 +226,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 let positive = r.port()?;
                 let negative = r.port()?;
                 let model = r.u32()?;
-                if !(1..=35).contains(&model) {
+                if !(1..=36).contains(&model) {
                     return Err("Unsupported model tag".into());
                 }
                 let parameter = r.f64()?;
@@ -237,6 +237,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     && model != 21
                     && model != 23
                     && model != 24
+                    && model != 36
                     && model != 25
                     && parameter <= 0.0
                 {
@@ -252,7 +253,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     || model == 22
                     || model == 23
                     || model == 24
-                    || matches!(model, 34 | 35)
+                    || matches!(model, 34..=36)
                         || model == 25
                     || model == 26
                     || model == 27
@@ -304,7 +305,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 17
                         || model == 19
                         || model == 22
-                        || matches!(model, 34 | 35)
+                        || matches!(model, 34..=36)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -314,7 +315,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     if model == 11 || model == 29
                         || model == 17
                         || model == 19
-                        || matches!(model, 34 | 35)
+                        || matches!(model, 34..=36)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -333,7 +334,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 17
                         || model == 19
                         || model == 22
-                        || matches!(model, 34 | 35)
+                        || matches!(model, 34..=36)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -478,7 +479,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 let id = r.id()?;
                 let model = r.u32()?;
                 let parameter_count = match model {
-                    1..=4 | 14 => 1,
+                    1..=4 | 14 | 36 => 1,
                     15 => 2,
                     16 | 17 | 29 => 3,
                     5 => 3,
@@ -528,7 +529,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 let negative = r.port()?;
                 let model = r.u32()?;
                 let auxiliary_count = match model {
-                    1..=4 | 14 => 0,
+                    1..=4 | 14 | 36 => 0,
                     15 => 1,
                     16 | 17 | 29 => 2,
                     5 => 2,
@@ -564,7 +565,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 17
                         || model == 19
                         || model == 22
-                        || matches!(model, 34 | 35)
+                        || matches!(model, 34..=36)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -574,7 +575,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     if model == 11 || model == 29
                         || model == 17
                         || model == 19
-                        || matches!(model, 34 | 35)
+                        || matches!(model, 34..=36)
                         || model == 25
                         || model == 26
                         || model == 27
@@ -691,6 +692,8 @@ fn read_interval_fields(r: &mut Reader<'_>, within_tick: bool) -> Result<crate::
                 IntervalValue::Audio { start, samples: samples.into() }
             },
             1 => IntervalValue::ShaftSpeed(r.f64()?),
+            2 => IntervalValue::TurnsGain(r.f64()?),
+            3 => IntervalValue::SecondaryOhms(r.f64()?),
             _ => return Err("Unknown interval input kind".into()),
         };
         inputs.push(BranchInterval { branch, owner, value });
@@ -705,6 +708,8 @@ pub fn write_interval(w: &mut Writer, input: &crate::contract::IntervalInputs) {
         match &b.value {
             IntervalValue::Audio { start, samples } => { w.u32(0); w.f64(*start); for v in samples.iter() { w.f64(*v); } },
             IntervalValue::ShaftSpeed(v) => { w.u32(1); w.f64(*v); },
+            IntervalValue::TurnsGain(v) => { w.u32(2); w.f64(*v); },
+            IntervalValue::SecondaryOhms(v) => { w.u32(3); w.f64(*v); },
         }
     }
 }

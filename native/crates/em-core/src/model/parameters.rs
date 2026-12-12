@@ -5,6 +5,7 @@ impl Element {
     pub fn parameters(&self) -> (u32, Vec<f64>) {
         match *self {
             Self::ControlledGain { full_scale, bias, span } => (34, vec![full_scale, bias, span]),
+            Self::IdealTransformer { gain } => (36, vec![gain]),
             Self::AntennaPair { siemens, coupling } => (35, vec![siemens, coupling]),
             Self::Broadcast(ref station) => station.parameters(),
             Self::FieldAcShaft {
@@ -128,6 +129,7 @@ impl Element {
     pub fn from_parameters(tag: u32, p: &[f64]) -> Result<Self, Diagnostic> {
         let element = match (tag, p) {
             (34, &[full_scale, bias, span]) => Self::ControlledGain { full_scale, bias, span },
+            (36, &[gain]) => Self::IdealTransformer { gain },
             (35, &[siemens, coupling]) => Self::AntennaPair { siemens, coupling },
             (31..=33, _) => Self::Broadcast(super::broadcast::Station::decode(tag,p)?),
             (30, &[knee_volts, slope_ohms, watts, damage]) if damage == 0.0 || damage == 1.0 =>

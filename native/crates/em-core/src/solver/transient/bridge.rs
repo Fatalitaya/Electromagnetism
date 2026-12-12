@@ -14,6 +14,7 @@ struct Edge {
     child: usize,
     sign: f64,
     flow: Currents,
+    thermal_pairs: Vec<(usize, usize, f64)>,
 }
 
 struct Junction {
@@ -28,6 +29,8 @@ pub(super) struct Binding {
     load: Option<BusLoad>,
     shafts: [usize; 3],
     roots: [usize; 5],
+    bus_readings: [(usize, usize); 2],
+    neutral_reading: (usize, usize),
     terminals: Vec<[usize; 2]>,
     neutral: usize,
     reference: usize,
@@ -168,6 +171,7 @@ impl Binding {
                         child,
                         sign,
                         flow: [0.0; 6],
+                        thermal_pairs: Vec::new(),
                     });
                     stack.push((child, i));
                 }
@@ -237,7 +241,20 @@ impl Binding {
                 withdrawals[edge.parent][j] += subtree;
                 edge.flow[j] = edge.sign * subtree;
             }
+            if matches!(c.branches[edge.branch].element, Element::ThermalResistor(_)) {
+                for (j, &a) in edge.flow.iter().enumerate().filter(|(_, a)| **a != 0.0) {
+                    for (k, &b) in edge.flow.iter().enumerate().filter(|(_, b)| **b != 0.0) {
+                        edge.thermal_pairs.push((j, k, a * b));
+                    }
+                }
+            }
         }
+        let reading = |node| {
+            let i = terminals.iter().position(|pair| pair.contains(&node))?;
+            Some((i, usize::from(terminals[i][1] == node)))
+        };
+        let bus_readings = [reading(roots[HIGH])?, reading(roots[LOW])?];
+        let neutral_reading = reading(neutral)?;
         use crate::solver::coefficients::{Cache, Key};
         static CACHE: Cache<Coefficients> = Cache::new();
         let key = Key::new(&c.branches, &c.layout);
@@ -276,6 +293,8 @@ impl Binding {
             load,
             shafts,
             roots,
+            bus_readings,
+            neutral_reading,
             terminals,
             neutral,
             reference,
@@ -383,20 +402,14 @@ impl Binding {
                 nodes[self.roots[phase]][s] = b.element.source_voltage(phases[s][&b.clock_id()])?;
             }
         }
-        let voltage = |node| {
-            let i = self
-                .terminals
-                .iter()
-                .position(|pair| pair.contains(&node))?;
-            Some(points[i].local_values[usize::from(self.terminals[i][1] == node)])
-        };
+        let voltage = |(i, terminal): (usize, usize)| points[i].local_values[terminal];
         let mut x = [0.0; 16];
         for s in 0..2 {
             for (j, b) in self.junctions.iter().enumerate() {
                 x[8 * s + j] = points[b.diode].voltage;
             }
-            for g in [HIGH, LOW] {
-                x[8 * s + g + 3] = voltage(self.roots[g])? - voltage(self.neutral)?;
+            for (bus, &reading) in self.bus_readings.iter().enumerate() {
+                x[8 * s + 6 + bus] = voltage(reading) - voltage(self.neutral_reading);
             }
         }
         // d(junction drop at s)/d(total junction current at u), excluding thermal feedback.
@@ -496,12 +509,8 @@ impl Binding {
                                 if feedback == 0.0 {
                                     continue;
                                 }
-                                for (j, &a) in
-                                    edge.flow.iter().enumerate().filter(|(_, a)| **a != 0.0)
-                                {
-                                    for (k, &b) in edge.flow.iter().enumerate() {
-                                        impedance[s][u][j][k] += a * feedback * b;
-                                    }
+                                for &(j, k, product) in &edge.thermal_pairs {
+                                    impedance[s][u][j][k] += product * feedback;
                                 }
                             }
                         }
@@ -557,7 +566,7 @@ impl Binding {
                     }
                 }
             }
-            let dx = crate::solver::linear::solve(&jac, &residual.map(|r| -r)).ok()?;
+            let dx = crate::solver::linear::solve_ports(&jac, &residual.map(|r| -r)).ok()?;
             let balanced = residual
                 .iter()
                 .enumerate()

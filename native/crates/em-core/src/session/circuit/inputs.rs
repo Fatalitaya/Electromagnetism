@@ -35,6 +35,8 @@ impl CircuitSession {
                     audio.start = *start; audio.samples = samples.clone();
                 },
                 (Element::ShaftBoundary { radians_per_second, .. }, IntervalValue::ShaftSpeed(v)) => *radians_per_second = *v,
+                (Element::IdealTransformer { gain }, IntervalValue::TurnsGain(v)) => *gain = *v,
+                (Element::Windings(m), IntervalValue::SecondaryOhms(v)) if m.tap.is_none() => m.secondary_ohms = *v,
                 (Element::AcShaft { omega, .. } | Element::FieldShaft { omega, .. } | Element::FieldAcShaft { omega, .. }, IntervalValue::ShaftSpeed(v)) => *omega = *v,
                 _ => return Err(rejected("Interval value incompatible with target model")),
             }
@@ -53,10 +55,10 @@ impl CircuitSession {
                 }
             }
         }
-        let shaft_jump=updates.values().any(|e| matches!(e,Element::ShaftBoundary{..}|Element::AcShaft{..}|
+        let shaft_jump=updates.values().any(|e| matches!(e,Element::Windings(_)|Element::IdealTransformer{..}|Element::ShaftBoundary{..}|Element::AcShaft{..}|
             Element::FieldShaft{..}|Element::FieldAcShaft{..}));
         if shaft_jump {
-            // Reconcile algebraic voltages on the right of a speed discontinuity.
+            // Reconcile algebraic voltages on the right of a speed or drive-gain discontinuity.
             // The boundary solve preserves charge, flux, thermal state and filter poles.
             let mut branches=self.kernel.branches.as_ref().clone();
             for (i,element) in updates {branches[i].element=element;}

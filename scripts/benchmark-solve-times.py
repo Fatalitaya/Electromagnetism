@@ -33,6 +33,8 @@ def replay(binary, capture, env, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: all captures)")
+    parser.add_argument("--reduced-bridge", action="store_true", help="enable loaded six-pulse bridge reduction")
     parser.add_argument("--binary", type=Path, default=ROOT / "native/target/release/examples" /
                         ("scale_benchmark.exe" if os.name == "nt" else "scale_benchmark"))
     parser.add_argument("--timeout", type=int, default=300, help="Wall-clock limit per capture, in seconds")
@@ -40,8 +42,10 @@ def main():
     args = parser.parse_args()
     if not args.binary.is_file() or min(args.timeout, args.repeat) <= 0:
         parser.error("Provide an existing release benchmark and positive timeout and repeat counts")
-    captures = sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick"))
+    captures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick"))
     env = {k:v for k,v in os.environ.items() if not k.startswith("EM_")}
+    if args.reduced_bridge:
+        env["EM_BRIDGE_REDUCED"] = "1"
     totals = {"within":0, "over":0, "incomplete":0}
     for capture in captures:
         times = []

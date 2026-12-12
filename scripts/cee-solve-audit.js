@@ -21,7 +21,7 @@ var ceeSolveAudit;
     var level = Java.loadClass('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer().overworld();
     var data = Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level);
     var report = {ticks:0, missingReports:0, samplingErrors:0, observedRequests:0, over20ms:0, peak:null, multiDomainTicks:0,
-        delivered:0, discarded:0, failed:0, timeouts:0, timeoutExits:0, pendingTimeouts:0, isolated:0, backoff:0, skipReasons:{},
+        delivered:0, discarded:0, failed:0, timeouts:0, timeoutExits:0, pendingTimeouts:0, isolated:0, backoff:0, skipReasons:{}, byDomain:{},
         waitMs:0, peakWaitMs:0, peakCancellationMs:0, deliveryOver20ms:0, peakCaptureToDeliveryMs:0, deliveredOver20ms:0, peakDeliveredMs:0,
         peakCaptureMs:0, peakDomainQueueMs:0, peakDomainNativeMs:0, peakDomainDeliveryMs:0};
     // Pair the longest Post-to-Post interval with the electrical timings from that tick.
@@ -71,6 +71,8 @@ var ceeSolveAudit;
             current.requests().forEach(function (event) {
                 var outcome = String(event.outcome()), id = String(event.domain());
                 if (draining && outcome !== 'timeoutExit') return;
+                var counts = report.byDomain[id] || (report.byDomain[id] = {});
+                counts[outcome] = (counts[outcome] || 0) + 1;
                 switch (outcome) {
                     case 'delivered':
                         var latency = event.captureToDeliveryNanos()/1e6;

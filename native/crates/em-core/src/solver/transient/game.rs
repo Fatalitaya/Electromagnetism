@@ -91,7 +91,7 @@ pub(super) fn dense_bounds(v: f64, u: f64, w: f64) -> (f64, f64) {
     dense_bounds_with(Collocation::Radau, v, u, w)
 }
 
-fn dense_bounds_with(rule: Collocation, v: f64, u: f64, w: f64) -> (f64, f64) {
+pub(super) fn dense_bounds_with(rule: Collocation, v: f64, u: f64, w: f64) -> (f64, f64) {
     let quadratic = rule.curvature(v, u, w);
     let linear = w - v - quadratic;
     let vertex = -0.5 * linear / quadratic;
@@ -241,8 +241,19 @@ impl TransientCircuit {
     }
 
     async fn collocation_trial(&self, end: f64, accuracy: Accuracy) -> Result<Trial, SolveError> {
+        super::choke_mode::begin_trial(self);
         let start = self.accepted.time_seconds;
         let h = end - start;
+        if !radau::reference_replay() && super::linear_storage::tr_bdf2::enabled()
+            && let Some(plan) = self.linear_storage_plan().await?
+        {
+            match plan.relaxation_trial(self, end, accuracy).await {
+                Ok(Some(trial)) => return Ok(trial),
+                Ok(None) => {}
+                Err(error) if error.retryable() => {}
+                Err(error) => return Err(error),
+            }
+        }
         if !cfg!(feature = "bdf-window-observations") && self.use_lobatto(h) {
             let phases = [self.phases_after(&self.accepted,h*0.5).await?, self.phases_after(&self.accepted,h).await?];
             let times = [start+h*0.5,end];
@@ -250,7 +261,7 @@ impl TransientCircuit {
                 let result = self.lobatto_stages(&self.accepted,h,times,&phases).await;
                 match result {
                     Ok(points) => return self.finish_game_stage(end,accuracy,points,phases,true,Collocation::Lobatto).await,
-                    Err(error) if error.retryable() => {},
+                    Err(error) if error.retryable() => super::choke_mode::lobatto_fallback(self),
                     Err(error) => return Err(error),
                 }
             }
@@ -367,8 +378,10 @@ impl TransientCircuit {
                 let i = mode.inductor;
                 let old = self.accepted.operating_point.branches[i].voltage;
                 let last = b.branches[i].voltage;
-                if let Some((defect,allowance)) = self.choke_propagation_error(mode, rule, h,
-                    [old, a.branches[i].voltage, last]) {
+                let Some((swing,theta)) = self.choke_swing(mode, rule, h, [old, a.branches[i].voltage, last]) else { continue };
+                credits[i].choke_swing_volts[self.choke_terminal(mode)] = swing;
+                super::choke_mode::observe(self, mode, rule, h, theta, swing, &a, &b);
+                if let Some((defect,allowance)) = self.choke_propagation_error(rule, h, theta, swing) {
                     let score = defect / allowance;
                     if score > error {
                         error = score;

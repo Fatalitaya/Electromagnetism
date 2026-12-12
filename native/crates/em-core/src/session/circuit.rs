@@ -195,6 +195,10 @@ pub struct TickProfile {
     pub factor_hits: u64,
     pub recovery_failures: u64,
     pub factorizations: u64,
+    pub factor_updates: [u64; 6],
+    pub symbolic_rebuilds: u64,
+    pub reduced_factorizations: u64,
+    pub max_reduced_unknowns: usize,
     pub max_unknowns: usize,
     pub max_nonzeros: usize,
     pub assembly_us: u128,
@@ -245,6 +249,12 @@ impl TickContinuation {
         profile.factor_hits += counters.factor_hits;
         profile.recovery_failures += counters.recovery_failures;
         profile.factorizations += counters.factorizations;
+        profile.symbolic_rebuilds += counters.symbolic_rebuilds;
+        profile.reduced_factorizations += counters.reduced_factorizations;
+        profile.max_reduced_unknowns = profile.max_reduced_unknowns.max(counters.max_reduced_unknowns);
+        for (total, count) in profile.factor_updates.iter_mut().zip(counters.factor_update_counts()) {
+            *total += count;
+        }
         profile.max_unknowns = profile.max_unknowns.max(counters.max_unknowns);
         profile.max_nonzeros = profile.max_nonzeros.max(counters.max_nonzeros);
         profile.assembly_us += counters.assembly_us;
@@ -1110,10 +1120,18 @@ impl CircuitSession {
             let boundary = if exact_interval || dense_samples { request.requested_end }
                 else if advancing.has_radio() { request.requested_end.min(advancing.accepted().sampler.next_time()).min(advancing.next_audio_boundary()) }
                 else { request.requested_end.min(advancing.accepted().sampler.next_time()) };
-            let boundary = advancing.cycle_boundary().min(boundary);
+            let boundary = advancing.cycle_boundary(boundary);
             let anchor = advancing.accepted().time_seconds;
             let restart_end = cursor.restart_end.take();
             let mut end = restart_end.unwrap_or(anchor + h).min(boundary);
+            if restart_end.is_none() && continuation.is_none() && self.localization.is_none()
+                && !exact_interval && !cursor.policy.backward_euler() && world_tick
+                && let Some(accuracy) = self.accuracy.filter(|a| a.gameplay())
+                && !crate::solver::transient::reference_replay()
+            {
+                let limit = advancing.choke_step_limit(end - anchor, accuracy.minimum_step);
+                end = end.min(anchor + limit);
+            }
             if end == anchor && h > 0.0 && boundary > anchor && (world_tick || advancing.game_interval)
                 && self.accuracy.is_some_and(Accuracy::gameplay)
                 && anchor.next_up() - anchor <= self.max_step_seconds
@@ -1440,6 +1458,7 @@ impl CircuitSession {
             if candidate.time_seconds >= request.requested_end { candidate.integration_budget = Default::default(); }
             crate::solver::replay_profile::accepted(candidate.time_seconds - advancing.accepted().time_seconds);
             advancing.commit_owned_candidate(candidate);
+            crate::solver::transient::choke_mode::accepted(&advancing);
             crate::solver::transient::ringing::accepted(&advancing);
             allow_exact_interval = true;
         }

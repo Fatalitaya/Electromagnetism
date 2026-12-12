@@ -4,6 +4,7 @@ use crate::solver::{SolveError, ac::Phasor, cooperative::checkpoint, sparse::{Ma
 use std::f64::consts::{PI, TAU};
 
 mod mixed;
+mod spectrum;
 mod wave;
 mod windings;
 use wave::{PhaseWindow, Power};
@@ -30,6 +31,7 @@ pub(crate) struct Plan {
     first_time: f64,
     retry_after: std::sync::Mutex<f64>,
     reference: std::sync::Arc<Response>,
+    spectrum: Option<spectrum::Spectrum>,
     initial_energy: EnergyLedger,
     admissible: std::sync::OnceLock<bool>,
 }
@@ -95,40 +97,47 @@ impl Response {
         }
         (floor > 0.).then_some(floor)
     }
-    async fn compile(circuit: &TransientCircuit) -> Result<Option<std::sync::Arc<Self>>, SolveError> {
+    fn source(circuit: &TransientCircuit) -> Result<(usize, f64, bool), &'static str> {
         let mut requires_cycle_validation = false;
         let mut source = None;
         for (i, branch) in circuit.branches.iter().enumerate() {
             match branch.element {
                 Element::AcShaft { .. } | Element::SineVoltageSource { offset: 0.0, .. } => {
                     let hz = branch.element.source_clock().unwrap().0;
-                    if hz == 0.0 || source.is_some_and(|(_, previous)| hz != previous) {
-                        return Ok(None);
-                    }
+                    if hz == 0.0 { return Err("zero-frequency"); }
+                    if source.is_some_and(|(_, previous)| hz != previous) { return Err("multiple-clocks"); }
                     requires_cycle_validation |= source.is_some();
                     source.get_or_insert((i, hz));
                 }
                 Element::FieldShaft { .. } => requires_cycle_validation = true,
-                Element::Resistor { .. } | Element::Meter { .. }
+                Element::Resistor { .. } | Element::Meter { .. } | Element::IdealTransformer { .. }
                 | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Windings(_)
                 | Element::Regulator(_) | Element::ThermalResistor(_) | Element::TappedWire(_) => {}
-                _ => return Ok(None),
+                _ => {
+                    super::super::replay_profile::harmonic_unsupported(branch);
+                    return Err("unsupported-device");
+                }
             }
         }
-        let Some((source, hz)) = source else { return Ok(None); };
+        let (source, hz) = source.ok_or("missing-clock")?;
         if !requires_cycle_validation && (!circuit.game_interval
             || !matches!(circuit.branches[source].element, Element::AcShaft { .. })) {
-            return Ok(None);
+            return Err("requires-game-shaft");
         }
+        // Symbolic ordering runs synchronously. Send larger systems to the budget-aware general
+        // solver.
+        if circuit.layout.size > if requires_cycle_validation { 1024 } else { 256 } {
+            return Err("dimension");
+        }
+        Ok((source, hz, requires_cycle_validation))
+    }
+
+    async fn compile(circuit: &TransientCircuit, source: usize, hz: f64, requires_cycle_validation: bool, single_tone: bool)
+        -> Result<std::sync::Arc<Self>, SolveError> {
         let direction = hz.signum();
         let omega = TAU * hz.abs();
         let phase_zero = circuit.accepted.source_phases[&circuit.branches[source].clock_id()];
         let n = circuit.layout.size;
-        // Symbolic ordering runs synchronously. Send larger systems to the budget-aware general
-        // solver.
-        if n > if requires_cycle_validation { 1024 } else { 256 } {
-            return Ok(None);
-        }
         use crate::solver::coefficients::{Cache, Key};
         static CACHE: Cache<Response> = Cache::new();
         let mut key = Key::new(&circuit.branches, &circuit.layout);
@@ -148,12 +157,13 @@ impl Response {
                 }
             }
         }
+        if single_tone { key.bias(hz); }
         let matrix_key = key.clone();
         for branch in circuit.branches.iter().filter(|b| b.element.source_clock().is_some()) {
             key.bias(circuit.accepted.source_phases[&branch.clock_id()] - phase_zero);
         }
         if let Some(response) = CACHE.get(&key) {
-            return Ok(Some(response));
+            return Ok(response);
         }
         static MATRICES: Cache<HarmonicMatrix> = Cache::new();
         let prepared = MATRICES.get(&matrix_key);
@@ -176,25 +186,20 @@ impl Response {
             gains.push(gain);
             if let Some(matrix) = &mut matrix {
                 let e = branch.element.evaluate(&bias, 0.)?;
-                for (lr, row) in map.iter().enumerate() {
-                    let Some(r) = *row else { continue };
-                    for (lc, col) in map.iter().enumerate() {
-                        let Some(c) = *col else { continue };
-                        let j = lr * map.len() + lc;
-                        let f = e.residual_jacobian[j];
-                        let q = omega * e.charge_jacobian[j];
-                        if f != 0. {
-                            matrix.add(r, c, f)?;
-                            matrix.add(r + n, c + n, f)?;
-                        }
-                        if q != 0. {
-                            matrix.add(r, c + n, -q)?;
-                            matrix.add(r + n, c, q)?;
-                        }
+                for (r, c, g, charge) in super::linear_storage::descriptor_entries(&circuit.layout, i, &e) {
+                    if g != 0.0 {
+                        matrix.add(r, c, g)?;
+                        matrix.add(r + n, c + n, g)?;
+                    }
+                    let q = omega * charge;
+                    if q != 0.0 {
+                        matrix.add(r, c + n, -q)?;
+                        matrix.add(r + n, c, q)?;
                     }
                 }
             }
-            if branch.element.source_clock().is_some() {
+            if let Some((branch_hz, _)) = branch.element.source_clock()
+                && (!single_tone || branch_hz == hz) {
                 let offset = circuit.accepted.source_phases[&branch.clock_id()] - phase_zero;
                 let r = map[2].expect("shaft voltage equation");
                 rhs[r] = branch.element.source_voltage(offset).unwrap();
@@ -251,13 +256,13 @@ impl Response {
         }
         let shaft_power_bound = Self::series_resistance(circuit, source)
             .map(|ohms| waves[source].voltage.peak().powi(2) / ohms);
-        Ok(Some(CACHE.publish(key, Self {
+        Ok(CACHE.publish(key, Self {
             _matrix: prepared,
             requires_cycle_validation,
             linear_electrical_storage: circuit.branches.iter().all(|b| {
                 matches!(b.element, Element::SineVoltageSource { offset: 0.0, .. }
                     | Element::AcShaft { .. } | Element::FieldShaft { .. }
-                    | Element::Resistor { .. } | Element::Meter { .. }
+                    | Element::Resistor { .. } | Element::Meter { .. } | Element::IdealTransformer { .. }
                     | Element::Inductor { .. } | Element::Capacitor { .. } | Element::Windings(_))
                     || matches!(b.element, Element::ThermalResistor(m) if m.coefficient_per_kelvin == 0.0)
             }),
@@ -267,7 +272,7 @@ impl Response {
             values,
             waves,
             shaft_power_bound,
-        })))
+        }))
     }
 
     // A fixed linear circuit initialized on its periodic solution has no
@@ -545,7 +550,9 @@ impl TransientCircuit {
             || !self.linear_plan.get().is_some_and(|plan| plan.as_ref().is_none_or(|p| p.supports_winding_forcing())) {
             return None;
         }
-        let response = &self.harmonic.get()?.as_ref()?.reference;
+        let plan = self.harmonic.get()?.as_ref().ok()?;
+        if plan.spectrum.is_some() { return None; }
+        let response = &plan.reference;
         if !response.linear_electrical_storage { return None; }
         let start = response.direction * seed.source_phases[&self.branches[response.source].clock_id()];
         let half_angle = 0.5 * response.omega * h;
@@ -621,9 +628,9 @@ impl Plan {
 
 impl TransientCircuit {
     pub(super) fn qualify_harmonic_step(&mut self, next: &AcceptedState) {
-        let Some(Some(plan)) = self.harmonic.get() else { return; };
+        let Some(Ok(plan)) = self.harmonic.get() else { return; };
         let response = &plan.reference;
-        if !response.requires_cycle_validation { return; }
+        if plan.spectrum.is_some() || !response.requires_cycle_validation { return; }
         if !response.ready(self, next) || !response.ready(self, &self.accepted) {
             self.qualification = Default::default();
             return;
@@ -665,13 +672,14 @@ impl TransientCircuit {
         !radau::reference_replay()
             && self.accepted.sampler.channels.is_empty()
             && self.layout.size <= 1024
-            && self.branches.iter().any(|b| matches!(b.element, Element::FieldShaft { .. }))
+            && self.branches.iter().any(|b| matches!(b.element, Element::FieldShaft { .. } | Element::AcShaft { .. }))
             && self.branches.iter().any(|b| matches!(b.element, Element::Windings(_)))
             && self.branches.iter().any(|b| b.element.source_clock().is_some_and(|(hz, _)| hz != 0.0))
             && self.branches.iter().all(|b| {
                 matches!(b.element, Element::SineVoltageSource { offset: 0.0, .. }
                     | Element::AcShaft { .. } | Element::FieldShaft { .. }
-                    | Element::Windings(_) | Element::Resistor { .. } | Element::Meter { .. })
+                    | Element::Windings(_) | Element::Inductor { .. } | Element::IdealTransformer { .. }
+                    | Element::Resistor { .. } | Element::Meter { .. })
                     || matches!(b.element, Element::ThermalResistor(m) if m.coefficient_per_kelvin == 0.0)
             })
     }
@@ -682,8 +690,11 @@ impl TransientCircuit {
         if self.harmonic.get().is_none() && self.cold_winding_window() { return true; }
         self.harmonic
             .get()
-            .and_then(Option::as_ref)
-            .is_some_and(|plan| plan.due(self) || plan.winding_ready(self))
+            .and_then(|p| p.as_ref().ok())
+            .is_some_and(|plan| match &plan.spectrum {
+                Some(spectrum) => spectrum.eligible(self),
+                None => plan.due(self) || plan.winding_ready(self),
+            })
     }
 
     pub(super) async fn harmonic_trial(
@@ -698,56 +709,82 @@ impl TransientCircuit {
             else { None };
         if let Some(reason) = disabled {
             super::super::progress::harmonic_plan(reason);
+            super::super::replay_profile::harmonic_decision(reason);
             return Ok(None);
         }
         if self.harmonic.get().is_none() {
-            let plan = Response::compile(self)
-                .await
-                .ok()
-                .flatten()
-                .map(|reference| Plan {
-                    first_time: self.accepted.time_seconds,
-                    retry_after: Default::default(),
-                    reference,
-                    initial_energy: self.accepted.energy,
-                    admissible: Default::default(),
-                });
+            let response = match Response::source(self) {
+                Ok((source, hz, needs_validation)) =>
+                    Response::compile(self, source, hz, needs_validation, false).await
+                        .map(|r| (r, None)).map_err(|_| "response-solve"),
+                Err("multiple-clocks") => spectrum::Spectrum::compile(self).await
+                    .map(|s| (s.fundamental().clone(), Some(s))),
+                Err(reason) => Err(reason),
+            };
+            let plan = response.map(|(reference, spectrum)| Plan {
+                spectrum,
+                first_time: self.accepted.time_seconds,
+                retry_after: Default::default(),
+                reference,
+                initial_energy: self.accepted.energy,
+                admissible: Default::default(),
+            });
             let _ = self.harmonic.set(plan);
         }
-        let plan = self.harmonic.get().and_then(Option::as_ref);
-        super::super::progress::harmonic_plan(if plan.is_some() { "enabled" } else { "ineligible-circuit" });
-        if let Some(plan) = plan {
-            if self.linear_plan.get().is_none() && self.cold_winding_window() {
-                self.linear_storage_plan().await?;
+        let plan = match self.harmonic.get().expect("examined harmonic plan") {
+            Err(reason) => {
+                super::super::progress::harmonic_plan(reason);
+                super::super::replay_profile::harmonic_decision(reason);
+                return Ok(None);
             }
-            if plan.due(self) {
-                if let Ok(Some(trial)) = plan.candidate(self, end, accuracy).await {
-                    super::super::progress::harmonic_trial();
-                    return Ok(Some(trial));
-                }
-                if !plan.reference.requires_cycle_validation && self.accepted.sampler.channels.is_empty() && let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await {
+            Ok(plan) => plan,
+        };
+        if let Some(spectrum) = &plan.spectrum {
+            let trial = spectrum.trial(self, end, accuracy).await?;
+            if trial.is_none() && end - self.accepted.time_seconds > self.source_step_limit() {
+                return Err(rejected("Multi-harmonic candidate requires transient resolution").into());
+            }
+            return Ok(trial);
+        }
+        super::super::progress::harmonic_plan("enabled");
+        if self.linear_plan.get().is_none() && self.cold_winding_window() {
+            self.linear_storage_plan().await?;
+        }
+        if plan.due(self) {
+            if let Ok(Some(trial)) = plan.candidate(self, end, accuracy).await {
+                super::super::progress::harmonic_trial();
+                super::super::replay_profile::harmonic_decision("periodic-candidate");
+                return Ok(Some(trial));
+            }
+            if !plan.reference.requires_cycle_validation && self.accepted.sampler.channels.is_empty() && let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await {
+                super::super::progress::mixed_interval();
+                super::super::replay_profile::harmonic_decision("mixed-candidate");
+                return Ok(Some(trial));
+            }
+            super::super::progress::periodic_fallback();
+            super::super::replay_profile::harmonic_decision("periodic-fallback");
+            *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
+            if end - self.accepted.time_seconds > self.source_step_limit() {
+                return Err(rejected("Periodic candidate requires transient resolution").into());
+            }
+        } else if plan.winding_blocker(self).is_none() && (end - self.accepted.time_seconds >= 0.05 - 4.0 * f64::EPSILON * end.abs().max(1.0)
+            || (end - self.accepted.time_seconds) * plan.reference.omega >= PI / 2.0) {
+            match plan.winding_window(self, end, accuracy).await {
+                Ok(Some(trial)) => {
                     super::super::progress::mixed_interval();
+                    super::super::replay_profile::harmonic_decision("winding-candidate");
                     return Ok(Some(trial));
                 }
-                super::super::progress::periodic_fallback();
-                *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
-                if end - self.accepted.time_seconds > self.source_step_limit() {
-                    return Err(rejected("Periodic candidate requires transient resolution").into());
-                }
-            } else if plan.winding_ready(self) && (end - self.accepted.time_seconds) * plan.reference.omega >= PI / 2.0 {
-                match plan.winding_window(self, end, accuracy).await {
-                    Ok(Some(trial)) => {
-                        super::super::progress::mixed_interval();
-                        return Ok(Some(trial));
-                    }
-                    Err(error) if !error.retryable() => return Err(error),
-                    _ => {}
-                }
-                *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
-                if end - self.accepted.time_seconds > self.source_step_limit() {
-                    return Err(rejected("Winding window requires transient subdivision").into());
-                }
+                Err(error) if !error.retryable() => return Err(error),
+                _ => {}
             }
+            super::super::replay_profile::harmonic_decision("winding-fallback");
+            *plan.retry_after.lock().unwrap() = self.accepted.time_seconds + 0.05;
+            if end - self.accepted.time_seconds > self.source_step_limit() {
+                return Err(rejected("Winding window requires transient subdivision").into());
+            }
+        } else {
+            super::super::replay_profile::harmonic_decision("short-winding-window");
         }
         Ok(None)
     }
