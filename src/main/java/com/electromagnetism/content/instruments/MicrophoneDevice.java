@@ -6,8 +6,8 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 
-/** Store world-side microphone parameters. The native circuit models the sampled signal. */
 public class MicrophoneDevice extends NativeElectricalDevice {
+    /** A received silent frame counts as available. A missing frame also produces zeros. */
     public boolean audioAvailable;
     public MicrophoneDevice(Level level, BlockPos pos, DevicesSavedData sd, SimulatedDeviceType<?> type) { super(level,pos,sd,type); }
     @Override public boolean shouldRemove(BlockState oldState, BlockState next) { return !(next.getBlock() instanceof MicrophoneBlock); }

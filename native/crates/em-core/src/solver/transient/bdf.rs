@@ -41,7 +41,14 @@ impl TransientCircuit {
             .bdf_point(times[1], h2, &phases[1], &first, &q1, Some((h1, &q0)))
             .await?;
         let mut trial = self
-            .finish_game_stage(times[1], accuracy, [first, last], phases, false, super::Collocation::Radau)
+            .finish_game_stage(
+                times[1],
+                accuracy,
+                [first, last],
+                phases,
+                false,
+                super::Collocation::Radau,
+            )
             .await?;
         trial.end.integration_budget.bdf = Some(Arc::new(History {
             branches: self.branches.clone(),

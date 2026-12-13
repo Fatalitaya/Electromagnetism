@@ -157,7 +157,7 @@ public final class NativeAlternators {
                 Long position=historical.recipients().positions().get(new DeviceId(member,0));if(position==null)continue;
                 if(sd.level.isLoaded(net.minecraft.core.BlockPos.of(position)) && sd.level.getBlockEntity(net.minecraft.core.BlockPos.of(position)) instanceof AlternatorRotorBlockEntity rotor
                         && ((NativeRotorBoundary)rotor).electromagnetism$rotorIdentity().equals(member)) {
-                    lastRotors.add(rotor);((NativeRotorBoundary)rotor).electromagnetism$torque(torque/assembly.members().size(),exchange.isPresent());
+                    lastRotors.add(rotor);((NativeRotorBoundary)rotor).electromagnetism$torque(torque, assembly.members().size(), exchange.isPresent());
                 }
             }
         }
@@ -173,9 +173,9 @@ public final class NativeAlternators {
                 var pos=net.minecraft.core.BlockPos.of(position);
                 if(!sd.level.isLoaded(pos))continue;
                 boolean changed=revoked || !Objects.equals(before.recipients().mechanicalNetworks().get(id),after.recipients().mechanicalNetworks().get(id));
-                if(sd.level.getBlockEntity(pos) instanceof NativeRotorBoundary rotor && rotor.electromagnetism$rotorIdentity().equals(member) && changed)rotor.electromagnetism$torque(0,false);
+                if(sd.level.getBlockEntity(pos) instanceof NativeRotorBoundary rotor && rotor.electromagnetism$rotorIdentity().equals(member) && changed)rotor.electromagnetism$torque(0, 1, false);
             }
         }
     }
-    public void invalidate(){for(var rotor:lastRotors)if(!rotor.isRemoved())((NativeRotorBoundary)rotor).electromagnetism$torque(0,false);}
+    public void invalidate(){for(var rotor:lastRotors)if(!rotor.isRemoved())((NativeRotorBoundary)rotor).electromagnetism$torque(0, 1, false);}
 }

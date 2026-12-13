@@ -1,5 +1,7 @@
 package com.electromagnetism.integration.cee.mixin;
 
+import com.electromagnetism.simulation.ShaftExchange;
+
 import com.electromagnetism.integration.cee.CeeMechanicalSource;
 import com.george_vi.electroenergetics.content.rotor.AlternatorRotorBlockEntity;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
@@ -19,6 +21,7 @@ import org.spongepowered.asm.mixin.Unique;
 public abstract class NativeRotorAccessMixin extends KineticBlockEntity implements com.electromagnetism.integration.cee.device.NativeRotorBoundary {
     @Unique private java.util.UUID electromagnetism$rotorId=java.util.UUID.randomUUID();
     @Unique private double electromagnetism$torque;
+    @Unique private int electromagnetism$members = 1;
     @Unique private boolean electromagnetism$available;
     @Unique private net.minecraft.nbt.Tag electromagnetism$invalidIdentity;
     @Override public String electromagnetism$rotorProblem(){return electromagnetism$invalidIdentity==null?"":"Malformed native rotor identity";}
@@ -36,7 +39,8 @@ public abstract class NativeRotorAccessMixin extends KineticBlockEntity implemen
         }
         return stators;
     }
-    @Override public void electromagnetism$torque(double torque,boolean available){
+    @Override public void electromagnetism$torque(double torque, int members, boolean available){
+        electromagnetism$members = members;
         float previousLoad=((KineticBlockEntityAccessor)(Object)this).electromagnetism$getLastStressApplied();
         electromagnetism$torque=torque;electromagnetism$available=available;
         float load=calculateStressApplied();
@@ -58,7 +62,11 @@ public abstract class NativeRotorAccessMixin extends KineticBlockEntity implemen
             cir.setReturnValue(((KineticBlockEntityAccessor)(Object)this).electromagnetism$getLastStressApplied());
             return;
         }
-        float load=electromagnetism$available?(float)Math.max(0,-electromagnetism$torque*Math.signum(getSpeed())/com.electromagnetism.config.ModConfigs.server().nativeTorquePerBaseStress.getF()):0;
+        // Round once for the whole shaft, then divide the load over its members.
+        float rpm = getSpeed();
+        float load = electromagnetism$available
+                ? ShaftExchange.baseStress(-electromagnetism$torque * Math.signum(rpm), rpm) / electromagnetism$members
+                : 0;
         ((KineticBlockEntityAccessor)(Object)this).electromagnetism$setLastStressApplied(load);
         cir.setReturnValue(load);
     }

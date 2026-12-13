@@ -129,6 +129,7 @@ public final class AudioNetworking {
     }
     public static com.electromagnetism.simulation.SimulationProtocol.IntervalValue input(ServerLevel level,MicrophoneDevice device,UUID branch,double time){
         var id=((CeeDeviceIdentity)device).electromagnetism$nativeIdentity();var state=STATES.get(new Key(level.dimension(),id.instance()));
+        // Repeated captures in one game tick must reuse the frame after its sequence is consumed.
         if(state!=null && state.frozenTick==level.getGameTime() && state.frozen!=null)return state.frozen;
         var samples=state!=null&&state.samples!=null&&state.sequence>state.consumed&&level.getGameTime()-state.lastPacket<=2?state.samples:null;
         if(state!=null&&samples!=null)state.consumed=state.sequence;

@@ -27,8 +27,7 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
         var p0=new PortId(id,0);var p1=new PortId(id,1);var internal=new PortId(id,2);
         if(device instanceof com.electromagnetism.content.acoustics.bell.ElectricBellDevice) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal),Map.of()));
-            // The bell coil has 20 Ω resistance and 50 mH inductance. Accepted power drives its
-            // sound envelope.
+            // The bell uses accepted coil power to set playback volume and pitch.
             branches.add(new Branch(main,p0,internal,"thermal_fuse",thermal(20,20,0.2,393.15)));
             UUID magnetic=branchId(device,"coil-flux");devicesByBranch.put(magnetic,device);
             branches.add(new Branch(magnetic,internal,p1,"inductor",Map.of("inductanceHenries",0.05)));
@@ -96,6 +95,8 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
                 double rise=properties.operatingTemperature()-LightFixtureDevice.AMBIENT_TEMPERATURE;
                 var parameters=new HashMap<String,Double>();parameters.put("ambientOhms",(double)properties.minResistance());
                 parameters.put("coefficientPerKelvin",(properties.maxResistance()/properties.minResistance()-1)/rise);
+                // The configured heat capacity applies to a 1 kW bulb. Scaling it with power
+                // keeps the thermal time constant equal for bulbs with the same rated rise.
                 double ratedKilowatts = properties.ratedPower() / 1000.0;
                 parameters.put("heatCapacityJoulesPerKelvin", ModConfigs.server().nativeLampHeatCapacityJoulesPerKelvin.getF() * ratedKilowatts);
                 parameters.put("conductanceWattsPerKelvin",properties.ratedPower()/rise);

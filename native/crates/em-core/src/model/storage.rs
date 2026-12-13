@@ -51,8 +51,8 @@ impl Element {
                 for (row, current) in [(2, ip), (4, is)] {
                     e.residual[row] = values[row] - current;
                     e.residual_units[row] = ResidualUnit::Ampere;
-                    e.residual_jacobian[row*7..row*7+7].fill(0.0);
-                    e.residual_jacobian[row*7+row] = 1.0;
+                    e.residual_jacobian[row * 7..row * 7 + 7].fill(0.0);
+                    e.residual_jacobian[row * 7 + row] = 1.0;
                 }
             }
             Self::Bipolar(_) | Self::Mosfet(_) => {
@@ -169,7 +169,10 @@ impl Element {
                 // A tap change preserves instantaneous winding currents. Recompute flux linkages
                 // at the new turns ratio and book the energy difference as switching work.
                 let retapped = model.tap.is_some_and(|tap| match old.tap {
-                    Some(previous) => previous.secondary_turns_per_primary_turn != tap.secondary_turns_per_primary_turn,
+                    Some(previous) => {
+                        previous.secondary_turns_per_primary_turn
+                            != tap.secondary_turns_per_primary_turn
+                    }
                     // Restore a retained winding whose snapshot lacks tap data.
                     None => old.mutual_henries != model.mutual_henries,
                 });
@@ -214,7 +217,9 @@ impl Element {
             )));
         }
         let (charge, flux, changed) = if let Some((old, x)) = previous {
-            if !old.same_kind(self) && !matches!((old, self), (Self::Diode { junction_farads, .. }, Self::Capacitor { farads }) if junction_farads == farads) {
+            if !old.same_kind(self)
+                && !matches!((old, self), (Self::Diode { junction_farads, .. }, Self::Capacitor { farads }) if junction_farads == farads)
+            {
                 return Err(rejected(
                     "Retained branch changed model or storage parameters",
                 ));

@@ -5,11 +5,14 @@ use super::{
 use crate::solver::{SolveError, cooperative::checkpoint};
 use crate::topology::Layout;
 use em_protocol::contract::{Id, PortId};
-use std::{collections::{BTreeMap, HashMap}, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
+mod multirate;
 mod rc;
 mod two_state;
-mod multirate;
 
 #[derive(Clone)]
 pub(crate) struct Plans {
@@ -45,35 +48,54 @@ impl Island {
             let right = &state.operating_point.branches[b];
             state.integration_budget.credits().get(a) == state.integration_budget.credits().get(b)
                 && left.local_values == right.local_values
-                && left.voltage == right.voltage && left.current == right.current
-                && left.absorbed_watts == right.absorbed_watts && left.observed_watts == right.observed_watts
-                && left.stored_joules == right.stored_joules && left.dissipated_watts == right.dissipated_watts
+                && left.voltage == right.voltage
+                && left.current == right.current
+                && left.absorbed_watts == right.absorbed_watts
+                && left.observed_watts == right.observed_watts
+                && left.stored_joules == right.stored_joules
+                && left.dissipated_watts == right.dissipated_watts
                 && state.measurements.branches[a] == state.measurements.branches[b]
-        }) && self.ports.iter().zip(&other.ports).all(|(p, q)|
-            state.operating_point.voltages[p] == state.operating_point.voltages[q])
-            && self.clocks.iter().zip(&other.clocks).all(|(a, b)| state.source_phases.get(a) == state.source_phases.get(b))
+        }) && self
+            .ports
+            .iter()
+            .zip(&other.ports)
+            .all(|(p, q)| state.operating_point.voltages[p] == state.operating_point.voltages[q])
+            && self
+                .clocks
+                .iter()
+                .zip(&other.clocks)
+                .all(|(a, b)| state.source_phases.get(a) == state.source_phases.get(b))
     }
 
     fn copy_budget(&self, state: &AcceptedState, candidate: &mut AcceptedState) {
         let source = state.integration_budget.credits();
-        if source.is_empty() && candidate.integration_budget.credits().is_empty() { return; }
-        let credits = candidate.integration_budget.branch_credits(candidate.operating_point.branches.len());
+        if source.is_empty() && candidate.integration_budget.credits().is_empty() {
+            return;
+        }
+        let credits = candidate
+            .integration_budget
+            .branch_credits(candidate.operating_point.branches.len());
         for (local, &target) in self.indices.iter().enumerate() {
             credits[target] = source.get(local).copied().unwrap_or_default();
         }
     }
 
     fn copy_trajectory(&self, source: &Self, state: &AcceptedState, candidate: &mut AcceptedState) {
+        let output = std::sync::Arc::make_mut(&mut candidate.operating_point);
         for (i, (&target, branch)) in self.indices.iter().zip(self.branches.iter()).enumerate() {
             let solved = &state.operating_point.branches[i];
-            let point = &mut candidate.operating_point.branches[target];
+            let point = &mut output.branches[target];
             let mut local_values = std::mem::take(&mut point.local_values);
             local_values.clone_from(&solved.local_values);
-            *point = dc::BranchOperatingPoint { id: branch.id, local_values, ..*solved };
+            *point = dc::BranchOperatingPoint {
+                id: branch.id,
+                local_values,
+                ..*solved
+            };
             candidate.measurements.branches[target].clone_from(&state.measurements.branches[i]);
         }
         for (&p, q) in self.ports.iter().zip(&source.ports) {
-            candidate.operating_point.voltages.insert(p, state.operating_point.voltages[q]);
+            output.voltages.insert(p, state.operating_point.voltages[q]);
         }
         for (&clock, original) in self.clocks.iter().zip(&source.clocks) {
             if let Some(&phase) = state.source_phases.get(original) {
@@ -85,8 +107,12 @@ impl Island {
 
 fn accumulate(candidate: &mut AcceptedState, state: &AcceptedState) {
     candidate.energy.stored_joules += state.energy.stored_joules;
-    candidate.integration_budget.work_roundoff.add_transfers(&mut candidate.energy, &state.energy);
-    candidate.operating_point.power_balance_watts += state.operating_point.power_balance_watts;
+    candidate
+        .integration_budget
+        .work_roundoff
+        .add_transfers(&mut candidate.energy, &state.energy);
+    std::sync::Arc::make_mut(&mut candidate.operating_point).power_balance_watts +=
+        state.operating_point.power_balance_watts;
 }
 
 impl Plans {
@@ -96,7 +122,13 @@ impl Plans {
             (false, true) => "shared-integration-stages",
             (false, false) => "independent-trajectories",
         };
-        super::super::progress::island_layout(self.components, self.protected, self.largest, unknowns, mode);
+        super::super::progress::island_layout(
+            self.components,
+            self.protected,
+            self.largest,
+            unknowns,
+            mode,
+        );
     }
 
     async fn compile(circuit: &TransientCircuit) -> Result<Self, SolveError> {
@@ -116,7 +148,8 @@ impl Plans {
             checkpoint().await;
             let a = root(&mut parents, components[&b.positive]);
             if b.element.source_clock().is_some()
-                && let Some(other) = clocks.insert(b.clock_id(), a) {
+                && let Some(other) = clocks.insert(b.clock_id(), a)
+            {
                 let old = root(&mut parents, other);
                 parents[old] = a;
             }
@@ -126,18 +159,29 @@ impl Plans {
             }
         }
         if circuit.has_radio() {
-            let routes=circuit.broadcast.get_or_init(||super::broadcast::Routes::compile(&circuit.branches));
-            for (tx,rx) in routes.coupled_receivers() {
-                let a=root(&mut parents,components[&circuit.branches[tx].positive]);
-                let b=root(&mut parents,components[&circuit.branches[rx].positive]);
-                parents[b]=a;
+            let routes = circuit
+                .broadcast
+                .get_or_init(|| super::broadcast::Routes::compile(&circuit.branches));
+            for (tx, rx) in routes.coupled_receivers() {
+                let a = root(&mut parents, components[&circuit.branches[tx].positive]);
+                let b = root(&mut parents, components[&circuit.branches[rx].positive]);
+                parents[b] = a;
             }
             // Spatial paths use passive antenna positions as well as electrical terminals.
             // Keep station geometry in the same unit when recreating its route table.
-            let mut first=None;
-            for b in circuit.branches.iter().filter(|b|matches!(b.element,Element::Broadcast(_))) {
-                let r=root(&mut parents,components[&b.positive]);
-                if let Some(a)=first {let a=root(&mut parents,a);parents[r]=a;} else {first=Some(r);}
+            let mut first = None;
+            for b in circuit
+                .branches
+                .iter()
+                .filter(|b| matches!(b.element, Element::Broadcast(_)))
+            {
+                let r = root(&mut parents, components[&b.positive]);
+                if let Some(a) = first {
+                    let a = root(&mut parents, a);
+                    parents[r] = a;
+                } else {
+                    first = Some(r);
+                }
             }
         }
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
@@ -146,10 +190,18 @@ impl Plans {
             groups.entry(island).or_default().push(i);
         }
         let components = groups.len();
-        let protected = groups.values().filter(|indices| indices.iter().any(|&i|
-            matches!(circuit.branches[i].element, Element::Relay { .. })
-                || circuit.branches[i].element.thermal_node().is_some_and(|(model, _)| model.trip_kelvin.is_some())
-        )).count();
+        let protected = groups
+            .values()
+            .filter(|indices| {
+                indices.iter().any(|&i| {
+                    matches!(circuit.branches[i].element, Element::Relay { .. })
+                        || circuit.branches[i]
+                            .element
+                            .thermal_node()
+                            .is_some_and(|(model, _)| model.trip_kelvin.is_some())
+                })
+            })
+            .count();
         let single = components == 1;
         let mut joint_trajectory = false;
         let mut islands = Vec::new();
@@ -166,12 +218,22 @@ impl Plans {
                         .collect(),
                 )
             };
-            let independent_trajectory = branches.iter().all(|b| matches!(b.element,
-                Element::Resistor { .. } | Element::DcVoltageSource { .. } | Element::Capacitor { .. }
-                | Element::Inductor { .. } | Element::Windings(_) | Element::SineVoltageSource { .. }
-                | Element::Diode { .. }));
+            let independent_trajectory = branches.iter().all(|b| {
+                matches!(
+                    b.element,
+                    Element::Resistor { .. }
+                        | Element::DcVoltageSource { .. }
+                        | Element::Capacitor { .. }
+                        | Element::Inductor { .. }
+                        | Element::Windings(_)
+                        | Element::SineVoltageSource { .. }
+                        | Element::Diode { .. }
+                )
+            });
             joint_trajectory |= !independent_trajectory;
-            if single && !independent_trajectory { break; }
+            if single && !independent_trajectory {
+                break;
+            }
             let layout = if single {
                 circuit.layout.clone()
             } else {
@@ -179,8 +241,14 @@ impl Plans {
             };
             let rc = rc::Response::compile(&branches, &layout).await?;
             let two_state = if rc.is_none() && !super::reference_replay() {
-                two_state::Response::compile(&branches, &layout).await.ok().flatten().map(Arc::new)
-            } else { None };
+                two_state::Response::compile(&branches, &layout)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            } else {
+                None
+            };
             if single && rc.is_none() && two_state.is_none() {
                 break;
             }
@@ -192,7 +260,9 @@ impl Plans {
             {
                 let mut slots = HashMap::new();
                 for branch in branches.iter() {
-                    if branch.element.source_clock().is_some() { clocks.push(branch.clock_id()); }
+                    if branch.element.source_clock().is_some() {
+                        clocks.push(branch.clock_id());
+                    }
                     for port in branch.ports() {
                         let slot = slots.entry(port).or_insert_with(|| {
                             ports.push(port);
@@ -202,16 +272,22 @@ impl Plans {
                     }
                 }
             }
-            let same_equations_as_previous = independent_trajectory && islands.last().is_some_and(|previous: &Arc<Island>| {
-                previous_port_pattern == port_pattern && previous.layout.mappings == layout.mappings
-                    && previous.two_state.is_some() == two_state.is_some()
-                    && previous.branches.iter().zip(branches.iter()).all(|(a, b)| a.element == b.element)
-                    && match (&rc, &previous.rc) {
-                        (Some(a), Some(b)) => a.same_response(b, &ports, &previous.ports),
-                        (None, None) => true,
-                        _ => false,
-                    }
-            });
+            let same_equations_as_previous = independent_trajectory
+                && islands.last().is_some_and(|previous: &Arc<Island>| {
+                    previous_port_pattern == port_pattern
+                        && previous.layout.mappings == layout.mappings
+                        && previous.two_state.is_some() == two_state.is_some()
+                        && previous
+                            .branches
+                            .iter()
+                            .zip(branches.iter())
+                            .all(|(a, b)| a.element == b.element)
+                        && match (&rc, &previous.rc) {
+                            (Some(a), Some(b)) => a.same_response(b, &ports, &previous.ports),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                });
             previous_port_pattern = port_pattern;
             islands.push(Arc::new(Island {
                 indices,
@@ -226,15 +302,39 @@ impl Plans {
                 clocks,
             }));
         }
-        let largest = if single { circuit.layout.size } else { islands.iter().map(|i| i.layout.size).max().unwrap_or(0) };
-        let open_bridge = single && circuit.layout.size <= crate::solver::sparse::BITSET_MAX_ROWS / 2
+        let largest = if single {
+            circuit.layout.size
+        } else {
+            islands.iter().map(|i| i.layout.size).max().unwrap_or(0)
+        };
+        let open_bridge = single
+            && circuit.layout.size <= crate::solver::sparse::BITSET_MAX_ROWS / 2
             && super::radau::is_open_bridge(&circuit.branches);
         let bridge = if open_bridge {
             super::bridge::Binding::compile(circuit)
-        } else if single && super::radau::reduced_bridge_enabled() {
+        } else if single
+            && !super::radau::reference_replay()
+            && circuit
+                .branches
+                .iter()
+                .filter(|b| matches!(b.element, Element::AcShaft { .. }))
+                .count()
+                == 3
+        {
             super::bridge::Binding::compile_loaded(circuit)
-        } else { None }.map(Arc::new);
-        let plans = Self { islands, joint_trajectory, open_bridge, bridge, components, protected, largest };
+        } else {
+            None
+        }
+        .map(Arc::new);
+        let plans = Self {
+            islands,
+            joint_trajectory,
+            open_bridge,
+            bridge,
+            components,
+            protected,
+            largest,
+        };
         plans.report(circuit.layout.size);
         Ok(plans)
     }
@@ -250,9 +350,15 @@ impl TransientCircuit {
         if plans.islands.is_empty() {
             return;
         }
-        let plans = Arc::make_mut(&mut self.plans).get_mut().expect("initialized island plans");
+        let plans = Arc::make_mut(&mut self.plans)
+            .get_mut()
+            .expect("initialized island plans");
         for island in &mut plans.islands {
-            if !island.indices.iter().any(|index| updates.contains_key(index)) {
+            if !island
+                .indices
+                .iter()
+                .any(|index| updates.contains_key(index))
+            {
                 continue;
             }
             // Shaft and audio inputs use joint stages. They cannot change island membership,
@@ -299,7 +405,7 @@ impl TransientCircuit {
                 integration_budget: before.integration_budget.subset(&island.indices),
                 envelope: None,
                 time_seconds: before.time_seconds,
-                operating_point: point,
+                operating_point: point.into(),
                 energy: EnergyLedger {
                     initial_stored_joules: stored_joules,
                     stored_joules,
@@ -330,15 +436,26 @@ impl TransientCircuit {
 
     // Use synchronized integration stages across components, then combine observations, error
     // estimates and intermediate event states.
-    pub(super) async fn component_point(&self, before: &AcceptedState, end: f64, h: f64, phases: &super::Phases)
-        -> Result<Option<dc::DcOperatingPoint>, SolveError> {
-        let Some(plans) = self.plans.get() else { return Ok(None); };
-        if !plans.joint_trajectory || plans.islands.len() < 2 { return Ok(None); }
-        let mut point = before.operating_point.clone();
+    pub(super) async fn component_point(
+        &self,
+        before: &AcceptedState,
+        end: f64,
+        h: f64,
+        phases: &super::Phases,
+    ) -> Result<Option<dc::DcOperatingPoint>, SolveError> {
+        let Some(plans) = self.plans.get() else {
+            return Ok(None);
+        };
+        if !plans.joint_trajectory || plans.islands.len() < 2 {
+            return Ok(None);
+        }
+        let mut point = (*before.operating_point).clone();
         point.power_balance_watts = 0.0;
         for island in &plans.islands {
             let local = Self::island_seed(island, before);
-            let solved = local.local_backward_euler_point(local.accepted(), end, h, phases).await?;
+            let solved = local
+                .local_backward_euler_point(local.accepted(), end, h, phases)
+                .await?;
             point.power_balance_watts += solved.power_balance_watts;
             point.voltages.extend(solved.voltages);
             for (&index, branch) in island.indices.iter().zip(solved.branches) {
@@ -349,8 +466,17 @@ impl TransientCircuit {
     }
 
     pub(super) async fn prepare_sampled_relaxation(&self) -> Result<(), SolveError> {
-        if self.plans.get().is_none() && self.branches.iter().all(|b| matches!(b.element,
-            Element::DcVoltageSource { .. } | Element::Capacitor { .. } | Element::Inductor { .. } | Element::Resistor { .. })) {
+        if self.plans.get().is_none()
+            && self.branches.iter().all(|b| {
+                matches!(
+                    b.element,
+                    Element::DcVoltageSource { .. }
+                        | Element::Capacitor { .. }
+                        | Element::Inductor { .. }
+                        | Element::Resistor { .. }
+                )
+            })
+        {
             let _ = self.plans.set(Plans::compile(self).await?);
         }
         Ok(())
@@ -365,7 +491,8 @@ impl TransientCircuit {
     pub(super) async fn island_or_coupled_trial(
         self,
         end: f64,
-        accuracy: Accuracy,world_tick:bool,
+        accuracy: Accuracy,
+        world_tick: bool,
     ) -> Result<Trial, SolveError> {
         if self.plans.get().is_none() {
             let plans = Plans::compile(&self).await?;
@@ -374,7 +501,7 @@ impl TransientCircuit {
         let plans = self.plans.get().expect("compiled island layouts");
         let islands = &plans.islands;
         if islands.is_empty() || plans.joint_trajectory {
-            return self.refine_local(end, accuracy, true,world_tick).await;
+            return self.refine_local(end, accuracy, true, world_tick).await;
         }
         // This trial owns its seed. Islands have disjoint branches, ports and source clocks.
         // Replace each island only after reading its inputs, keeping the representative intact
@@ -384,16 +511,26 @@ impl TransientCircuit {
             let mut curves = Vec::with_capacity(candidate.sampler.channels.len());
             for channel in &candidate.sampler.channels {
                 let probe = &channel.channel;
-                let rc = islands.iter().find(|island| island.layout.rows.contains_key(&probe.positive))
+                let rc = islands
+                    .iter()
+                    .find(|island| island.layout.rows.contains_key(&probe.positive))
                     .and_then(|island| island.rc.as_ref())
-                    .ok_or_else(|| super::super::permanent("Missing sampled relaxation response"))?;
-                curves.push((crate::observation::waveform::probe(probe, &candidate.operating_point)?,
-                    crate::observation::waveform::probe(probe, &rc.equilibrium)?, rc.tau_seconds()));
+                    .ok_or_else(|| {
+                        super::super::permanent("Missing sampled relaxation response")
+                    })?;
+                curves.push((
+                    crate::observation::waveform::probe(probe, &candidate.operating_point)?,
+                    crate::observation::waveform::probe(probe, &rc.equilibrium)?,
+                    rc.tau_seconds(),
+                ));
             }
-            candidate.sampler.analytic_interval(candidate.time_seconds, end, &curves).await?;
+            candidate
+                .sampler
+                .analytic_interval(candidate.time_seconds, end, &curves)
+                .await?;
         }
         candidate.energy.stored_joules = 0.0;
-        candidate.operating_point.power_balance_watts = 0.0;
+        std::sync::Arc::make_mut(&mut candidate.operating_point).power_balance_watts = 0.0;
         let mut error = 0.0_f64;
         let mut recovered_with_quarters = false;
         let mut game_stage = false;
@@ -405,7 +542,17 @@ impl TransientCircuit {
             let state = if let Some(response) = &island.rc {
                 response.advance(local, end).await?
             } else if let Some(response) = &island.two_state
-                && let Some(state) = response.advance(&local, end, Accuracy { energy: accuracy.energy / islands.len() as f64, ..accuracy }).await {
+                && let Some(state) = response
+                    .advance(
+                        &local,
+                        end,
+                        Accuracy {
+                            energy: accuracy.energy / islands.len() as f64,
+                            ..accuracy
+                        },
+                    )
+                    .await
+            {
                 state
             } else {
                 // Distribute the domain's absolute energy tolerance among its islands.
@@ -415,12 +562,17 @@ impl TransientCircuit {
                 };
                 // Equivalent small islands already share a representative trajectory.
                 let independent = !island.same_equations_as_previous
-                    && !remaining.peek().is_some_and(|other| other.same_equations_as_previous);
-                let trial = local.refine_local(end, local_accuracy, independent,world_tick).await?;
+                    && !remaining
+                        .peek()
+                        .is_some_and(|other| other.same_equations_as_previous);
+                let trial = local
+                    .refine_local(end, local_accuracy, independent, world_tick)
+                    .await?;
                 game_stage |= trial.game_stage && trial.error > 1.0;
                 if trial.error > error {
-                    collocation_retry = trial.retry_boundary.filter(|boundary|
-                        matches!(boundary, super::game::RetryBoundary::CollocationError));
+                    collocation_retry = trial.retry_boundary.filter(|boundary| {
+                        matches!(boundary, super::game::RetryBoundary::CollocationError)
+                    });
                 }
                 error = error.max(trial.error);
                 recovered_with_quarters |= trial.recovered_with_quarters;
@@ -438,18 +590,17 @@ impl TransientCircuit {
                 accumulate(&mut candidate, &state);
             }
             island.copy_budget(&state, &mut candidate);
-            candidate
-                .operating_point
-                .voltages
-                .extend(state.operating_point.voltages);
+            let solved = std::sync::Arc::unwrap_or_clone(state.operating_point);
+            let output = std::sync::Arc::make_mut(&mut candidate.operating_point);
+            output.voltages.extend(solved.voltages);
             candidate.source_phases.extend(state.source_phases);
             for ((&i, p), moments) in island
                 .indices
                 .iter()
-                .zip(state.operating_point.branches)
+                .zip(solved.branches)
                 .zip(state.measurements.branches)
             {
-                candidate.operating_point.branches[i] = p;
+                output.branches[i] = p;
                 candidate.measurements.branches[i] = moments;
             }
         }

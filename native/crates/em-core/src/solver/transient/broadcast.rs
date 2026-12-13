@@ -138,8 +138,10 @@ impl Routes {
         }
     }
 
-    pub(super) fn coupled_receivers(&self) -> impl Iterator<Item=(usize,usize)> + '_ {
-        self.receivers.iter().flat_map(|(rx,paths)|paths.iter().map(move |(tx,_)|(*tx,*rx)))
+    pub(super) fn coupled_receivers(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.receivers
+            .iter()
+            .flat_map(|(rx, paths)| paths.iter().map(move |(tx, _)| (*tx, *rx)))
     }
 
     pub(super) fn drives(
@@ -150,7 +152,21 @@ impl Routes {
         phase_seconds: f64,
     ) -> Vec<f64> {
         let mut drives = vec![0.0; branches.len()];
+        self.fill_drives(branches, state, phases, phase_seconds, &mut drives, false);
+        drives
+    }
+
+    fn fill_drives(
+        &self,
+        branches: &[DcBranch],
+        state: &AcceptedState,
+        phases: &Phases,
+        phase_seconds: f64,
+        drives: &mut [f64],
+        compact: bool,
+    ) {
         for (rx, paths) in &self.receivers {
+            drives[*rx] = 0.0;
             let local_phase = phases[&branches[*rx].id];
             for &(tx, gain) in paths {
                 let Element::Broadcast(Station {
@@ -168,14 +184,26 @@ impl Routes {
                     angle += std::f64::consts::TAU * (tx_hz - rx_hz) * phase_seconds;
                 }
                 let beat = angle.cos();
-                drives[*rx] += 0.5
-                    * gain
-                    * supply
-                    * (1.0 + audio.voltage(state.time_seconds).clamp(-1.0, 1.0))
-                    * beat;
+                let envelope = 1.0 + audio.voltage(state.time_seconds).clamp(-1.0, 1.0);
+                // A single unopposed path has only products. Keep phase and
+                // near-null modulation in f64, as well as interfering carriers.
+                if compact && paths.len() == 1 && envelope > 1e-4 && beat.abs() > 1e-4 {
+                    let volts = supply as f32;
+                    let attenuation = gain as f32;
+                    let carrier = volts * attenuation;
+                    let output = carrier * (0.5 * envelope as f32) * beat as f32;
+                    if volts.is_normal()
+                        && attenuation.is_normal()
+                        && carrier.is_normal()
+                        && output.is_normal()
+                    {
+                        drives[*rx] = f64::from(output);
+                        continue;
+                    }
+                }
+                drives[*rx] += 0.5 * gain * supply * envelope * beat;
             }
         }
-        drives
     }
 }
 
@@ -189,7 +217,7 @@ struct Response {
 }
 
 impl Response {
-    fn compile(c: &TransientCircuit, step: f64) -> Result<Self, Diagnostic> {
+    async fn compile(c: &TransientCircuit, step: f64) -> Result<Self, crate::solver::SolveError> {
         use crate::solver::sparse::Matrix;
         let mut matrix = Matrix::new(c.layout.size)?;
         let mut drivers = Vec::new();
@@ -220,11 +248,14 @@ impl Response {
             }
         }
         let symbolic = matrix.analyze()?;
-        let mut columns = Vec::new();
+        // Driver columns differ only in their RHS. Prepare and factor once per stamp.
+        let prepared = crate::solver::sparse::PreparedMatrix::new(matrix, &symbolic).await?;
+        let mut columns = Vec::with_capacity(drivers.len());
+        let mut rhs = vec![0.0; c.layout.size];
         for (index, row) in drivers {
-            let mut rhs = vec![0.0; c.layout.size];
             rhs[row] = 1.0;
-            let solution = matrix.solve_symbolic(&rhs, &symbolic)?;
+            let solution = prepared.solve(&rhs, &symbolic).await?;
+            rhs[row] = 0.0;
             columns.push((
                 index,
                 solution
@@ -307,12 +338,44 @@ impl TransientCircuit {
             .broadcast
             .get_or_init(|| Routes::compile(&self.branches));
         if routes.response.get().is_none() {
-            let _ = routes.response.set(Response::compile(self, STEP)?);
+            let _ = routes.response.set(Response::compile(self, STEP).await?);
         }
         let regular = routes.response.get().unwrap();
         let mut state = self.accepted.clone();
-        let mut point = state.operating_point.clone();
+        let mut point = (*state.operating_point).clone();
         let mut values = vec![0.0; self.layout.size];
+        let mut drives = vec![0.0; self.branches.len()];
+        let mut partials: Vec<(u64, Response)> = Vec::new();
+        let open_gaps: Vec<_> = self
+            .branches
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| match b.element {
+                Element::Arc(gap) if !gap.closed => Some((i, gap)),
+                _ => None,
+            })
+            .collect();
+        // No feedback, storage or protection may depend on a rounded drive.
+        let compact = accuracy.gameplay()
+            && regular.columns.iter().all(|(driver, column)| {
+                !matches!(self.branches[*driver].element, Element::Broadcast(_))
+                    || routes.receivers.iter().all(|(_, paths)| {
+                        paths.iter().all(|&(tx, _)| {
+                            let ports = &self.layout.mappings[tx][..2];
+                            column.iter().all(|&(row, _)| !ports.contains(&Some(row)))
+                        })
+                    })
+            })
+            && self.branches.iter().all(|b| {
+                matches!(
+                    b.element,
+                    Element::Audio(_)
+                        | Element::Broadcast(_)
+                        | Element::Resistor { .. }
+                        | Element::DcVoltageSource { .. }
+                        | Element::SineVoltageSource { .. }
+                )
+            });
         let start = state.time_seconds;
         let mut index = 1_u64;
         while state.time_seconds < end {
@@ -336,23 +399,42 @@ impl TransientCircuit {
                 return Err(rejected("Broadcast clock cannot advance").into());
             }
             let sample = state.sampler.sample_at_end(state.time_seconds, next)?;
-            let partial;
             let regular_step = (h - STEP).abs() <= tolerance;
             let stamp_seconds = if regular_step { STEP } else { h };
             let response = if regular_step {
                 regular
             } else {
-                partial = Response::compile(self, h)?;
-                &partial
+                // Sampler and audio grids can have repeated short intervals. Never
+                // round a capacitor stamp or carry it across a topology change.
+                let key = h.to_bits();
+                let slot = if let Some(i) = partials.iter().position(|(bits, _)| *bits == key) {
+                    i
+                } else {
+                    let response = Response::compile(self, h).await?;
+                    if partials.len() == 8 {
+                        partials.remove(0);
+                    }
+                    partials.push((key, response));
+                    partials.len() - 1
+                };
+                &partials[slot].1
             };
-            for b in self.branches.iter() {
+            for &i in &self.layout.clock_branches {
+                let b = &self.branches[i];
                 if let Some((hz, _)) = b.element.source_clock() {
                     let phase = state.source_phases.get_mut(&b.clock_id()).unwrap();
                     *phase = (*phase + std::f64::consts::TAU * (hz * h).fract())
                         .rem_euclid(std::f64::consts::TAU);
                 }
             }
-            let drives = routes.drives(&self.branches, &state, &state.source_phases, 0.0);
+            routes.fill_drives(
+                &self.branches,
+                &state,
+                &state.source_phases,
+                0.0,
+                &mut drives,
+                compact,
+            );
             values.fill(0.0);
             for (i, column) in &response.columns {
                 let b = &self.branches[*i];
@@ -375,28 +457,23 @@ impl TransientCircuit {
             }
             // The gap's cold leakage is exactly linear until ignition. Check the
             // proposed voltage and implicit temperature before accepting that stamp.
-            for (i, b) in self.branches.iter().enumerate() {
-                if let Element::Arc(gap) = b.element
-                    && !gap.closed
-                {
-                    let rows = &self.layout.mappings[i];
-                    let volts =
-                        rows[0].map_or(0.0, |r| values[r]) - rows[1].map_or(0.0, |r| values[r]);
-                    let old = state.operating_point.branches[i].local_values[3];
-                    let rise = (gap.capacity * old + h * gap.leakage_siemens * volts * volts)
-                        / (gap.capacity + h * gap.cooling);
-                    if gap.ignition_criterion(volts, rise) > 0.9 {
-                        if state.time_seconds > start {
-                            state.source_phases = self
-                                .phases_after(&self.accepted, state.time_seconds - start)
-                                .await?;
-                            return Ok(Trial::single(state, 0.0));
-                        }
-                        return self
-                            .trial_seed(None)
-                            .refine_local(next, accuracy, false,false)
-                            .await;
+            for &(i, gap) in &open_gaps {
+                let rows = &self.layout.mappings[i];
+                let volts = rows[0].map_or(0.0, |r| values[r]) - rows[1].map_or(0.0, |r| values[r]);
+                let old = state.operating_point.branches[i].local_values[3];
+                let rise = (gap.capacity * old + h * gap.leakage_siemens * volts * volts)
+                    / (gap.capacity + h * gap.cooling);
+                if gap.ignition_criterion(volts, rise) > 0.9 {
+                    if state.time_seconds > start {
+                        state.source_phases = self
+                            .phases_after(&self.accepted, state.time_seconds - start)
+                            .await?;
+                        return Ok(Trial::single(state, 0.0));
                     }
+                    return self
+                        .trial_seed(None)
+                        .refine_local(next, accuracy, false, false)
+                        .await;
                 }
             }
             for (port, v) in &mut point.voltages {
@@ -470,7 +547,13 @@ impl TransientCircuit {
                 state.energy.dissipated_joules += h * p.dissipated_watts;
                 state.energy.stored_joules += p.stored_joules;
                 let work = match b.element {
-                    Element::Capacitor { farads } => Some(storage_work(farads, old.voltage, None, p.voltage, super::Collocation::Radau)?),
+                    Element::Capacitor { farads } => Some(storage_work(
+                        farads,
+                        old.voltage,
+                        None,
+                        p.voltage,
+                        super::Collocation::Radau,
+                    )?),
                     _ => None,
                 };
                 state.measurements.branches[i].integrate_stage(old, p, h, h, work)?;
@@ -478,7 +561,10 @@ impl TransientCircuit {
             state
                 .sampler
                 .integrate_step(h, sample, &state.operating_point, &point)?;
-            std::mem::swap(&mut state.operating_point, &mut point);
+            std::mem::swap(
+                std::sync::Arc::make_mut(&mut state.operating_point),
+                &mut point,
+            );
             state.time_seconds = next;
             if crossing {
                 break;

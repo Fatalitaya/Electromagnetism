@@ -129,7 +129,10 @@ pub struct Accepted {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadingSource { Branch, TerminalDifference }
+pub enum ReadingSource {
+    Branch,
+    TerminalDifference,
+}
 
 #[derive(Clone, Debug)]
 pub struct Reading {
@@ -209,7 +212,10 @@ pub struct Waveform {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelPurpose { Waveform, TerminalDifference }
+pub enum ChannelPurpose {
+    Waveform,
+    TerminalDifference,
+}
 
 impl ChannelPurpose {
     pub fn decode(tag: u32) -> Result<Self, String> {
@@ -230,7 +236,9 @@ pub struct WaveformChannel {
 }
 
 impl WaveformChannel {
-    pub fn voltmeter(&self) -> bool { self.purpose == ChannelPurpose::TerminalDifference }
+    pub fn voltmeter(&self) -> bool {
+        self.purpose == ChannelPurpose::TerminalDifference
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -253,17 +261,27 @@ pub struct Snapshot {
 /// Address prescribed boundary values by stable branch and owner identities.
 #[derive(Clone, Debug, PartialEq)]
 pub enum IntervalValue {
-    Audio { start: f64, samples: std::sync::Arc<[f64; 800]> },
+    Audio {
+        start: f64,
+        samples: std::sync::Arc<[f64; 800]>,
+    },
     ShaftSpeed(f64),
     /// Dimensionless secondary voltage divided by primary voltage.
     TurnsGain(f64),
     SecondaryOhms(f64),
 }
 #[derive(Clone, Debug, PartialEq)]
-pub struct BranchInterval { pub branch: Id, pub owner: DeviceId, pub value: IntervalValue }
+pub struct BranchInterval {
+    pub branch: Id,
+    pub owner: DeviceId,
+    pub value: IntervalValue,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct IntervalInputs {
-    pub revision: Revision, pub start: f64, pub end: f64, pub inputs: Vec<BranchInterval>,
+    pub revision: Revision,
+    pub start: f64,
+    pub end: f64,
+    pub inputs: Vec<BranchInterval>,
 }
 
 /// Transfer ownership at a common accepted time. Physical state stays in the native layer.

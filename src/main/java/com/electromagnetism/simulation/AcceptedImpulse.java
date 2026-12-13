@@ -3,10 +3,7 @@ package com.electromagnetism.simulation;
 import java.util.Objects;
 import java.util.UUID;
 
-/**
- * Hold accepted native impulse for Create to consume, subject to the remaining amount and its
- * expiry.
- */
+/** Create can spend accepted traction impulse (N·s) in the issuing tick or the next tick. */
 public final class AcceptedImpulse {
     private UUID session;
     private double through=-1, impulse;
@@ -19,6 +16,7 @@ public final class AcceptedImpulse {
                 ||start<0||end<start||end-start>0.05+1e-9)
             throw new IllegalArgumentException("Invalid accepted traction interval");
         if(!session.equals(this.session)){clear();this.session=session;through=-1;}
+        // Replaying an accepted interval must not replenish impulse already spent by Create.
         if(end<=through)return;
         if(start<through)throw new IllegalArgumentException("Overlapping traction receipt");
         expire(tick);
@@ -39,7 +37,7 @@ public final class AcceptedImpulse {
     // Keep the cap active after the last newton-second is spent in this tick.
     public boolean drives(double direction) {return driveDirection != 0 && driveDirection == Math.signum(direction);}
 
-    /** Return the signed impulse actually spent. */
+    /** Return the signed impulse spent in N·s. Opposite-direction requests spend zero. */
     public double consume(double requested) {
         if(!Double.isFinite(requested))throw new IllegalArgumentException("Nonfinite impulse request");
         double spent=Math.copySign(Math.min(Math.abs(requested),available(requested)),requested);

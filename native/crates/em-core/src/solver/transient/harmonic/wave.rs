@@ -48,7 +48,9 @@ impl Phasor {
         if ((window.start - peak) / PI).ceil() <= ((window.end - peak) / PI).floor() {
             self.peak()
         } else {
-            self.at(window.start_fundamental).abs().max(self.at(window.end_fundamental).abs())
+            self.at(window.start_fundamental)
+                .abs()
+                .max(self.at(window.end_fundamental).abs())
         }
     }
 }
@@ -73,11 +75,22 @@ impl Power {
         self.cos += other.cos;
         self.sin += other.sin;
     }
-    fn segment_integral(self, span: f64, (sa, ca): (f64, f64), (sb, cb): (f64, f64), omega: f64) -> f64 {
+    fn segment_integral(
+        self,
+        span: f64,
+        (sa, ca): (f64, f64),
+        (sb, cb): (f64, f64),
+        omega: f64,
+    ) -> f64 {
         (self.dc * span + (self.cos * (sb - sa) - self.sin * (cb - ca)) * 0.5) / omega
     }
     pub(super) fn integral(self, window: &PhaseWindow, omega: f64) -> f64 {
-        self.segment_integral(window.end - window.start, window.start_second, window.end_second, omega)
+        self.segment_integral(
+            window.end - window.start,
+            window.start_second,
+            window.end_second,
+            omega,
+        )
     }
     pub(super) fn positive_negative(self, window: &PhaseWindow, omega: f64) -> (f64, f64) {
         let (a, b) = (window.start, window.end);
@@ -119,7 +132,8 @@ impl Power {
         let c = (self.cos - k * self.sin) / (1. + k * k);
         let s = (self.sin + k * self.cos) / (1. + k * k);
         let particular = |(sin, cos)| self.dc + c * cos + s * sin;
-        particular(window.end_second) + (old - particular(window.start_second))
-            * (-(window.end - window.start) / (omega * tau)).exp()
+        particular(window.end_second)
+            + (old - particular(window.start_second))
+                * (-(window.end - window.start) / (omega * tau)).exp()
     }
 }

@@ -5,10 +5,10 @@ use em_protocol::contract::Diagnostic;
 
 pub mod bipolar;
 pub mod element;
+pub mod mosfet;
 pub mod motor;
 mod parameters;
 mod storage;
-pub mod mosfet;
 
 pub mod catalog;
 use catalog::junction_exponent;
@@ -84,8 +84,32 @@ impl Evaluation {
     }
 }
 
+type LocalRows = (Vec<f64>, Vec<f64>, Vec<ResidualUnit>);
+thread_local! {
+    static LOCAL_ROWS: std::cell::RefCell<Vec<LocalRows>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn local_rows() -> LocalRows {
+    if crate::solver::experiment::options().workspace {
+        return LOCAL_ROWS.with_borrow_mut(|pool| pool.pop().unwrap_or_default());
+    }
+    LocalRows::default()
+}
+
 impl Drop for Evaluation {
     fn drop(&mut self) {
+        if self.residual.len() == 3 && crate::solver::experiment::options().workspace {
+            let _ = LOCAL_ROWS.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push((
+                        std::mem::take(&mut self.residual),
+                        std::mem::take(&mut self.charge),
+                        std::mem::take(&mut self.residual_units),
+                    ));
+                }
+            });
+        }
         let _ = JACOBIANS.try_with(|buffers| {
             let mut buffers = buffers.borrow_mut();
             for matrix in [&mut self.residual_jacobian, &mut self.charge_jacobian] {
@@ -109,8 +133,8 @@ pub mod windings;
 pub mod arc;
 pub mod audio;
 pub mod broadcast;
-mod radio_ports;
-pub mod regulator;
+pub(crate) mod radio_ports;
 pub mod rectifier;
+pub mod regulator;
 pub mod tapped;
 pub mod thermal;

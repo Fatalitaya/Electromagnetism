@@ -37,25 +37,40 @@ impl TappedWire {
         key[..32].copy_from_slice(&self.positions);
         key[32] = self.ports as f64;
         key[33] = self.thermal.ambient_ohms;
-        super::catalog::coefficients!(key, {
-            let mut order = std::array::from_fn(|i| i);
-            order[..self.ports].sort_unstable_by(|&a,&b| self.positions[a].total_cmp(&self.positions[b]));
-            let mut ohms = [0.0; 31];
-            let mut siemens = [0.0; 31];
-            for (j,pair) in order[..self.ports].windows(2).enumerate() {
-                ohms[j] = self.thermal.ambient_ohms * (self.positions[pair[1]] - self.positions[pair[0]]);
-                siemens[j] = ohms[j].recip();
-            }
-            Segments { order, ohms, siemens }
-        }, 34, Segments)
+        super::catalog::coefficients!(
+            key,
+            {
+                let mut order = std::array::from_fn(|i| i);
+                order[..self.ports]
+                    .sort_unstable_by(|&a, &b| self.positions[a].total_cmp(&self.positions[b]));
+                let mut ohms = [0.0; 31];
+                let mut siemens = [0.0; 31];
+                for (j, pair) in order[..self.ports].windows(2).enumerate() {
+                    ohms[j] = self.thermal.ambient_ohms
+                        * (self.positions[pair[1]] - self.positions[pair[0]]);
+                    siemens[j] = ohms[j].recip();
+                }
+                Segments {
+                    order,
+                    ohms,
+                    siemens,
+                }
+            },
+            34,
+            Segments
+        )
     }
 
     pub(crate) fn fixed_heating_watts(self, x: &[f64]) -> f64 {
         let segments = self.segments();
-        segments.order[..self.ports].windows(2).enumerate().map(|(i,p)| {
-            let volts = x[voltage_index(p[0])] - x[voltage_index(p[1])];
-            segments.siemens[i] * volts * volts
-        }).sum()
+        segments.order[..self.ports]
+            .windows(2)
+            .enumerate()
+            .map(|(i, p)| {
+                let volts = x[voltage_index(p[0])] - x[voltage_index(p[1])];
+                segments.siemens[i] * volts * volts
+            })
+            .sum()
     }
     pub fn validate(self) -> Result<(), Diagnostic> {
         self.thermal.validate()?;
@@ -68,10 +83,11 @@ impl TappedWire {
             return Err(rejected("Invalid tapped conductor bounds"));
         }
         let order = self.segments().order;
-        if order[..self.ports]
-            .windows(2)
-            .any(|p| self.positions[p[1]] <= self.positions[p[0]] || self.positions[p[0]] < 0.0 || self.positions[p[1]] > 1.0)
-        {
+        if order[..self.ports].windows(2).any(|p| {
+            self.positions[p[1]] <= self.positions[p[0]]
+                || self.positions[p[0]] < 0.0
+                || self.positions[p[1]] > 1.0
+        }) {
             return Err(rejected(
                 "Conductor taps must be distinct and lie inside the conductor",
             ));
@@ -110,10 +126,14 @@ impl TappedWire {
         }
         let segments = self.segments();
         let mut power = 0.0;
-        for (i,pair) in segments.order[..self.ports].windows(2).enumerate() {
+        for (i, pair) in segments.order[..self.ports].windows(2).enumerate() {
             let (a, b) = (pair[0], pair[1]);
             let (va, vb) = (voltage_index(a), voltage_index(b));
-            let g = if multiplier == 1.0 { segments.siemens[i] } else { 1.0 / (segments.ohms[i] * multiplier) };
+            let g = if multiplier == 1.0 {
+                segments.siemens[i]
+            } else {
+                1.0 / (segments.ohms[i] * multiplier)
+            };
             let u = x[va] - x[vb];
             let amps = g * u;
             let heat = amps * u;

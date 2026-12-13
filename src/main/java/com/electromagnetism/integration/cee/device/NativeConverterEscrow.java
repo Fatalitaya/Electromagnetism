@@ -17,15 +17,35 @@ public final class NativeConverterEscrow {
     private double incomingUnit;
     private long tick=Long.MIN_VALUE;
     private long budgetTick=Long.MIN_VALUE;
-    private double exchangedJoules;
+    // One FE is the fixed-point quantum for the current conversion rate.
+    // A tick may contain several int-sized transfers or a saved parcel at a different rate.
+    private long exchangedFe;
+    private double exchangeUnit, previousRateJoules;
     private boolean busy;
     private String problem="";
     public String problem(){return problem;}
     public int allowance(ConverterBlockEntity be,double unit){
-        long now=be.getLevel().getGameTime();if(budgetTick!=now){budgetTick=now;exchangedJoules=0;}
-        return (int)Math.min(Integer.MAX_VALUE,Math.floor(Math.max(0,ModConfigs.server().nativeConverterMaxWatts.getF()*0.05-exchangedJoules)/unit));
+        long now = be.getLevel().getGameTime();
+        if (budgetTick != now) {
+            budgetTick = now;
+            exchangedFe = 0;
+            previousRateJoules = 0;
+        }
+        double budget = ModConfigs.server().nativeConverterMaxWatts.getF() * 0.05 - previousRateJoules;
+        if (exchangeUnit != unit) budget -= exchangedFe * exchangeUnit;
+        long parcels = (long) Math.floor(Math.max(0, budget) / unit);
+        long remaining = exchangeUnit == unit ? parcels - exchangedFe : parcels;
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, remaining));
     }
-    public void exchanged(int amount,double unit){exchangedJoules+=amount*unit;}
+    public void exchanged(int amount, double unit) {
+        if (amount == 0) return;
+        if (exchangeUnit != unit) {
+            previousRateJoules += exchangedFe * exchangeUnit;
+            exchangedFe = 0;
+            exchangeUnit = unit;
+        }
+        exchangedFe = Math.addExact(exchangedFe, amount);
+    }
     private void importPending(ConverterBlockEntity be,CeeSimulationAccess access,java.util.UUID buffer,double maximum){
         int amount=Math.min(incoming,allowance(be,incomingUnit));
         if(amount>0&&access.electromagnetism$exchangeEnergy(buffer,amount*incomingUnit,maximum,true)){

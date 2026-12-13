@@ -91,7 +91,9 @@ pub(super) async fn solve_ports(
         return Ok(None);
     };
     laws.restore_shunts(ports, layout, &mut full);
-    if !ports.parallel_balanced(branches, &layout.mappings, &full) { return Ok(None); }
+    if !ports.parallel_balanced(branches, &layout.mappings, &full) {
+        return Ok(None);
+    }
     for &i in &ports.thermal {
         let e = equation(&branches[i])?;
         full[layout.mappings[i][3].unwrap()] = -e.residual[3] / e.residual_jacobian[15];
@@ -107,7 +109,9 @@ pub(in crate::solver) struct PortLaws {
 
 impl PortLaws {
     pub fn shunt_stamp(&self, i: usize) -> (f64, f64) {
-        self.parallel_siemens.get(&i).map_or(self.segments[i], |&g| (g, 0.0))
+        self.parallel_siemens
+            .get(&i)
+            .map_or(self.segments[i], |&g| (g, 0.0))
     }
 
     pub fn restore_shunts(&self, ports: &SeriesPorts, layout: &Layout, full: &mut [f64]) {
@@ -163,7 +167,9 @@ impl PortLaws {
             if let Some(siemens) = branches[i].element.shunt_conductance() {
                 segments[i] = (siemens, 0.0);
                 if let Some(total) = ports.parallel_conductance(i, branches) {
-                    if !total.is_finite() { return Ok(None); }
+                    if !total.is_finite() {
+                        return Ok(None);
+                    }
                     parallel_siemens.insert(i, total);
                 }
                 continue;

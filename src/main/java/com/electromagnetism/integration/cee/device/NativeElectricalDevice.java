@@ -9,8 +9,8 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.Level;
 
 /**
- * The world device owns parameters and lifecycle. Preserve legacy save fields verbatim and obtain
- * physical values through the native adapters.
+ * Preserve unknown NBT fields across device saves. Subclasses write current settings after
+ * the merge. CEE tick callbacks would run a second simulation and must stay disabled.
  */
 public abstract class NativeElectricalDevice extends SimpleElectricalDevice {
     private CompoundTag legacyState = new CompoundTag();

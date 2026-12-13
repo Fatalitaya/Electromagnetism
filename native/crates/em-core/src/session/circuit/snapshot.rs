@@ -104,7 +104,9 @@ impl CircuitSession {
             w.u32(event.action);
         }
         w.u32(u32::from(self.interval.is_some()));
-        if let Some(input) = &self.interval { em_protocol::wire::write_interval(&mut w, input); }
+        if let Some(input) = &self.interval {
+            em_protocol::wire::write_interval(&mut w, input);
+        }
         w.0
     }
 
@@ -113,13 +115,22 @@ impl CircuitSession {
         decode(bytes).map_err(|s| rejected(&s))
     }
 
-    /// Replay a saved adaptive session with tighter physical tolerances at the same boundary.
+    /// Each refinement level quarters all six error tolerances and preserves the minimum step.
     pub fn replay_snapshot(bytes: &[u8], level: u32) -> Result<Self, Diagnostic> {
         let mut session = Self::from_snapshot(bytes)?;
-        let accuracy = session.accuracy.as_mut().ok_or_else(|| rejected("Expected adaptive checkpoint"))?;
+        let accuracy = session
+            .accuracy
+            .as_mut()
+            .ok_or_else(|| rejected("Expected adaptive checkpoint"))?;
         let factor = 0.25_f64.powf(f64::from(level));
-        for value in [&mut accuracy.relative, &mut accuracy.voltage, &mut accuracy.current,
-            &mut accuracy.charge, &mut accuracy.flux, &mut accuracy.energy] {
+        for value in [
+            &mut accuracy.relative,
+            &mut accuracy.voltage,
+            &mut accuracy.current,
+            &mut accuracy.charge,
+            &mut accuracy.flux,
+            &mut accuracy.energy,
+        ] {
             *value *= factor;
         }
         accuracy.validate()?;
@@ -159,9 +170,15 @@ fn close_with_tolerance(actual: f64, expected: f64, scale: f64, absolute: f64) -
 // Storage branch observations use the physical change in stored energy. The
 // integrator books its finite-step damping separately in the domain ledger.
 fn lifetime_work_matches(
-    energy: &EnergyLedger, branches: &[DcBranch], points: &[BranchOperatingPoint], moments: &[BranchMoments],
+    energy: &EnergyLedger,
+    branches: &[DcBranch],
+    points: &[BranchOperatingPoint],
+    moments: &[BranchMoments],
 ) -> bool {
-    if energy.initial_stored_joules != 0.0 || energy.removed_joules != 0.0 || energy.parameter_work_joules != 0.0 {
+    if energy.initial_stored_joules != 0.0
+        || energy.removed_joules != 0.0
+        || energy.parameter_work_joules != 0.0
+    {
         return false;
     }
     let (mut supplied, mut absorbed, mut dissipated) = (0.0, 0.0, 0.0);
@@ -171,11 +188,17 @@ fn lifetime_work_matches(
                 supplied += m.total_returned_joules;
                 absorbed += m.total_absorbed_joules;
             }
-            Element::Resistor { .. } | Element::ThermalResistor(_) | Element::Capacitor { .. }
-                | Element::Inductor { .. } => {
+            Element::Resistor { .. }
+            | Element::ThermalResistor(_)
+            | Element::Capacitor { .. }
+            | Element::Inductor { .. } => {
                 let input = m.total_absorbed_joules - m.total_returned_joules;
                 let accounted = point.stored_joules + m.total_dissipated_joules;
-                if !close(input, accounted, m.total_absorbed_joules + m.total_returned_joules + accounted) {
+                if !close(
+                    input,
+                    accounted,
+                    m.total_absorbed_joules + m.total_returned_joules + accounted,
+                ) {
                     return false;
                 }
             }
@@ -183,19 +206,27 @@ fn lifetime_work_matches(
         }
         dissipated += m.total_dissipated_joules;
     }
-    [(supplied, energy.source_supplied_joules), (absorbed, energy.source_absorbed_joules),
-        (dissipated, energy.dissipated_joules)].into_iter().all(|(a, b)| close(a, b, a + b))
+    [
+        (supplied, energy.source_supplied_joules),
+        (absorbed, energy.source_absorbed_joules),
+        (dissipated, energy.dissipated_joules),
+    ]
+    .into_iter()
+    .all(|(a, b)| close(a, b, a + b))
 }
 
 fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     let mut r = Reader::new(bytes)?;
     let legacy = match r.u32()? {
         MAGIC => false,
-        LEGACY_MAGIC => { r.string()?; true }
+        LEGACY_MAGIC => {
+            r.string()?;
+            true
+        }
         _ => return Err("Unknown snapshot format".into()),
     };
-    // Older writers installed the next interval's shaft speeds before saving
-    // the algebraic point on the left of that very same time boundary.
+    // Legacy snapshots can pair the next shaft speed with the preceding terminal voltage.
+    // Defer these residual checks until the saved interval can confirm each speed change.
     let mut pending_shaft_inputs = HashSet::new();
     let revision = r.revision()?;
     let max_step_seconds = r.f64()?;
@@ -250,8 +281,9 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     let audit_lifetime_work = !close(residual, 0.0, scale);
     if ledger.iter().any(|v| *v < 0.0)
         || !energy.is_finite()
-        || (audit_lifetime_work && (accuracy.is_none()
-            || !close_with_tolerance(residual, 0.0, scale, Accuracy::GAME_ENERGY_JOULES)))
+        || (audit_lifetime_work
+            && (accuracy.is_none()
+                || !close_with_tolerance(residual, 0.0, scale, Accuracy::GAME_ENERGY_JOULES)))
     {
         return Err("Invalid snapshot energy ledger".into());
     }
@@ -319,7 +351,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         let va = r.f64()?;
         let vb = r.f64()?;
         let current = r.f64()?;
-        let mut local_values = vec![va, vb, current];
+        let mut local_values: smallvec::SmallVec<[f64; 7]> = smallvec::smallvec![va, vb, current];
         let mut terminals = vec![(positive, va, current), (negative, vb, -current)];
         for &port in &additional_ports {
             let voltage = r.f64()?;
@@ -353,9 +385,12 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         }
         if let Some(state) = element.negative_internal_state(&local_values) {
             return Err(match state.unit {
-                crate::model::UnknownUnit::Kelvin => "Snapshot thermal state is below its fixed ambient bath",
+                crate::model::UnknownUnit::Kelvin => {
+                    "Snapshot thermal state is below its fixed ambient bath"
+                }
                 _ => "Snapshot RMS detector squared voltage is negative",
-            }.into());
+            }
+            .into());
         }
         let e = element
             .evaluate(&local_values, if tag == 6 { 0.0 } else { time_seconds })
@@ -395,12 +430,21 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
                 _ => absolute,
             };
             if !close_with_tolerance(e.residual[row], 0.0, scale, absolute) {
-                if legacy && row == 2 && matches!(element, Element::ShaftBoundary { .. } | Element::FieldShaft { .. }) {
+                if legacy
+                    && row == 2
+                    && matches!(
+                        element,
+                        Element::ShaftBoundary { .. } | Element::FieldShaft { .. }
+                    )
+                {
                     pending_shaft_inputs.insert(id);
                     continue;
                 }
-                return Err(format!("Snapshot violates algebraic branch constraint: branch={id:?}, model={tag}, row={row}, residual={:e}, tolerance={:e}",
-                    e.residual[row], absolute + 1e-8 * scale));
+                return Err(format!(
+                    "Snapshot violates algebraic branch constraint: branch={id:?}, model={tag}, row={row}, residual={:e}, tolerance={:e}",
+                    e.residual[row],
+                    absolute + 1e-8 * scale
+                ));
             }
         }
         let voltage = va - vb;
@@ -464,7 +508,9 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         window_start,
         branches: moments,
     };
-    if audit_lifetime_work && !lifetime_work_matches(&energy, &branches, &points, &measurements.branches) {
+    if audit_lifetime_work
+        && !lifetime_work_matches(&energy, &branches, &points, &measurements.branches)
+    {
         return Err("Snapshot energy ledger disagrees with lifetime branch work".into());
     }
     if !close(
@@ -499,7 +545,8 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             }
         }
     }
-    let layout = std::sync::Arc::new(crate::topology::Layout::compile(&branches).map_err(|d| d.reason)?);
+    let layout =
+        std::sync::Arc::new(crate::topology::Layout::compile(&branches).map_err(|d| d.reason)?);
     let operating_point = DcOperatingPoint {
         voltages,
         references,
@@ -530,14 +577,23 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             let dimension = branch.element.unknown_count();
             for row in (2..2 * branch.element.port_count() - 1).step_by(2) {
                 // Receiver voltage is the held output from the last baseband sample.
-                if matches!(branch.element,Element::Broadcast(ref s) if matches!(s.role,crate::model::broadcast::Role::Receiver {..})) {continue;}
+                if matches!(branch.element,Element::Broadcast(ref s) if matches!(s.role,crate::model::broadcast::Role::Receiver {..}))
+                {
+                    continue;
+                }
                 let scale = candidate.residual_jacobian[row * dimension..(row + 1) * dimension]
                     .iter()
                     .zip(&point.local_values)
                     .map(|(j, x)| (j * x).abs())
                     .sum();
                 if !close_with_tolerance(candidate.residual[row], 0.0, scale, 1e-10) {
-                    if legacy && row == 2 && matches!(branch.element, Element::AcShaft { .. } | Element::FieldAcShaft { .. }) {
+                    if legacy
+                        && row == 2
+                        && matches!(
+                            branch.element,
+                            Element::AcShaft { .. } | Element::FieldAcShaft { .. }
+                        )
+                    {
                         pending_shaft_inputs.insert(branch.id);
                         continue;
                     }
@@ -607,12 +663,16 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         0 => None,
         1 => {
             let input = em_protocol::wire::read_interval(&mut r)?;
-            if input.start > time_seconds || input.end < time_seconds || input.end <= input.start
-                || input.revision.session != revision.session || input.revision.sequence > revision.sequence {
+            if input.start > time_seconds
+                || input.end < time_seconds
+                || input.end <= input.start
+                || input.revision.session != revision.session
+                || input.revision.sequence > revision.sequence
+            {
                 return Err("Invalid saved input interval".into());
             }
             Some(input)
-        },
+        }
         _ => return Err("Invalid input interval presence".into()),
     };
     r.finish()?;
@@ -622,15 +682,22 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         time_seconds,
         energy,
         measurements,
-        operating_point,
+        operating_point: operating_point.into(),
         sampler,
         source_phases,
     };
     let mut kernel = TransientCircuit {
-        game_interval: interval.as_ref().is_some_and(|input| input.inputs.iter().any(|change| {
-            matches!(change.value, em_protocol::contract::IntervalValue::ShaftSpeed(_))
-                && layout.branch_indices.get(&change.branch).is_some_and(|&i| matches!(branches[i].element, Element::AcShaft { .. }))
-        })),
+        game_interval: interval.as_ref().is_some_and(|input| {
+            input.inputs.iter().any(|change| {
+                matches!(
+                    change.value,
+                    em_protocol::contract::IntervalValue::ShaftSpeed(_)
+                ) && layout
+                    .branch_indices
+                    .get(&change.branch)
+                    .is_some_and(|&i| matches!(branches[i].element, Element::AcShaft { .. }))
+            })
+        }),
         broadcast: Default::default(),
         harmonic: Default::default(),
         qualification: Default::default(),
@@ -642,24 +709,35 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         accepted,
     };
     if !pending_shaft_inputs.is_empty() {
-        let inputs = interval.as_ref().filter(|v| v.start == time_seconds && pending_events.is_empty())
+        let inputs = interval
+            .as_ref()
+            .filter(|v| v.start == time_seconds && pending_events.is_empty())
             .ok_or("Inconsistent shaft voltage outside an input boundary")?;
         for input in &inputs.inputs {
-            let Some(&index) = kernel.layout.branch_indices.get(&input.branch) else { continue };
+            let Some(&index) = kernel.layout.branch_indices.get(&input.branch) else {
+                continue;
+            };
             let branch = &kernel.branches[index];
             let speed = match branch.element {
-                Element::ShaftBoundary { radians_per_second, .. } => radians_per_second,
-                Element::FieldShaft { omega, .. } | Element::AcShaft { omega, .. }
+                Element::ShaftBoundary {
+                    radians_per_second, ..
+                } => radians_per_second,
+                Element::FieldShaft { omega, .. }
+                | Element::AcShaft { omega, .. }
                 | Element::FieldAcShaft { omega, .. } => omega,
                 _ => continue,
             };
             if input.owner == branch.positive.device
-                && input.value == em_protocol::contract::IntervalValue::ShaftSpeed(speed) {
+                && input.value == em_protocol::contract::IntervalValue::ShaftSpeed(speed)
+            {
                 pending_shaft_inputs.remove(&branch.id);
             }
         }
-        if !pending_shaft_inputs.is_empty() { return Err("Missing matching saved shaft input".into()); }
-        let right = kernel.rebuild_boundary(kernel.branches.as_ref().clone(), false, false)
+        if !pending_shaft_inputs.is_empty() {
+            return Err("Missing matching saved shaft input".into());
+        }
+        let right = kernel
+            .rebuild_boundary(kernel.branches.as_ref().clone(), false, false)
             .map_err(|d| d.reason)?;
         kernel.accepted.operating_point = right.accepted.operating_point;
         kernel.accepted.energy = right.accepted.energy;
@@ -678,6 +756,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     Ok(CircuitSession {
         localization: None,
         reduced_anchor: None,
+        meters: Vec::new(),
         trial: TrialCursor::default(),
         interval,
         external_cached: None,

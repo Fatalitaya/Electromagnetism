@@ -67,6 +67,7 @@ public final class SimulationCoordinator implements AutoCloseable {
         final long deadline = submitted + TIMEOUT_NANOS;
         volatile long started, exited;
         boolean measured;
+        boolean circuitUpdate;
     }
     private LiveRequest request;
     private CompletableFuture<Completion> expiredTask;
@@ -79,7 +80,8 @@ public final class SimulationCoordinator implements AutoCloseable {
     private long liveWindowCaptureNanos;
     void auditTo(SolveAudit audit) { this.audit = audit; }
     private void audit(String outcome, String reason, long nanos, long cancellationNanos) {
-        if (audit != null) audit.record(revision.session(), outcome, reason, nanos, cancellationNanos);
+        if (audit != null) audit.record(revision.session(), outcome, reason, nanos, cancellationNanos,
+                request != null && request.circuitUpdate);
     }
     private void rememberFault(Frame input) {
         failedInput = input;
@@ -363,7 +365,7 @@ public final class SimulationCoordinator implements AutoCloseable {
                         throw new SimulationFailure(Status.REJECTED, "Deadline expired in solver queue");
                     work.started = start;
                     statistics.recordQueue(start - work.submitted);
-                    return execute(base,time,target,previous,frozen,refresh,true,tick, backend.stagesTicks() ? work.deadline : Long.MAX_VALUE);
+                    return execute(base,time,target,previous,frozen,refresh,work,tick, backend.stagesTicks() ? work.deadline : Long.MAX_VALUE);
                 } finally {
                     statistics.finishSolve(start);
                     work.exited = System.nanoTime();
@@ -638,7 +640,7 @@ public final class SimulationCoordinator implements AutoCloseable {
             pending = CompletableFuture.supplyAsync(() -> {
                 long start = System.nanoTime();
                 try {
-                    return execute(base,time,requestedEnd,previous,head.frame(),refresh,false,tickNumber,Long.MAX_VALUE);
+                    return execute(base,time,requestedEnd,previous,head.frame(),refresh,null,tickNumber,Long.MAX_VALUE);
                 } finally {
                     statistics.finishSolve(start);
                 }
@@ -669,7 +671,8 @@ public final class SimulationCoordinator implements AutoCloseable {
         tickFailed=false;
     }
 
-    private Completion execute(Revision base,double time,double target,Frame previous,Frame frozen,boolean refresh,boolean liveTick,long worldTick,long deadlineNanos) {
+    private Completion execute(Revision base,double time,double target,Frame previous,Frame frozen,boolean refresh,LiveRequest work,long worldTick,long deadlineNanos) {
+        boolean liveTick = work != null;
         Revision committed=base;
         Frame installedFrame=previous;
         double committedTime=time;
@@ -686,6 +689,16 @@ public final class SimulationCoordinator implements AutoCloseable {
                 if(time>target)throw new SimulationFailure(Status.REJECTED,"World tick precedes physical state");
             }
             var edits=inputEdits(committed,previous,frozen,refresh,time,target);
+            // A changing shaft speed or audio sample is ordinary per-tick work.
+            // Classify the edits sent to the solver, including boundary rebuilds after protection.
+            if (liveTick) {
+                for (var edit : edits) {
+                    if (!(edit instanceof IntervalInputs)) {
+                        work.circuitUpdate = true;
+                        break;
+                    }
+                }
+            }
             Revision last=edits.isEmpty()?committed:edits.getLast().revision();
             var next=new Revision(last.session(),last.topology(),last.parameters(),Math.incrementExact(liveTick ? Math.max(candidateWatermark,last.sequence()) : last.sequence()));
             Observations observations;
@@ -1033,6 +1046,9 @@ public final class SimulationCoordinator implements AutoCloseable {
         });
     }
 
+    private static final Set<String> SHAFT_MODELS =
+            Set.of("shaft_boundary", "ac_shaft", "field_shaft", "field_ac_shaft");
+
     private static Map<String,Double> staticParameters(String model,Map<String,Double> values) {
         if (model.equals("ideal_transformer")) return Map.of();
         if (model.equals("coupled_windings")) {
@@ -1040,18 +1056,37 @@ public final class SimulationCoordinator implements AutoCloseable {
             parameters.remove("secondaryOhms");
             return parameters;
         }
-        if (!Set.of("shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(model)) return values;
+        if (!SHAFT_MODELS.contains(model)) return values;
         var parameters=new HashMap<>(values);
         parameters.remove("radiansPerSecond");
         return parameters;
     }
     private static boolean sameParameters(Frame a,Frame b) {
-        if(a==b)return true;
+        if (a == b || orderedParametersMatch(a, b)) return true;
         return a.devices().stream().map(d->List.of(d.id(),staticParameters(d.model(),d.parameters()))).collect(java.util.stream.Collectors.toSet())
             .equals(b.devices().stream().map(d->List.of(d.id(),staticParameters(d.model(),d.parameters()))).collect(java.util.stream.Collectors.toSet()))
             && a.branches().stream().map(d->List.of(d.id(),staticParameters(d.model(),d.parameters()))).collect(java.util.stream.Collectors.toSet())
             .equals(b.branches().stream().map(d->List.of(d.id(),staticParameters(d.model(),d.parameters()))).collect(java.util.stream.Collectors.toSet()));
     }
+    // Stable captures keep their order. For a reordered capture or a dynamic input
+    // change, the set comparison above still handles model-specific exclusions.
+    private static boolean orderedParametersMatch(Frame a, Frame b) {
+        if (a.devices().size() != b.devices().size() || a.branches().size() != b.branches().size()) return false;
+        for (int i = 0; i < a.devices().size(); i++) {
+            var x = a.devices().get(i);
+            var y = b.devices().get(i);
+            if (!x.id().equals(y.id()) || !x.model().equals(y.model()) || !x.parameters().equals(y.parameters()))
+                return false;
+        }
+        for (int i = 0; i < a.branches().size(); i++) {
+            var x = a.branches().get(i);
+            var y = b.branches().get(i);
+            if (!x.id().equals(y.id()) || !x.model().equals(y.model()) || !x.parameters().equals(y.parameters()))
+                return false;
+        }
+        return true;
+    }
+
     private static List<IntervalValue> intervalValues(Frame frame,Double intervalStart) {
         var result=new ArrayList<IntervalValue>();
         var branches=new ArrayList<>(frame.branches());
@@ -1067,7 +1102,7 @@ public final class SimulationCoordinator implements AutoCloseable {
             } else if (b.model().equals("coupled_windings")) {
                 result.add(new IntervalValue(b.id(), b.positive().device(), ScalarInput.SECONDARY_OHMS,
                         b.parameters().get("secondaryOhms")));
-            } else if(Set.of("shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(b.model()))
+            } else if(SHAFT_MODELS.contains(b.model()))
                 result.add(new IntervalValue(b.id(),b.positive().device(),null,0,b.parameters().get("radiansPerSecond")));
         }
         return result;
@@ -1077,17 +1112,34 @@ public final class SimulationCoordinator implements AutoCloseable {
     public static boolean sameBindings(Frame live,Frame historical) {
         if(historical==null || live==null)return false;
         if(live==historical)return true;
-        return live.devices().size()==historical.devices().size()
-                && live.devices().stream().map(d->List.of(d.id(),bindingModel(d.model()),d.ports())).collect(java.util.stream.Collectors.toSet())
+        if (live.devices().size() != historical.devices().size()
+                || live.branches().size() != historical.branches().size()) return false;
+        if (orderedBindingsMatch(live, historical)) return true;
+        return live.devices().stream().map(d->List.of(d.id(),bindingModel(d.model()),d.ports())).collect(java.util.stream.Collectors.toSet())
                 .equals(historical.devices().stream().map(d->List.of(d.id(),bindingModel(d.model()),d.ports())).collect(java.util.stream.Collectors.toSet()))
-                && live.branches().size()==historical.branches().size()
                 && live.branches().stream().map(b->List.of(b.id(),b.positive(),b.negative(),bindingModel(b.model()),b.additionalPorts())).collect(java.util.stream.Collectors.toSet())
                 .equals(historical.branches().stream().map(b->List.of(b.id(),b.positive(),b.negative(),bindingModel(b.model()),b.additionalPorts())).collect(java.util.stream.Collectors.toSet()));
     }
 
+    private static boolean orderedBindingsMatch(Frame live, Frame historical) {
+        for (int i = 0; i < live.devices().size(); i++) {
+            var x = live.devices().get(i);
+            var y = historical.devices().get(i);
+            if (!x.id().equals(y.id()) || !bindingModel(x.model()).equals(bindingModel(y.model()))
+                    || !x.ports().equals(y.ports())) return false;
+        }
+        for (int i = 0; i < live.branches().size(); i++) {
+            var x = live.branches().get(i);
+            var y = historical.branches().get(i);
+            if (!x.id().equals(y.id()) || !bindingModel(x.model()).equals(bindingModel(y.model()))
+                    || !x.positive().equals(y.positive()) || !x.negative().equals(y.negative())
+                    || !x.additionalPorts().equals(y.additionalPorts())) return false;
+        }
+        return true;
+    }
+
     private static String bindingModel(String model) {
-        // Both names map to Rust's ThermalResistor. Changing the trip threshold updates the
-        // parameter.
+        // Both names bind to ThermalResistor. A trip threshold change preserves the binding.
         return model.equals("thermal_fuse") ? "thermal_resistor" : model;
     }
 

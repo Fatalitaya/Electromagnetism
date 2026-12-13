@@ -2,7 +2,7 @@ package com.electromagnetism.simulation;
 
 import static com.electromagnetism.simulation.SimulationProtocol.*;
 
-/** Expose native availability and block the legacy solver path on initialization failure. */
+/** Legacy CEE solver callbacks are disabled even when the native backend is unavailable. */
 public final class NativeSimulation {
     private NativeSimulation() {}
     public static final Diagnostic UNAVAILABLE = new Diagnostic(Status.UNAVAILABLE,

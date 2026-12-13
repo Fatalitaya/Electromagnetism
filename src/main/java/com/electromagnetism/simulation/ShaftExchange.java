@@ -9,6 +9,18 @@ import static com.electromagnetism.simulation.SimulationProtocol.*;
 
 /** Signed torque exerted on the mechanical network over one accepted fixed-speed window. */
 public record ShaftExchange(double radiansPerSecond, double torqueNewtonMetres) {
+    /** Create multiplies base stress by absolute RPM. Quantize the resulting SU only. */
+    public static float baseStress(double torqueMagnitude, double rpm) {
+        double speed = Math.abs(rpm);
+        if (!(speed > 0 && torqueMagnitude > 0)) return 0;
+        double base = torqueMagnitude / com.electromagnetism.config.ModConfigs.server().nativeTorquePerBaseStress.getF();
+        double su = base * speed;
+        // Large networks can exceed the integer range. Preserve Create's float range there.
+        if (su > Integer.MAX_VALUE) return (float) base;
+        int units = (int) Math.round(su);
+        return (float) (units / speed);
+    }
+
     public double mechanicalPowerWatts() {
         return radiansPerSecond * torqueNewtonMetres;
     }

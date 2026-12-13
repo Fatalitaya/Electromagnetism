@@ -4,38 +4,39 @@ use super::*;
 use crate::solver::{SolveError, cooperative::checkpoint, progress};
 use std::time::Instant;
 
-const MASK_WORDS: usize = 8;
-pub(super) const MAX_ROWS: usize = MASK_WORDS * u128::BITS as usize;
+pub(super) const MAX_ROWS: usize = 1024;
+
+pub(super) fn supported(n: usize, max_entries: usize) -> bool {
+    (65..=MAX_ROWS).contains(&n) && n * n <= max_entries
+}
 
 #[derive(Default)]
 struct Workspace {
     values: Vec<f64>,
-    rows: Vec<[u128; MASK_WORDS]>,
-    columns: Vec<[u128; MASK_WORDS]>,
+    // Each row and column occupies ceil(n / 64) consecutive words.
+    rows: Vec<u64>,
+    columns: Vec<u64>,
     order: Vec<usize>,
+    tail: Vec<(usize, f64)>,
 }
 
 thread_local! {
     static WORK: std::cell::Cell<Workspace> = std::cell::Cell::default();
 }
 
-fn indices(mask: [u128; MASK_WORDS], start: usize) -> impl Iterator<Item = usize> {
-    mask.into_iter()
-        .enumerate()
-        .skip(start / 128)
-        .flat_map(move |(word, mut bits)| {
-            if word == start / 128 {
-                bits &= u128::MAX << (start % 128);
-            }
-            std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let index = word * 128 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some(index)
-            })
-        })
+#[inline]
+fn indices(mask: &[u64], start: usize) -> impl Iterator<Item = usize> + '_ {
+    let mut word = start / 64;
+    let mut bits = mask.get(word).copied().unwrap_or(0) & (u64::MAX << (start % 64));
+    std::iter::from_fn(move || {
+        while bits == 0 {
+            word += 1;
+            bits = *mask.get(word)?;
+        }
+        let index = word * 64 + bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        Some(index)
+    })
 }
 
 pub(super) async fn solve(
@@ -45,14 +46,18 @@ pub(super) async fn solve(
     mut work: usize,
     timing: Option<Instant>,
     reduced: bool,
+    cache: Option<&FactorCache>,
 ) -> Result<Vec<f64>, SolveError> {
     let n = rhs.len();
+    let words = n.div_ceil(64);
     let mut scratch = WORK.take();
-    if scratch.values.len() < n * n { scratch.values.resize(n * n, 0.0); }
+    if scratch.values.len() < n * n {
+        scratch.values.resize(n * n, 0.0);
+    }
     scratch.rows.clear();
-    scratch.rows.resize(n, [0; MASK_WORDS]);
+    scratch.rows.resize(n * words, 0);
     scratch.columns.clear();
-    scratch.columns.resize(n, [0; MASK_WORDS]);
+    scratch.columns.resize(n * words, 0);
     scratch.order.clear();
     scratch.order.extend(0..n);
     let Workspace {
@@ -60,10 +65,28 @@ pub(super) async fn solve(
         rows,
         columns,
         order,
+        tail,
     } = &mut scratch;
+    // With n? <= MAX_ENTRIES, at most n swaps and n(n-1)/2
+    // subtractions fit the existing factor-storage budget.
+    let mut record = if cache.is_some() {
+        let mut upper = UPPER_ROWS.take();
+        upper.reset(n)?;
+        Some(Factors {
+            upper,
+            elimination: Elimination {
+                scales: Vec::with_capacity(n),
+                operations: Vec::with_capacity(matrix.entries),
+            },
+        })
+    } else {
+        None
+    };
     let mut b = rhs.to_vec();
     for (i, row) in matrix.rows.iter().enumerate() {
-        checkpoint().await;
+        if i % 16 == 0 || row.0.len() > 128 {
+            checkpoint().await;
+        }
         let scale = row.values().fold(0.0_f64, |s, v| s.max(v.abs()));
         if scale == 0.0 {
             return Err(rejected("Singular system: empty equation").into());
@@ -71,20 +94,24 @@ pub(super) async fn solve(
         let scale = crate::solver::Divisor::new(scale);
         for &(j, value) in &row.0 {
             values[i * n + j] = scale.divide(value);
-            rows[i][j / 128] |= 1 << (j % 128);
-            columns[j][i / 128] |= 1 << (i % 128);
+            rows[i * words + j / 64] |= 1 << (j % 64);
+            columns[j * words + i / 64] |= 1 << (i % 64);
+        }
+        if let Some(f) = &mut record {
+            f.elimination.scales.push(scale);
         }
         b[i] = scale.divide(b[i]);
         if !b[i].is_finite() {
             return Err(rejected("Non-finite equilibrated right-hand side").into());
         }
     }
-    let mut tail = Vec::new();
     let mut fill = 0;
     for block in blocks {
         for &col in block {
-            checkpoint().await;
-            let candidates = columns[col];
+            if col % 16 == 0 {
+                checkpoint().await;
+            }
+            let candidates = &columns[col * words..(col + 1) * words];
             let mut peak = 0.0;
             let mut pivot = None;
             for row in indices(candidates, col) {
@@ -103,32 +130,56 @@ pub(super) async fn solve(
                 .into());
             }
             if pivot != col {
-                // Column masks only have to track uneliminated rows.
-                for j in indices(rows[order[pivot]], col) {
-                    columns[j][pivot / 128] &= !(1 << (pivot % 128));
-                }
-                for j in indices(rows[order[col]], col) {
-                    columns[j][pivot / 128] |= 1 << (pivot % 128);
+                // Only the uneliminated position needs updating, and
+                // columns shared by both rows keep their membership.
+                for word in col / 64..words {
+                    let mut changed =
+                        rows[order[pivot] * words + word] ^ rows[order[col] * words + word];
+                    while changed != 0 {
+                        let j = word * 64 + changed.trailing_zeros() as usize;
+                        columns[j * words + pivot / 64] ^= 1 << (pivot % 64);
+                        changed &= changed - 1;
+                    }
                 }
                 order.swap(col, pivot);
+                if let Some(f) = &mut record {
+                    f.elimination
+                        .operations
+                        .push(RowOperation::Swap(col, pivot));
+                }
                 b.swap(col, pivot);
             }
             let pivot_row = order[col];
             let pivot_divisor = crate::solver::Divisor::new(values[pivot_row * n + col]);
             tail.clear();
-            tail.extend(indices(rows[pivot_row], col + 1).map(|j| (j, values[pivot_row * n + j])));
-            for row in indices(columns[col], col + 1) {
-                checkpoint().await;
+            tail.extend(
+                indices(&rows[pivot_row * words..(pivot_row + 1) * words], col + 1)
+                    .map(|j| (j, values[pivot_row * n + j])),
+            );
+            if let Some(f) = &mut record {
+                let upper = &mut f.upper.rows[col].0;
+                upper.reserve_exact(tail.len() + 1);
+                upper.push((col, values[pivot_row * n + col]));
+                upper.extend_from_slice(tail);
+                f.upper.entries += upper.len();
+            }
+            // Only columns strictly to the right of this pivot can change.
+            let (prefix, trailing) = columns.split_at_mut((col + 1) * words);
+            let mask = &prefix[col * words..];
+            for (index, row) in indices(mask, col + 1).enumerate() {
+                if index % 16 == 15 || tail.len() > 128 {
+                    checkpoint().await;
+                }
                 let physical = order[row];
-                rows[physical][col / 128] &= !(1 << (col % 128));
+                rows[physical * words + col / 64] &= !(1 << (col % 64));
                 let factor = pivot_divisor.divide(values[physical * n + col]);
                 if factor == 0.0 {
                     continue;
                 }
                 spend(&mut work, tail.len() + 1).map_err(SolveError::Permanent)?;
-                for &(j, v) in &tail {
-                    let bit = 1_u128 << (j % 128);
-                    let exists = rows[physical][j / 128] & bit != 0;
+                for &(j, v) in tail.iter() {
+                    let bit = 1_u64 << (j % 64);
+                    let exists = rows[physical * words + j / 64] & bit != 0;
                     let slot = &mut values[physical * n + j];
                     let delta = -factor * v;
                     if delta == 0.0 {
@@ -139,13 +190,20 @@ pub(super) async fn solve(
                         return Err(rejected("Non-finite sparse coefficient sum").into());
                     }
                     if !exists {
-                        rows[physical][j / 128] |= bit;
-                        columns[j][row / 128] |= 1 << (row % 128);
+                        rows[physical * words + j / 64] |= bit;
+                        trailing[(j - col - 1) * words + row / 64] |= 1 << (row % 64);
                         fill += 1;
                     } else if *slot == 0.0 {
-                        rows[physical][j / 128] &= !bit;
-                        columns[j][row / 128] &= !(1 << (row % 128));
+                        rows[physical * words + j / 64] &= !bit;
+                        trailing[(j - col - 1) * words + row / 64] &= !(1 << (row % 64));
                     }
+                }
+                if let Some(f) = &mut record {
+                    f.elimination.operations.push(RowOperation::Subtract {
+                        row,
+                        pivot: col,
+                        factor,
+                    });
                 }
                 b[row] -= factor * b[col];
                 if !b[row].is_finite() {
@@ -162,11 +220,17 @@ pub(super) async fn solve(
     for block in blocks {
         let mut norm = 0.0_f64;
         for &i in block.iter().rev() {
-            checkpoint().await;
+            if i % 16 == 0 {
+                checkpoint().await;
+            }
             let row = order[i];
-            let sum: f64 = indices(rows[row], i + 1)
-                .map(|j| values[row * n + j] * x[j])
-                .sum();
+            let sum: f64 = if let Some(f) = &record {
+                f.upper.rows[i].0[1..].iter().map(|&(j, v)| v * x[j]).sum()
+            } else {
+                indices(&rows[row * words..(row + 1) * words], i + 1)
+                    .map(|j| values[row * n + j] * x[j])
+                    .sum()
+            };
             x[i] = (b[i] - sum) / values[row * n + i];
             if !x[i].is_finite() {
                 return Err(rejected("Non-finite linear solution").into());
@@ -179,6 +243,9 @@ pub(super) async fn solve(
     }
     WORK.set(scratch);
     matrix.check_solution(&x, &norms, rhs).await?;
+    if let (Some(cache), Some(factors)) = (cache, record) {
+        let _ = cache.set(factors);
+    }
     progress::substituted(timing, false);
     Ok(x)
 }

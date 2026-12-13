@@ -27,17 +27,24 @@ struct Junction {
 
 pub(super) struct Binding {
     load: Option<BusLoad>,
+    free_phases: Vec<PhaseMode>,
     shafts: [usize; 3],
     roots: [usize; 5],
     bus_readings: [(usize, usize); 2],
     neutral_reading: (usize, usize),
     terminals: Vec<[usize; 2]>,
-    neutral: usize,
     reference: usize,
     edges: Vec<Edge>,
     junctions: [Junction; 6],
     withdrawals: Vec<Currents>,
     coefficients: std::sync::Arc<Coefficients>,
+}
+
+struct PhaseMode {
+    inductor: usize,
+    direction: f64,
+    phase: usize,
+    radians_per_second: f64,
 }
 
 struct BusLoad {
@@ -55,6 +62,127 @@ struct Coefficients {
 
 fn dot(a: &Currents, b: &Currents) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+// A loaded bridge transfers the idle phase ripple into the bus current.
+// Keep a tighter limit for its RMS and returned work near commutation.
+pub(super) fn flux_floor(henries: f64, peak_a: f64, accuracy: Accuracy, loaded: bool) -> f64 {
+    let current_a = if loaded { 2.5e-10 } else { 1e-7 };
+    let floor_wb = henries * current_a;
+    if floor_wb * (peak_a + current_a * 0.5) <= accuracy.energy {
+        floor_wb
+    } else {
+        0.0
+    }
+}
+
+mod ripple;
+#[cfg(not(feature = "window-observations"))]
+pub(super) use ripple::Moments;
+pub(super) use ripple::{Ripple, SHORT_ANGLE, reconstruct};
+
+impl TransientCircuit {
+    /// Predict the embedded trapezoid defect of the idle bridge phase.
+    /// The prediction only shortens a proposal. Actual stages still solve
+    /// every circuit equation and run the ordinary acceptance checks.
+    pub(crate) fn bridge_step_limit(
+        &self,
+        trial: &Trial,
+        h: f64,
+        proposed: f64,
+        accuracy: Accuracy,
+    ) -> f64 {
+        if let Some(limit) = trial
+            .end
+            .integration_budget
+            .magnetic
+            .as_ref()
+            .and_then(|m| m.limit())
+        {
+            return proposed.min(self.grid_step(limit));
+        }
+        let Some(binding) = self.plans.get().and_then(|p| p.bridge.as_ref()) else {
+            return proposed;
+        };
+        if let Some(r) = self.bridge_ripple(&trial.end, h, true) {
+            let angle = if r.clear {
+                ripple::MAX_ANGLE
+            } else {
+                ripple::MAX_PHASE
+            };
+            return proposed.min(self.grid_step(h * angle / r.theta));
+        }
+        if binding.free_phases.is_empty()
+            || !trial.game_stage
+            || trial.error > 1.0
+            || !self.accepted.sampler.channels.is_empty()
+            || proposed <= accuracy.minimum_step
+            || self.use_lobatto(h)
+        {
+            return proposed;
+        }
+        let old = &self.accepted.operating_point.branches;
+        let new = &trial.end.operating_point.branches;
+        for mode in &binding.free_phases {
+            let i = mode.inductor;
+            let omega = mode.radians_per_second;
+            let t = omega * h;
+            let u = omega * proposed;
+            // Avoid recovering a slope from nearly identical samples or
+            // extrapolating through an unresolved half-cycle.
+            if !(0.01..=1.5).contains(&t) || !(0.01..=2.0).contains(&u) {
+                continue;
+            }
+            // Keep away from either knee of the idle leg, and require
+            // distinct conducting paths to the positive and negative buses.
+            let p = mode.phase;
+            let off = |j: &Junction| {
+                [old[j.diode].voltage, new[j.diode].voltage]
+                    .into_iter()
+                    .all(|v| v <= -1.0 && v >= -j.model.knee_volts + 1.0)
+            };
+            let on = |j: &Junction| old[j.diode].voltage > 0.0 && new[j.diode].voltage > 0.0;
+            let legs = &binding.junctions;
+            let a = (p + 1) % 3;
+            let b = (p + 2) % 3;
+            if !off(&legs[p])
+                || !off(&legs[p + 3])
+                || !(on(&legs[a]) && on(&legs[b + 3]) || on(&legs[b]) && on(&legs[a + 3]))
+            {
+                continue;
+            }
+            let Element::Inductor { henries } = self.branches[i].element else {
+                continue;
+            };
+            // R(i theta) for the two-stage Radau method. Recover the
+            // quadrature component from the previous and current voltage.
+            let response = |theta: f64| {
+                let a = 1.0 - theta * theta / 6.0;
+                let b = theta / 3.0;
+                let norm = a * a + 4.0 * b * b;
+                ((a - 2.0 * b * b) / norm, b * (a + 2.0) / norm)
+            };
+            let (c, s) = response(t);
+            let v = new[i].voltage;
+            let quadrature = (v * c - old[i].voltage * (c * c + s * s)) / s;
+            let (c, s) = response(u);
+            let end_v = v * c + quadrature * s;
+            let change = (v * s + quadrature * (1.0 - c)) / omega;
+            let flux = henries * new[i].current + change;
+            let defect = (0.5 * proposed * (v + end_v) - change).abs();
+            let peak_a = new[i].current.abs().max(flux.abs() / henries);
+            let floor = flux_floor(henries, peak_a, accuracy, binding.loaded());
+            let ratio = defect / (accuracy.flux.max(floor) + 0.01 * flux.abs());
+            // Leave a margin for the slowly varying EMF and resistive
+            // losses omitted from the predictor. Never increase the step.
+            if ratio > 1.05 && ratio.is_finite() {
+                return self
+                    .grid_step(proposed * (0.9 / ratio.sqrt()).max(0.2))
+                    .min(proposed);
+            }
+        }
+        proposed
+    }
 }
 
 impl Binding {
@@ -230,7 +358,7 @@ impl Binding {
         if !caps.is_empty() {
             return None;
         }
-        let junctions = ordered
+        let junctions: [Junction; 6] = ordered
             .into_iter()
             .collect::<Option<Vec<_>>>()?
             .try_into()
@@ -289,14 +417,37 @@ impl Binding {
             }
             CACHE.publish(key, fixed)
         };
+        // With both rectifiers off, junction capacitances are in parallel
+        // for the phase swing. The two conducting windings form the return.
+        let mut free_phases = Vec::new();
+        if load.is_some() && coefficients.shaft_inductance.iter().all(|&l| l > 0.0) {
+            for p in 0..3 {
+                let flow = withdrawals[roots[p]];
+                let ls = coefficients.shaft_inductance;
+                let l = ls[p] + (ls[(p + 1) % 3].recip() + ls[(p + 2) % 3].recip()).recip();
+                let cap = junctions[p].farads + junctions[p + 3].farads;
+                for edge in &edges {
+                    if (edge.flow == flow || edge.flow == flow.map(|a| -a))
+                        && matches!(c.branches[edge.branch].element,Element::Inductor{henries} if henries == ls[p])
+                    {
+                        free_phases.push(PhaseMode {
+                            inductor: edge.branch,
+                            direction: edge.flow[p],
+                            phase: p,
+                            radians_per_second: (l * cap).sqrt().recip(),
+                        });
+                    }
+                }
+            }
+        }
         Some(Self {
+            free_phases,
             load,
             shafts,
             roots,
             bus_readings,
             neutral_reading,
             terminals,
-            neutral,
             reference,
             edges,
             junctions,
@@ -344,15 +495,12 @@ impl Binding {
         result
     }
 
-    async fn solve_stages(
+    pub(super) fn below_trip_energy(
         &self,
         c: &TransientCircuit,
         old: &AcceptedState,
-        end: f64,
-        phases: &[Phases; 2],
-        iterations: &mut u64,
-    ) -> Option<[dc::DcOperatingPoint; 2]> {
-        let h = end - old.time_seconds;
+        h: f64,
+    ) -> bool {
         let points = &old.operating_point.branches;
         // If W is the electrical energy, |i_phase| <= sqrt(2 W / L_phase).
         // Integrate the resulting bound on d(sqrt(W))/dt. All initial storage and
@@ -372,11 +520,11 @@ impl Binding {
         let mut bound = stored.sqrt();
         for (p, &i) in self.shafts.iter().enumerate() {
             let Element::AcShaft { k, omega, .. } = c.branches[i].element else {
-                return None;
+                return false;
             };
             let henries = self.coefficients.shaft_inductance[p];
             if henries <= 0.0 {
-                return None;
+                return false;
             }
             bound += h * (k * omega).abs() / (2.0 * henries).sqrt();
         }
@@ -389,9 +537,25 @@ impl Binding {
                 })
             })
         }) {
-            return None;
+            return false;
         }
 
+        true
+    }
+
+    async fn solve_stages(
+        &self,
+        c: &TransientCircuit,
+        old: &AcceptedState,
+        end: f64,
+        phases: &[Phases; 2],
+        iterations: &mut u64,
+    ) -> Option<[dc::DcOperatingPoint; 2]> {
+        let h = end - old.time_seconds;
+        let points = &old.operating_point.branches;
+        if !self.below_trip_energy(c, old, h) {
+            return None;
+        }
         let weights = radau::INVERSE.map(|row| row.map(|w| w / h));
         let mut nodes = vec![[0.0; 2]; self.withdrawals.len()];
         let mut currents = vec![[0.0; 2]; points.len()];
@@ -566,7 +730,7 @@ impl Binding {
                     }
                 }
             }
-            let dx = crate::solver::linear::solve_ports(&jac, &residual.map(|r| -r)).ok()?;
+            let dx = crate::solver::linear::solve_bridge(&jac, &residual.map(|r| -r)).ok()?;
             let balanced = residual
                 .iter()
                 .enumerate()

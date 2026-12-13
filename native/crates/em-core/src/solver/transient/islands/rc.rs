@@ -13,15 +13,31 @@ struct Coefficients {
 }
 
 impl Response {
-    pub(super) fn tau_seconds(&self) -> f64 { self.coefficients.tau_seconds }
+    pub(super) fn tau_seconds(&self) -> f64 {
+        self.coefficients.tau_seconds
+    }
 
-    pub(super) fn same_response(&self, other: &Self, ports: &[PortId], other_ports: &[PortId]) -> bool {
+    pub(super) fn same_response(
+        &self,
+        other: &Self,
+        ports: &[PortId],
+        other_ports: &[PortId],
+    ) -> bool {
         self.coefficients.tau_seconds == other.coefficients.tau_seconds
-            && self.equilibrium.branches.iter().zip(&other.equilibrium.branches).all(|(a, b)| {
-                a.local_values == b.local_values && a.voltage == b.voltage && a.current == b.current
-            })
-            && ports.iter().zip(other_ports).all(|(p, q)|
-                self.equilibrium.voltages[p] == other.equilibrium.voltages[q])
+            && self
+                .equilibrium
+                .branches
+                .iter()
+                .zip(&other.equilibrium.branches)
+                .all(|(a, b)| {
+                    a.local_values == b.local_values
+                        && a.voltage == b.voltage
+                        && a.current == b.current
+                })
+            && ports
+                .iter()
+                .zip(other_ports)
+                .all(|(p, q)| self.equilibrium.voltages[p] == other.equilibrium.voltages[q])
     }
 
     pub(super) async fn compile(
@@ -40,36 +56,63 @@ impl Response {
                 _ => return Ok(None),
             }
         }
-        let Some(index) = storage else { return Ok(None) };
+        let Some(index) = storage else {
+            return Ok(None);
+        };
         let key = Key::new(branches, layout);
         let coefficients = if let Some(cached) = CACHE.get(&key) {
             cached
         } else {
             // Suppress independent sources and drive the storage terminals with one volt.
             let solve = async |test: bool| {
-                dc::solve_compiled_values_async(branches, layout, None, |_, _, _| Ok(false), |b| {
-                    let element = match (&b.element, test) {
-                        (Element::DcVoltageSource { .. }, true) => &Element::DcVoltageSource { volts: 0.0 },
-                        (Element::Capacitor { .. } | Element::Inductor { .. }, true) =>
-                            &Element::DcVoltageSource { volts: 1.0 },
-                        (element, _) => element,
-                    };
-                    Ok(element.evaluate(&[0.0; 3], 0.0)?)
-                }).await
+                dc::solve_compiled_values_async(
+                    branches,
+                    layout,
+                    None,
+                    |_, _, _| Ok(false),
+                    |b| {
+                        let element = match (&b.element, test) {
+                            (Element::DcVoltageSource { .. }, true) => {
+                                &Element::DcVoltageSource { volts: 0.0 }
+                            }
+                            (Element::Capacitor { .. } | Element::Inductor { .. }, true) => {
+                                &Element::DcVoltageSource { volts: 1.0 }
+                            }
+                            (element, _) => element,
+                        };
+                        Ok(element.evaluate(&[0.0; 3], 0.0)?)
+                    },
+                )
+                .await
             };
-            let Ok(test) = solve(true).await else { return Ok(None) };
+            let Ok(test) = solve(true).await else {
+                return Ok(None);
+            };
             let conductance = -test[layout.mappings[index][2].expect("storage current")];
             let tau_seconds = match branches[index].element {
                 Element::Capacitor { farads } => farads / conductance,
                 Element::Inductor { henries } => henries * conductance,
                 _ => unreachable!(),
             };
-            if !tau_seconds.is_finite() || tau_seconds <= 0.0 { return Ok(None); }
-            let Ok(equilibrium) = solve(false).await else { return Ok(None) };
-            CACHE.publish(key, Coefficients { equilibrium, tau_seconds })
+            if !tau_seconds.is_finite() || tau_seconds <= 0.0 {
+                return Ok(None);
+            }
+            let Ok(equilibrium) = solve(false).await else {
+                return Ok(None);
+            };
+            CACHE.publish(
+                key,
+                Coefficients {
+                    equilibrium,
+                    tau_seconds,
+                },
+            )
         };
         let equilibrium = dc::point(branches, 0.0, layout, &coefficients.equilibrium).await?;
-        Ok(Some(Self { equilibrium, coefficients }))
+        Ok(Some(Self {
+            equilibrium,
+            coefficients,
+        }))
     }
 
     pub(super) async fn advance(
@@ -96,7 +139,7 @@ impl Response {
             }
         };
         state.time_seconds = end;
-        let point = &mut state.operating_point;
+        let point = std::sync::Arc::make_mut(&mut state.operating_point);
         for (port, voltage) in &mut point.voltages {
             *voltage = advance(*voltage, self.equilibrium.voltages[port]);
         }
@@ -130,7 +173,9 @@ impl Response {
             // During relaxation, capacitor current and inductor voltage keep their sign.
             // The conjugate variable can cross zero once.
             let crossing = match model {
-                Element::DcVoltageSource { .. } | Element::Inductor { .. } => Some((before.1, p.current, steady.current)),
+                Element::DcVoltageSource { .. } | Element::Inductor { .. } => {
+                    Some((before.1, p.current, steady.current))
+                }
                 Element::Capacitor { .. } => Some((before.0, p.voltage, steady.voltage)),
                 _ => None,
             };

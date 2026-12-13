@@ -1,5 +1,7 @@
 package com.electromagnetism.integration.cee.mixin;
 
+import com.electromagnetism.simulation.ShaftExchange;
+
 import com.electromagnetism.integration.cee.device.NativeMotorBoundary;
 import com.electromagnetism.config.ModConfigs;
 import com.george_vi.electroenergetics.content.electric_motor.ElectricMotorBlockEntity;
@@ -54,7 +56,7 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
     @Inject(method="calculateAddedStressCapacity",at=@At("HEAD"),cancellable=true)
     private void electromagnetism$capacity(CallbackInfoReturnable<Float> cir){
         float capacity=electromagnetism$available && electromagnetism$watts > 1e-9
-                ? (float)(electromagnetism$availableTorque/ModConfigs.server().nativeTorquePerBaseStress.getF()) : 0;
+                ? ShaftExchange.baseStress(electromagnetism$availableTorque, getGeneratedSpeed()) : 0;
         lastCapacityProvided=capacity;cir.setReturnValue(capacity);
     }
     @Inject(method="addToGoggleTooltip",at=@At("HEAD"),cancellable=true)

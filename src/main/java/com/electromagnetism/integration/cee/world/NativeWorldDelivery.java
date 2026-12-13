@@ -100,7 +100,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             for(UUID member:assembly.members()) {
                 Long position=latest.recipients().positions().get(new DeviceId(member,0));
                 if(position!=null && infrastructure.level.isLoaded(net.minecraft.core.BlockPos.of(position)) && infrastructure.level.getBlockEntity(net.minecraft.core.BlockPos.of(position)) instanceof NativeRotorBoundary rotor
-                        && rotor.electromagnetism$rotorIdentity().equals(member))rotor.electromagnetism$torque(0,false);
+                        && rotor.electromagnetism$rotorIdentity().equals(member))rotor.electromagnetism$torque(0, 1, false);
             }
         }
         clearReadings(latest,faulted);

@@ -6,7 +6,9 @@ use crate::solver::{SolveError, cooperative::checkpoint};
 use std::sync::{Arc, OnceLock};
 
 const BINS: usize = 512;
-
+// An unloaded six-pulse bridge has no DC load current to resolve. Record
+// 16 bins per commutation sector. Adaptive trials may still subdivide a bin.
+const OPEN_BRIDGE_BINS: usize = 96;
 
 fn extended_junctions_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -22,14 +24,18 @@ pub(super) struct History {
 #[derive(Clone)]
 struct Recording {
     origin: f64,
+    bins: usize,
     step: f64,
     index: u64,
     consecutive: u8,
+    verify_prefix: bool,
     verified: bool,
     previous: Arc<Vec<Arc<Bin>>>,
     current: Arc<Vec<Arc<Bin>>>,
     sums: Arc<Vec<Moments>>,
     qualified_residual: f64,
+    pending_damping_joules: f64,
+    work_roundoff: crate::state::WorkRoundoff,
 }
 
 #[derive(Clone, Default)]
@@ -110,6 +116,7 @@ fn close(a: f64, b: f64, floor: f64) -> bool {
 
 struct Bin {
     seconds: f64,
+    damping_joules: f64,
     endpoint: Vec<f64>,
     moments: Arc<Vec<Moments>>,
     storage: Vec<f64>,
@@ -120,13 +127,26 @@ impl Recording {
         self.origin + index as f64 * self.step
     }
 
+    // World ticks and the source clock can round the same boundary
+    // differently. Keep the requested time and only align the bin index.
+    fn at_boundary(&self, index: u64, time: f64) -> bool {
+        let grid = self.boundary(index);
+        (grid - time).abs() <= (4.0 * (grid.next_up() - grid)).min(self.step * 1e-6)
+    }
+
     fn last_bin(&self, t: f64) -> u64 {
         let index = ((t - self.origin) / self.step).floor() as u64;
-        if self.boundary(index) > t {
+        if self.at_boundary(index + 1, t) {
+            index + 1
+        } else if self.at_boundary(index, t) {
+            index
+        } else if self.boundary(index) > t {
             index.saturating_sub(1)
         } else if self.boundary(index + 1) <= t {
             index + 1
-        } else { index }
+        } else {
+            index
+        }
     }
 }
 
@@ -145,26 +165,74 @@ impl TransientCircuit {
         }
     }
 
-    pub(crate) fn cycle_boundary(&self, end: f64) -> f64 {
-        let Some(r) = &self.qualification.bridge.recording else { return end };
-        if !r.verified || self.accepted.time_seconds != r.boundary(r.index) {
-            return end.min(r.boundary(r.index + 1));
+    /// Align accepted step proposals to the phase grid on a sine-fed bridge.
+    /// A plain binary second often leaves a short tail in every phase bin.
+    pub(crate) fn grid_step(&self, proposed: f64) -> f64 {
+        if self.layout.game_observations.sine_rectifier
+            && let Some(r) = &self.qualification.bridge.recording
+            && proposed >= r.step
+        {
+            return r.step;
         }
-        let last = r.boundary(r.last_bin(end));
-        if last > self.accepted.time_seconds { last } else { end }
+        let lower = 2.0_f64.powi(proposed.log2().floor() as i32);
+        // When available energy can reach a bridge trip, thermal drift can
+        // hold a binary step below the controller proposal for many trials.
+        // Keep a repeatable intermediate interval without exceeding the proposal.
+        if 1.5 * lower <= proposed
+            && let Some(binding) = self.plans.get().and_then(|p| p.bridge.as_ref())
+            && binding.loaded()
+            && !binding.below_trip_energy(self, &self.accepted, proposed)
+        {
+            return 1.5 * lower;
+        }
+        lower
+    }
+
+    pub(crate) fn cycle_boundary(&self, end: f64) -> f64 {
+        let Some(r) = &self.qualification.bridge.recording else {
+            return end;
+        };
+        if !r.verified || !r.at_boundary(r.index, self.accepted.time_seconds) {
+            let next = r.boundary(r.index + 1);
+            if next <= self.accepted.time_seconds || r.at_boundary(r.index + 1, end) {
+                return end;
+            }
+            return end.min(next);
+        }
+        let index = r.last_bin(end);
+        if r.at_boundary(index, end) {
+            return end;
+        }
+        let last = r.boundary(index);
+        if last > self.accepted.time_seconds {
+            last
+        } else {
+            end
+        }
     }
 
     pub(super) fn whole_cycle_bins(&self, end: f64) -> bool {
-        self.qualification.bridge.recording.as_ref().is_some_and(|r| {
-            r.verified && self.accepted.time_seconds == r.boundary(r.index)
-                && r.boundary(r.last_bin(end)) == end
-        })
+        self.qualification
+            .bridge
+            .recording
+            .as_ref()
+            .is_some_and(|r| {
+                r.verified
+                    && r.at_boundary(r.index, self.accepted.time_seconds)
+                    && r.last_bin(end) > r.index
+                    && r.at_boundary(r.last_bin(end), end)
+            })
     }
 
     /// Begin recording at an accepted physical boundary. The caller clips the
     /// first transient trial to the first phase bin, including after a restart.
     pub(crate) fn prepare_cycle_history(&mut self) {
         let history = &mut self.qualification.bridge;
+        // A tick boundary can split a phase bin. Its leading transient
+        // fragment must use the same carry as the complete bins that follow.
+        if let Some(r) = history.recording.as_ref().filter(|r| r.verified) {
+            self.accepted.integration_budget.work_roundoff = r.work_roundoff;
+        }
         if !history.examined {
             history.examined = true;
             // Bin moments certify meter readings. A newly subscribed waveform
@@ -178,7 +246,12 @@ impl TransientCircuit {
                 match b.element {
                     Element::Rectifier(_) => junction = true,
                     Element::Diode { .. } if extended_junctions_enabled() => junction = true,
-                    Element::SineVoltageSource { .. } if !extended_junctions_enabled() => return,
+                    Element::SineVoltageSource { .. }
+                        if !self.layout.game_observations.sine_rectifier
+                            && !extended_junctions_enabled() =>
+                    {
+                        return;
+                    }
                     Element::AcShaft { .. } | Element::SineVoltageSource { .. } => {
                         let hz = b.element.source_clock().unwrap().0.abs();
                         if hz == 0.0 || clock.is_some_and(|c| c != (b.clock_id(), hz)) {
@@ -196,21 +269,35 @@ impl TransientCircuit {
                 }
             }
             let Some((_, hz)) = clock else { return };
-            let step = 1.0 / (hz * BINS as f64);
+            if !junction || self.layout.size > 512 {
+                return;
+            }
+            let bins = if self.layout.game_observations.sine_rectifier {
+                64
+            } else if super::radau::is_open_bridge(&self.branches) {
+                OPEN_BRIDGE_BINS
+            } else {
+                BINS
+            };
+            let step = 1.0 / (hz * bins as f64);
             let origin = self.accepted.time_seconds;
-            if !junction || self.layout.size > 512 || !step.is_finite() || origin + step <= origin {
+            if !step.is_finite() || origin + step <= origin {
                 return;
             }
             history.recording = Some(Recording {
                 origin,
+                bins,
                 step,
                 index: 0,
                 consecutive: 0,
+                verify_prefix: false,
                 verified: false,
                 previous: Default::default(),
                 current: Default::default(),
                 sums: Arc::new(vec![Default::default(); self.branches.len()]),
                 qualified_residual: 0.0,
+                pending_damping_joules: 0.0,
+                work_roundoff: Default::default(),
             });
         }
     }
@@ -220,12 +307,21 @@ impl TransientCircuit {
         let Some(r) = &mut history.recording else {
             return;
         };
-        if r.verified && self.accepted.time_seconds == r.boundary(r.index) {
+        // Carry compensation across consecutive replays. A rejected trial
+        // never reaches this point and cannot change the next window's sum.
+        r.work_roundoff = next.integration_budget.work_roundoff;
+        if r.verified && r.at_boundary(r.index, self.accepted.time_seconds) {
             let last = r.last_bin(next.time_seconds);
-            if next.time_seconds == r.boundary(last) {
+            if last > r.index && r.at_boundary(last, next.time_seconds) {
                 r.index = last;
                 return;
             }
+        }
+        // Store only the damping measured by the accepted integrator.
+        // Never infer dissipation from a balance error during replay.
+        if self.layout.game_observations.sine_rectifier {
+            r.pending_damping_joules += next.energy.numerical_damping_joules
+                - self.accepted.energy.numerical_damping_joules;
         }
         for (i, (sum, m)) in Arc::make_mut(&mut r.sums)
             .iter_mut()
@@ -237,11 +333,10 @@ impl TransientCircuit {
             sum.observe_junction(element, self.accepted.operating_point.branches[i].voltage);
             sum.observe_junction(element, next.operating_point.branches[i].voltage);
         }
-        let boundary = r.origin + (r.index + 1) as f64 * r.step;
-        if next.time_seconds < boundary {
-            return;
-        }
-        if next.time_seconds > boundary {
+        if !r.at_boundary(r.index + 1, next.time_seconds) {
+            if next.time_seconds < r.boundary(r.index + 1) {
+                return;
+            }
             history.recording = None;
             history.examined = false;
             return;
@@ -261,8 +356,14 @@ impl TransientCircuit {
             Arc::new(vec![Default::default(); self.branches.len()]),
         );
         let seconds = next.time_seconds - (r.origin + r.index as f64 * r.step);
-        let bin = Arc::new(Bin { seconds, endpoint, moments, storage });
-        let slot = r.index as usize % BINS;
+        let bin = Arc::new(Bin {
+            seconds,
+            damping_joules: std::mem::take(&mut r.pending_damping_joules),
+            endpoint,
+            moments,
+            storage,
+        });
+        let slot = r.index as usize % r.bins;
         r.index += 1;
         let agrees = |a: &Bin, b: &Bin| {
             a.endpoint
@@ -290,11 +391,16 @@ impl TransientCircuit {
             return;
         }
         Arc::make_mut(&mut r.current).push(bin);
-        // Three stable complete cycles are followed by one independently solved phase bin.
-        let verifying_prefix = r.consecutive >= 3;
-        if !verifying_prefix && r.current.len() != BINS { return; }
-        let passed = r.current.iter().zip(r.previous.iter()).all(|(a, b)| agrees(a, b));
-        if verifying_prefix {
+        // Always solve an independent phase bin before enabling replay.
+        if !r.verify_prefix && r.current.len() != r.bins {
+            return;
+        }
+        let passed = r
+            .current
+            .iter()
+            .zip(r.previous.iter())
+            .all(|(a, b)| agrees(a, b));
+        if r.verify_prefix {
             if passed {
                 r.verified = true;
                 r.qualified_residual = next.energy.balance_residual_joules();
@@ -308,6 +414,50 @@ impl TransientCircuit {
         } else {
             0
         };
+        // For fixed resistances and a single sine clock, the only electrical
+        // memory in this topology is capacitor charge. If a whole period
+        // returns to the same electrical state within the absolute Newton
+        // floors, its trajectory can be checked against the next prefix.
+        // Temperature is downstream and is advanced separately in cycle_trial.
+        let closes_period = || {
+            use crate::model::UnknownUnit;
+            if !self.layout.game_observations.sine_rectifier || r.previous.is_empty() {
+                return false;
+            }
+            let first = &r.previous[r.bins - 1];
+            let last = &r.current[r.bins - 1];
+            let same_endpoint = first
+                .endpoint
+                .iter()
+                .zip(&last.endpoint)
+                .zip(&self.layout.unknown_units)
+                .all(|((&x, &y), unit)| match unit {
+                    UnknownUnit::Ampere | UnknownUnit::Volt => {
+                        (x - y).abs() <= unit.absolute_tolerance()
+                    }
+                    UnknownUnit::Kelvin => true,
+                    _ => false,
+                });
+            same_endpoint
+                && self.branches.iter().enumerate().all(|(i, b)| {
+                    if let Element::Capacitor { farads } = b.element {
+                        let pins = &self.layout.mappings[i];
+                        let change = |pin: usize| {
+                            pins[pin].map_or(0.0, |row| last.endpoint[row] - first.endpoint[row])
+                        };
+                        // Also check charge for large capacitors, where the voltage
+                        // floor alone may allow significant stored energy to drift.
+                        farads * (change(0) - change(1)).abs() <= 1e-15
+                            && (last.storage[i] - first.storage[i]).abs()
+                                <= Accuracy::GAME_ENERGY_JOULES
+                    } else {
+                        b.element
+                            .thermal_node()
+                            .is_none_or(|(m, _)| m.coefficient_per_kelvin == 0.0)
+                    }
+                })
+        };
+        r.verify_prefix = r.consecutive >= 3 || closes_period();
         r.previous = std::mem::take(&mut r.current);
         r.qualified_residual = next.energy.balance_residual_joules();
     }
@@ -318,16 +468,20 @@ impl TransientCircuit {
         accuracy: Accuracy,
     ) -> Result<Trial, SolveError> {
         let r = self.qualification.bridge.recording.as_ref().unwrap();
-        let fallback = || {
-            SolveError::Subdivide(rejected("Periodic bridge requires transient integration"))
-        };
+        let fallback =
+            || SolveError::Subdivide(rejected("Periodic bridge requires transient integration"));
         let old = &self.accepted;
         // Peaks and directional energy are recorded for complete bins. Neither is
         // recoverable for a partial interval from those totals and two endpoints.
-        if !self.whole_cycle_bins(end) { return Err(fallback()); }
-        if !old.sampler.channels.is_empty() { return Err(fallback()); }
+        if !self.whole_cycle_bins(end) {
+            return Err(fallback());
+        }
+        if !old.sampler.channels.is_empty() {
+            return Err(fallback());
+        }
         let mut out = old.clone();
         let mut time = old.time_seconds;
+        let mut transfers = crate::observation::EnergyLedger::default();
         let mut x = vec![0.0; self.layout.size];
         let mut temperatures: Vec<_> = self
             .branches
@@ -343,14 +497,19 @@ impl TransientCircuit {
         let mut index = r.index;
         while time < end {
             checkpoint().await;
-            let left = r.origin + index as f64 * r.step;
-            let right = r.origin + (index + 1) as f64 * r.step;
-            let next = end.min(right);
+            let next = if r.at_boundary(index + 1, end) {
+                end
+            } else {
+                r.boundary(index + 1)
+            };
             let h = next - time;
-            if time != left || next != right || h <= 0.0 { return Err(fallback()); }
-            let slot = index as usize % BINS;
+            if !r.at_boundary(index, time) || next > end || h <= 0.0 {
+                return Err(fallback());
+            }
+            let slot = index as usize % r.bins;
             let bin = &r.previous[slot];
-            let before = &r.previous[(slot + BINS - 1) % BINS].endpoint;
+            transfers.numerical_damping_joules += bin.damping_joules * (h / bin.seconds);
+            let before = &r.previous[(slot + r.bins - 1) % r.bins].endpoint;
             let after = &bin.endpoint;
             let coordinate = |row: Option<usize>, fraction: f64| {
                 row.map_or(0.0, |j| before[j] + fraction * (after[j] - before[j]))
@@ -390,10 +549,14 @@ impl TransientCircuit {
                     // bounds the temperature from below throughout this interval.
                     let lower = theta * (-h * cooling / capacity).exp();
                     let reference = [coordinate(map[row], 0.0), coordinate(map[row], 1.0)];
-                    let drift = (upper - reference[0].min(reference[1])).abs()
+                    let drift = (upper - reference[0].min(reference[1]))
+                        .abs()
                         .max((lower - reference[0].max(reference[1])).abs());
-                    if !temperatures[i].is_finite() || temperatures[i] < 0.0
-                        || !drift.is_finite() || model.coefficient_per_kelvin * drift > 0.002 {
+                    if !temperatures[i].is_finite()
+                        || temperatures[i] < 0.0
+                        || !drift.is_finite()
+                        || model.coefficient_per_kelvin * drift > 0.002
+                    {
                         return Err(fallback());
                     }
                 }
@@ -403,10 +566,13 @@ impl TransientCircuit {
                 m.total_absorbed_joules += abs;
                 m.total_returned_joules += ret;
                 m.total_dissipated_joules += loss;
-                out.energy.dissipated_joules += loss;
-                if matches!(branch.element, Element::AcShaft { .. } | Element::SineVoltageSource { .. }) {
-                    out.energy.source_supplied_joules += ret;
-                    out.energy.source_absorbed_joules += abs;
+                transfers.dissipated_joules += loss;
+                if matches!(
+                    branch.element,
+                    Element::AcShaft { .. } | Element::SineVoltageSource { .. }
+                ) {
+                    transfers.source_supplied_joules += ret;
+                    transfers.source_absorbed_joules += abs;
                 }
             }
             if next == end {
@@ -417,6 +583,11 @@ impl TransientCircuit {
             time = next;
             index += 1;
         }
+        // Sum the short interval separately from the lifetime counters,
+        // just as on the transient path.
+        out.integration_budget
+            .work_roundoff
+            .add_transfers(&mut out.energy, &transfers);
         // Restore the algebraic endpoint from the predicted charge and flux. This also
         // applies the actual hot resistances before a subsequent topology edit.
         let mut storage = InitialConditions::new();
@@ -464,7 +635,7 @@ impl TransientCircuit {
         {
             return Err(fallback());
         }
-        out.operating_point = point;
+        out.operating_point = point.into();
         out.source_phases = phases;
         out.time_seconds = end;
         Ok(Trial::single(out, 0.0))

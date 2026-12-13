@@ -10,15 +10,17 @@ pub struct BranchInput {
     pub id: Id,
     pub positive: PortId,
     pub negative: PortId,
-    /// The model tag determines how to interpret the primary parameter, auxiliary parameters and
-    /// ports. Keep it consistent with native model encoding.
+    /// NativeWireCodec supplies the tag and ordered parameters. Element::from_parameters
+    /// receives the primary value followed by the auxiliary values.
     pub model: u32,
     pub parameter: f64,
-    /// Initial capacitor and junction storage is in coulombs, and initial inductor storage is in
-    /// webers. Other models use zero here.
+    /// Explicit initial state is charge (C), flux linkage (Wb), temperature (K) or regulator
+    /// detector voltage squared (V²). Stateless branches require zero.
     pub initial: f64,
     pub auxiliary: Vec<f64>,
     pub additional_ports: Vec<PortId>,
+    /// Winding fluxes are primary then secondary. Control charges are control-to-return
+    /// then control-to-output. This field holds the second value of either pair.
     pub initial_extra: f64,
 }
 
@@ -43,9 +45,25 @@ pub enum Command {
         branches: Vec<BranchInput>,
     },
     Advance(Advance),
-    RetainTick { base: Revision, candidate: Revision, restore: bool },
-    ResolveTick { base: Revision, candidate: Revision, accept: bool },
-    Tick { staged: bool, base: Option<Revision>, revision: Revision, world_tick: u64, offset: f64, seconds: f64, edits: Vec<Command> },
+    RetainTick {
+        base: Revision,
+        candidate: Revision,
+        restore: bool,
+    },
+    ResolveTick {
+        base: Revision,
+        candidate: Revision,
+        accept: bool,
+    },
+    Tick {
+        staged: bool,
+        base: Option<Revision>,
+        revision: Revision,
+        world_tick: u64,
+        offset: f64,
+        seconds: f64,
+        edits: Vec<Command>,
+    },
     Read,
     ReadObservations(Revision),
     AcknowledgeEvents {
@@ -168,29 +186,48 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
         return Err("Invalid handle for operation".into());
     }
     if let Some(expected) = tick_handle
-        && (handle != expected || !matches!(operation, 10 | 13 | 16 | 17 | 20)) {
+        && (handle != expected || !matches!(operation, 10 | 13 | 16 | 17 | 20))
+    {
         return Err("Invalid tick edit".into());
     }
     let command = match operation {
         21 => {
             let count = r.u32()? as usize;
-            if count == 0 || count > 64 { return Err("Invalid repartition source count/time".into()); }
+            if count == 0 || count > 64 {
+                return Err("Invalid repartition source count/time".into());
+            }
             let mut sources = Vec::with_capacity(count);
-            for _ in 0..count { sources.push((r.u64()?, r.revision()?)); }
-            let count = r.u32()? as usize;
-            if count == 0 || count > 64 { return Err("Invalid repartition target count".into()); }
-            let mut targets = Vec::with_capacity(count);let mut total = 0;
             for _ in 0..count {
-                let revision = r.revision()?;let count = r.u32()? as usize;
-                total += count;if total > MAX_BRANCHES { return Err("Repartition branch limit exceeded".into()); }
-                let mut branches = Vec::with_capacity(count);for _ in 0..count { branches.push(r.id()?); }
+                sources.push((r.u64()?, r.revision()?));
+            }
+            let count = r.u32()? as usize;
+            if count == 0 || count > 64 {
+                return Err("Invalid repartition target count".into());
+            }
+            let mut targets = Vec::with_capacity(count);
+            let mut total = 0;
+            for _ in 0..count {
+                let revision = r.revision()?;
+                let count = r.u32()? as usize;
+                total += count;
+                if total > MAX_BRANCHES {
+                    return Err("Repartition branch limit exceeded".into());
+                }
+                let mut branches = Vec::with_capacity(count);
+                for _ in 0..count {
+                    branches.push(r.id()?);
+                }
                 targets.push((revision, branches));
             }
             Command::Repartition(crate::contract::Repartition { sources, targets })
         }
         20 => Command::SetInterval(read_interval_fields(&mut r, tick_handle.is_some())?),
         0 => Command::Info,
-        op @ (26 | 27) => Command::RetainTick { base: r.revision()?, candidate: r.revision()?, restore: op == 27 },
+        op @ (26 | 27) => Command::RetainTick {
+            base: r.revision()?,
+            candidate: r.revision()?,
+            restore: op == 27,
+        },
         25 => Command::InspectSnapshot(r.blob()?),
         1 | 8 => {
             let revision = r.revision()?;
@@ -254,7 +291,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     || model == 23
                     || model == 24
                     || matches!(model, 34..=36)
-                        || model == 25
+                    || model == 25
                     || model == 26
                     || model == 27
                     || model == 28)
@@ -299,7 +336,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         additional_ports.push(r.port()?);
                     }
                 }
-                let initial_extra = if (7..=11).contains(&model) || model == 29
+                let initial_extra = if (7..=11).contains(&model)
+                    || model == 29
                     || (model == 14
                         || model == 16
                         || model == 17
@@ -312,7 +350,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 28)
                 {
                     additional_ports.push(r.port()?);
-                    if model == 11 || model == 29
+                    if model == 11
+                        || model == 29
                         || model == 17
                         || model == 19
                         || matches!(model, 34..=36)
@@ -323,7 +362,9 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     {
                         additional_ports.push(r.port()?);
                     }
-                    if model == 34 { additional_ports.extend([r.port()?, r.port()?]); }
+                    if model == 34 {
+                        additional_ports.extend([r.port()?, r.port()?]);
+                    }
                     r.f64()?
                 } else {
                     0.0
@@ -374,7 +415,15 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
             request.validate().map_err(|d| d.reason)?;
             Command::Advance(request)
         }
-        24 => Command::ResolveTick { base: r.revision()?, candidate: r.revision()?, accept: match r.u32()? { 0 => false, 1 => true, _ => return Err("Invalid tick disposition".into()) } },
+        24 => Command::ResolveTick {
+            base: r.revision()?,
+            candidate: r.revision()?,
+            accept: match r.u32()? {
+                0 => false,
+                1 => true,
+                _ => return Err("Invalid tick disposition".into()),
+            },
+        },
         22 | 23 => {
             let staged = operation == 23;
             let base = if staged { Some(r.revision()?) } else { None };
@@ -382,20 +431,40 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
             let world_tick = r.u64()?;
             let offset = r.f64()?;
             let seconds = r.f64()?;
-            if !(0.0..=0.050000001).contains(&seconds) || !(0.0..=0.050000001).contains(&offset) || offset + seconds > 0.050000001 || world_tick > (1<<50) {
+            if !(0.0..=0.050000001).contains(&seconds)
+                || !(0.0..=0.050000001).contains(&offset)
+                || offset + seconds > 0.050000001
+                || world_tick > (1 << 50)
+            {
                 return Err("Invalid tick interval".into());
             }
             let count = r.u32()?;
-            if count > 5 { return Err("Too many tick edits".into()); }
+            if count > 5 {
+                return Err("Too many tick edits".into());
+            }
             let mut edits = Vec::new();
-            for _ in 0..count { edits.push(decode_request(&r.blob()?, Some(handle))?.command); }
-            Command::Tick { staged, base, revision, world_tick, offset, seconds, edits }
+            for _ in 0..count {
+                edits.push(decode_request(&r.blob()?, Some(handle))?.command);
+            }
+            Command::Tick {
+                staged,
+                base,
+                revision,
+                world_tick,
+                offset,
+                seconds,
+                edits,
+            }
         }
         3 => Command::Read,
         12 => Command::ReadObservations(r.revision()?),
         15 | 18 | 28 => {
             let revision = r.revision()?;
-            let accepted_time = if operation == 28 { Some(r.f64()?) } else { None };
+            let accepted_time = if operation == 28 {
+                Some(r.f64()?)
+            } else {
+                None
+            };
             let count = r.u32()? as usize;
             if count == 0 || count > MAX_BRANCHES {
                 return Err("Invalid event acknowledgement boundary/count".into());
@@ -559,7 +628,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     auxiliary.push(r.f64()?);
                 }
                 let mut additional_ports = Vec::new();
-                if (7..=11).contains(&model) || model == 29
+                if (7..=11).contains(&model)
+                    || model == 29
                     || (model == 14
                         || model == 16
                         || model == 17
@@ -572,7 +642,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                         || model == 28)
                 {
                     additional_ports.push(r.port()?);
-                    if model == 11 || model == 29
+                    if model == 11
+                        || model == 29
                         || model == 17
                         || model == 19
                         || matches!(model, 34..=36)
@@ -583,7 +654,9 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                     {
                         additional_ports.push(r.port()?);
                     }
-                    if model == 34 { additional_ports.extend([r.port()?, r.port()?]); }
+                    if model == 34 {
+                        additional_ports.extend([r.port()?, r.port()?]);
+                    }
                 }
                 if model == 20 {
                     let ports = auxiliary[5];
@@ -674,42 +747,88 @@ impl Writer {
 pub fn read_interval(r: &mut Reader<'_>) -> Result<crate::contract::IntervalInputs, String> {
     read_interval_fields(r, false)
 }
-fn read_interval_fields(r: &mut Reader<'_>, within_tick: bool) -> Result<crate::contract::IntervalInputs,String> {
+fn read_interval_fields(
+    r: &mut Reader<'_>,
+    within_tick: bool,
+) -> Result<crate::contract::IntervalInputs, String> {
     use crate::contract::*;
     let revision = r.revision()?;
-    let (start,end) = if within_tick { (0.0,0.05) } else { (r.f64()?,r.f64()?) };
+    let (start, end) = if within_tick {
+        (0.0, 0.05)
+    } else {
+        (r.f64()?, r.f64()?)
+    };
     let count = r.u32()? as usize;
-    if count > MAX_BRANCHES { return Err("Too many interval inputs".into()); }
+    if count > MAX_BRANCHES {
+        return Err("Too many interval inputs".into());
+    }
     let mut inputs = Vec::with_capacity(count);
     for _ in 0..count {
         let branch = r.id()?;
-        let owner = DeviceId { instance: r.id()?, generation: r.u64()? };
+        let owner = DeviceId {
+            instance: r.id()?,
+            generation: r.u64()?,
+        };
         let value = match r.u32()? {
             0 => {
                 let start = if within_tick { 0.0 } else { r.f64()? };
                 let mut samples = [0.0; 800];
-                for v in &mut samples { *v = r.f64()?; }
-                IntervalValue::Audio { start, samples: samples.into() }
-            },
+                for v in &mut samples {
+                    *v = r.f64()?;
+                }
+                IntervalValue::Audio {
+                    start,
+                    samples: samples.into(),
+                }
+            }
             1 => IntervalValue::ShaftSpeed(r.f64()?),
             2 => IntervalValue::TurnsGain(r.f64()?),
             3 => IntervalValue::SecondaryOhms(r.f64()?),
             _ => return Err("Unknown interval input kind".into()),
         };
-        inputs.push(BranchInterval { branch, owner, value });
+        inputs.push(BranchInterval {
+            branch,
+            owner,
+            value,
+        });
     }
-    Ok(IntervalInputs { revision, start, end, inputs })
+    Ok(IntervalInputs {
+        revision,
+        start,
+        end,
+        inputs,
+    })
 }
 pub fn write_interval(w: &mut Writer, input: &crate::contract::IntervalInputs) {
     use crate::contract::IntervalValue;
-    w.revision(input.revision); w.f64(input.start); w.f64(input.end); w.u32(input.inputs.len() as u32);
+    w.revision(input.revision);
+    w.f64(input.start);
+    w.f64(input.end);
+    w.u32(input.inputs.len() as u32);
     for b in &input.inputs {
-        w.id(b.branch); w.id(b.owner.instance); w.u64(b.owner.generation);
+        w.id(b.branch);
+        w.id(b.owner.instance);
+        w.u64(b.owner.generation);
         match &b.value {
-            IntervalValue::Audio { start, samples } => { w.u32(0); w.f64(*start); for v in samples.iter() { w.f64(*v); } },
-            IntervalValue::ShaftSpeed(v) => { w.u32(1); w.f64(*v); },
-            IntervalValue::TurnsGain(v) => { w.u32(2); w.f64(*v); },
-            IntervalValue::SecondaryOhms(v) => { w.u32(3); w.f64(*v); },
+            IntervalValue::Audio { start, samples } => {
+                w.u32(0);
+                w.f64(*start);
+                for v in samples.iter() {
+                    w.f64(*v);
+                }
+            }
+            IntervalValue::ShaftSpeed(v) => {
+                w.u32(1);
+                w.f64(*v);
+            }
+            IntervalValue::TurnsGain(v) => {
+                w.u32(2);
+                w.f64(*v);
+            }
+            IntervalValue::SecondaryOhms(v) => {
+                w.u32(3);
+                w.f64(*v);
+            }
         }
     }
 }

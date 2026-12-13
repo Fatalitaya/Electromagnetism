@@ -42,8 +42,7 @@ public final class FaultDomainManager implements AutoCloseable {
     });
 
     static boolean tryAcquireHelper(boolean resumedTick) {
-        // A suspended tick already used its first polling budget. Give independent domains
-        // priority over a second trajectory.
+        // Queued domains take priority. By default only a resumed tick can borrow an idle worker.
         return HELPERS && (resumedTick || "1".equals(HELPER_SETTING))
                 && Boolean.TRUE.equals(DOMAIN_THREAD.get()) && POOL.getQueue().isEmpty()
                 && !PERMITS.hasQueuedThreads() && PERMITS.tryAcquire();
@@ -60,13 +59,16 @@ public final class FaultDomainManager implements AutoCloseable {
     private static final class StagedRound {
         final SimulationCoordinator.Frame captured;
         final List<Domain> participants;
+        final List<SimulationCoordinator.Frame> inputs;
         final Set<DeviceId> frozen;
         final Set<Domain> deferred=new LinkedHashSet<>(), carried=new HashSet<>();
         double boundary;
         boolean classified, confirmed;
         int deliveryIndex, deferredIndex;
         Domain restoring, discarding;
-        StagedRound(SimulationCoordinator.Frame captured,List<Domain> participants,Set<DeviceId> frozen) {
+        StagedRound(SimulationCoordinator.Frame captured, List<Domain> participants, Set<DeviceId> frozen,
+                    List<SimulationCoordinator.Frame> inputs) {
+            this.inputs = List.copyOf(inputs);
             this.captured=captured;
             this.participants=List.copyOf(participants);
             this.frozen=Set.copyOf(frozen);
@@ -267,7 +269,12 @@ public final class FaultDomainManager implements AutoCloseable {
             domain.coordinator().tick(eligible.get(domain.members()),worldTick);
         }
         if(backend.stagesTicks()) {
-            finishStagedWindows(frame,deliveryOrder,frozen,sink);
+            if (deliveryOrder.isEmpty()) return;
+            // Keep the exact captured slices in delivery order across a retry.
+            // An updated live frame still requires fresh slices for validation.
+            retryRound = new StagedRound(frame, deliveryOrder, frozen,
+                    deliveryOrder.stream().map(d -> eligible.get(d.members())).toList());
+            finishStagedWindows(frame, sink);
             return;
         }
         var live=frame;
@@ -294,14 +301,12 @@ public final class FaultDomainManager implements AutoCloseable {
         if(live!=frame)finishMergedWindows(live,frozen,sink);
     }
 
-    private void finishStagedWindows(SimulationCoordinator.Frame live,List<Domain> participants,
-                                     Set<DeviceId> frozen,Function<Observations,List<UUID>> sink) {
+    private void finishStagedWindows(SimulationCoordinator.Frame live, Function<Observations,List<UUID>> sink) {
         double end=worldTick*0.05+0.05;
-        while(!participants.isEmpty()) {
-            if(retryRound==null)retryRound=new StagedRound(live,participants,frozen);
-            var round=retryRound;
-            var members=participants.stream().map(Domain::members).toList();
-            var inputs=slicesFor(round.captured,members);
+        while (retryRound != null) {
+            var round = retryRound;
+            var participants = round.participants;
+            var inputs = round.inputs;
             SimulationCoordinator.Frame groupedFrame = null;
             List<Set<DeviceId>> currentGroups = List.of();
             try {
@@ -314,7 +319,8 @@ public final class FaultDomainManager implements AutoCloseable {
                         for(int i=0;i<participants.size();i++)
                             shortened|=participants.get(i).coordinator().shortenCandidate(inputs.get(i),round.boundary);
                     } while(shortened);
-                    var validation=round.captured==live?inputs:slicesFor(live,members);
+                    var validation = round.captured == live ? inputs
+                            : slicesFor(live, participants.stream().map(Domain::members).toList());
                     for(int i=0;i<participants.size();i++) {
                         var domain=participants.get(i);
                         var coordinator=domain.coordinator();
@@ -372,7 +378,7 @@ public final class FaultDomainManager implements AutoCloseable {
             }
             retryRound=null;
             if(round.boundary>=end)return;
-            var blocked=new HashSet<>(frozen);
+            var blocked=new HashSet<>(round.frozen);
             for(var domain:domains)
                 if(!round.carried.contains(domain) && (!participants.contains(domain) || domain.coordinator().faulted() || !domain.coordinator().canRepartition()
                         || domain.coordinator().acceptedTime()!=round.boundary))blocked.addAll(domain.members());
@@ -388,7 +394,8 @@ public final class FaultDomainManager implements AutoCloseable {
             for(var domain:domains)if(!Collections.disjoint(domain.members(),blocked))targets.add(domain.members());
             migration.configure(targets);
             blocked.addAll(barrierMembers);
-            var next=new ArrayList<Domain>();
+            var next = new ArrayList<Domain>();
+            var nextInputs = new ArrayList<SimulationCoordinator.Frame>();
             for(var target:targets) {
                 if(!Collections.disjoint(target,blocked))continue;
                 var domain=domains.stream().filter(d->d.members().equals(target)).findFirst().orElseThrow();
@@ -397,8 +404,9 @@ public final class FaultDomainManager implements AutoCloseable {
                 domain.coordinator().auditTo(audit);
                 if(!round.carried.contains(domain))domain.coordinator().resumeWindow(input,worldTick);
                 next.add(domain);
+                nextInputs.add(input);
             }
-            participants=next;
+            if (!next.isEmpty()) retryRound = new StagedRound(live, next, round.frozen, nextInputs);
         }
     }
 
@@ -475,7 +483,7 @@ public final class FaultDomainManager implements AutoCloseable {
     public boolean readyForDelivery(){return retryRound!=null || domains.stream().anyMatch(d->d.coordinator().readyForDelivery());}
     public void endTick(SimulationCoordinator.Frame live,Function<Observations,List<UUID>> sink) {
         if(retryRound!=null) {
-            finishStagedWindows(live,retryRound.participants,retryRound.frozen,sink);
+            finishStagedWindows(live, sink);
             return;
         }
         var currentDomains = List.copyOf(domains);

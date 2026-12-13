@@ -5,15 +5,14 @@ import com.george_vi.electroenergetics.config.CEEConfigs;
 import java.util.HashMap;
 import java.util.Map;
 
-/** Pass damage permission to Rust before evaluating protection thresholds. */
+/** Disabling damage removes the trip threshold while preserving resistive heating. */
 public final class NativeProtection {
     private NativeProtection() {}
 
     public static Branch destructive(Branch branch, boolean enabled) {
         if (enabled) return branch;
         if (branch.model().equals("tapped_wire")) {
-            // A zero threshold disables burnout. All conductor segments still share one thermal
-            // body.
+            // Tapped wires keep a fixed parameter layout and use zero to disable burnout.
             var values = new HashMap<>(branch.parameters());
             values.put("tripKelvin", 0.0);
             return new Branch(branch.id(), branch.positive(), branch.negative(), branch.model(), values, branch.additionalPorts());

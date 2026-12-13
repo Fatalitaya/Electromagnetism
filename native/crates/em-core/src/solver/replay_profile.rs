@@ -1,11 +1,16 @@
 //! Inclusive timings for a single-threaded standalone capture. Suspended Newton
 //! iterations use the cumulative poll clock, excluding time between JNI slices.
-use std::{cell::RefCell, time::{Duration, Instant}};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub struct ReplayProfile {
     /// Candidate attempts and actual halvings grouped by the junction setting the initial bound.
     pub line_search: std::collections::BTreeMap<&'static str, [u64; 2]>,
+    /// Completed collocation estimates by dominant quantity [within tolerance, over tolerance].
+    pub collocation_limits: std::collections::BTreeMap<&'static str, [u64; 2]>,
     /// Number of harmonic routing decisions by qualification, candidate path or fallback.
     pub harmonic_decisions: std::collections::BTreeMap<&'static str, u64>,
     /// Model code of the first unsupported branch seen during each plan compilation.
@@ -54,7 +59,9 @@ thread_local! {
 pub fn with_matrix_samples(run: impl FnOnce()) {
     struct Reset(u64);
     impl Drop for Reset {
-        fn drop(&mut self) { MATRIX_SEQUENCE.set(self.0); }
+        fn drop(&mut self) {
+            MATRIX_SEQUENCE.set(self.0);
+        }
     }
     let _reset = Reset(MATRIX_SEQUENCE.replace(1));
     run();
@@ -62,7 +69,9 @@ pub fn with_matrix_samples(run: impl FnOnce()) {
 
 pub(crate) fn matrix_sample() -> Option<(u64, Instant)> {
     let seq = MATRIX_SEQUENCE.get();
-    if seq == 0 { return None; }
+    if seq == 0 {
+        return None;
+    }
     MATRIX_SEQUENCE.set(seq.saturating_add(1));
     seq.is_power_of_two().then(|| (seq, Instant::now()))
 }
@@ -70,7 +79,9 @@ pub(crate) fn matrix_sample() -> Option<(u64, Instant)> {
 pub fn collect<T>(run: impl FnOnce() -> T) -> (T, ReplayProfile) {
     struct Reset;
     impl Drop for Reset {
-        fn drop(&mut self) { CURRENT.take(); }
+        fn drop(&mut self) {
+            CURRENT.take();
+        }
     }
     assert!(CURRENT.replace(Some(ReplayProfile::default())).is_none());
     let _reset = Reset;
@@ -89,6 +100,14 @@ pub(crate) fn line_search(device: &'static str, attempts: u64, halvings: u64) {
     });
 }
 
+pub(crate) fn collocation_limit(quantity: &'static str, score: f64) {
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(profile) = slot {
+            profile.collocation_limits.entry(quantity).or_default()[usize::from(score > 1.0)] += 1;
+        }
+    });
+}
+
 pub(crate) fn harmonic_decision(reason: &'static str) {
     CURRENT.with_borrow_mut(|slot| {
         if let Some(profile) = slot {
@@ -100,7 +119,10 @@ pub(crate) fn harmonic_decision(reason: &'static str) {
 pub(crate) fn harmonic_unsupported(branch: &super::dc::DcBranch) {
     CURRENT.with_borrow_mut(|slot| {
         if let Some(profile) = slot {
-            profile.harmonic_unsupported.entry(branch.id.0).or_insert_with(|| branch.element.parameters().0);
+            profile
+                .harmonic_unsupported
+                .entry(branch.id.0)
+                .or_insert_with(|| branch.element.parameters().0);
         }
     });
 }
@@ -127,19 +149,33 @@ pub(crate) fn trial_poll_start() -> Option<Instant> {
     CURRENT.with_borrow(|slot| slot.as_ref().map(|_| Instant::now()))
 }
 
-pub(crate) fn record_trial_time(start: Instant, select: impl FnOnce(&mut ReplayProfile) -> &mut Duration) {
+pub(crate) fn record_trial_time(
+    start: Instant,
+    select: impl FnOnce(&mut ReplayProfile) -> &mut Duration,
+) {
     let elapsed = start.elapsed();
     CURRENT.with_borrow_mut(|slot| {
-        if let Some(profile) = slot { *select(profile) += elapsed; }
+        if let Some(profile) = slot {
+            *select(profile) += elapsed;
+        }
     });
 }
 
-pub(crate) enum Section { Layout, Newton, Crossing, ReducedRecovery, BackwardError, StageFallback }
+pub(crate) enum Section {
+    Layout,
+    Newton,
+    Crossing,
+    ReducedRecovery,
+    BackwardError,
+    StageFallback,
+}
 
 /// Enable the extra matrix copies only for the standalone failure comparison.
 pub fn compare_failed_systems() {
     CURRENT.with_borrow_mut(|slot| {
-        if let Some(profile) = slot { profile.repeated_failed_systems = Some(0); }
+        if let Some(profile) = slot {
+            profile.repeated_failed_systems = Some(0);
+        }
     });
 }
 
@@ -148,7 +184,11 @@ pub(crate) fn failed_recovery_row(row: usize, matrix: &super::sparse::Matrix, rh
         if let Some(profile) = slot {
             *profile.failed_recovery_rows.entry(row).or_default() += 1;
             if let Some(count) = &mut profile.repeated_failed_systems {
-                if profile.previous_failure.as_ref().is_some_and(|(old, values)| old == matrix && values.as_slice() == rhs) {
+                if profile
+                    .previous_failure
+                    .as_ref()
+                    .is_some_and(|(old, values)| old == matrix && values.as_slice() == rhs)
+                {
                     *count += 1;
                 } else {
                     profile.previous_failure = Some((matrix.clone(), rhs.to_vec()));
@@ -165,9 +205,17 @@ impl Timer {
         CURRENT.with_borrow(|slot| {
             let p = slot.as_ref()?;
             let now = Instant::now();
-            let clock = if matches!(section, Section::Newton | Section::ReducedRecovery | Section::BackwardError | Section::StageFallback) {
+            let clock = if matches!(
+                section,
+                Section::Newton
+                    | Section::ReducedRecovery
+                    | Section::BackwardError
+                    | Section::StageFallback
+            ) {
                 p.integration + now.duration_since(p.poll_start?)
-            } else { Duration::ZERO };
+            } else {
+                Duration::ZERO
+            };
             Some(Self(section, now, clock))
         })
     }
@@ -178,10 +226,14 @@ impl Drop for Timer {
         CURRENT.with_borrow_mut(|slot| {
             let Some(p) = slot.as_mut() else { return };
             match self.0 {
-                Section::Layout => { p.layouts += 1; p.topology += self.1.elapsed(); }
+                Section::Layout => {
+                    p.layouts += 1;
+                    p.topology += self.1.elapsed();
+                }
                 Section::Crossing => p.crossing_search += self.1.elapsed(),
                 ref section => {
-                    let clock = p.integration + p.poll_start.map_or(Duration::ZERO, |s| s.elapsed());
+                    let clock =
+                        p.integration + p.poll_start.map_or(Duration::ZERO, |s| s.elapsed());
                     let counter = match section {
                         Section::Newton => &mut p.nonlinear,
                         Section::ReducedRecovery => &mut p.reduced_recovery,
@@ -198,12 +250,18 @@ impl Drop for Timer {
 
 pub(crate) fn trial(seconds: f64) {
     CURRENT.with_borrow_mut(|slot| {
-        if let Some(p) = slot { p.min_trial_seconds = Some(seconds.min(p.min_trial_seconds.unwrap_or(seconds))); }
+        if let Some(p) = slot {
+            p.min_trial_seconds = Some(seconds.min(p.min_trial_seconds.unwrap_or(seconds)));
+        }
     });
 }
 
 pub(crate) fn begin_trial() {
-    CURRENT.with_borrow_mut(|slot| { if let Some(p) = slot { p.trial_iterations = 0; } });
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.trial_iterations = 0;
+        }
+    });
 }
 
 pub(crate) fn bridge_solve(iterations: u64, fallback: bool) {
@@ -218,11 +276,19 @@ pub(crate) fn bridge_solve(iterations: u64, fallback: bool) {
 }
 
 pub(crate) fn full_newton_iteration() {
-    CURRENT.with_borrow_mut(|slot| { if let Some(p) = slot { p.full_newton_iterations += 1; } });
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.full_newton_iterations += 1;
+        }
+    });
 }
 
 pub(crate) fn newton_iteration() {
-    CURRENT.with_borrow_mut(|slot| { if let Some(p) = slot { p.trial_iterations += 1; } });
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.trial_iterations += 1;
+        }
+    });
 }
 
 pub(crate) fn newton_damping(fraction: f64) {
@@ -249,17 +315,24 @@ pub(crate) fn finish_trial(error: Option<&super::SolveError>) {
         if let Some(p) = slot {
             p.max_newton_per_trial = p.max_newton_per_trial.max(p.trial_iterations);
             p.failed_trials += u64::from(error.is_some());
-            p.radau_newton_errors += u64::from(matches!(error, Some(super::SolveError::RadauNewton(_))));
+            p.radau_newton_errors +=
+                u64::from(matches!(error, Some(super::SolveError::RadauNewton(_))));
         }
     });
 }
 
 pub(crate) fn accepted(seconds: f64) {
     CURRENT.with_borrow_mut(|slot| {
-        if let Some(p) = slot { p.min_accepted_seconds = Some(seconds.min(p.min_accepted_seconds.unwrap_or(seconds))); }
+        if let Some(p) = slot {
+            p.min_accepted_seconds = Some(seconds.min(p.min_accepted_seconds.unwrap_or(seconds)));
+        }
     });
 }
 
 pub(crate) fn crossing_retry() {
-    CURRENT.with_borrow_mut(|slot| { if let Some(p) = slot { p.crossing_retries += 1; } });
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.crossing_retries += 1;
+        }
+    });
 }

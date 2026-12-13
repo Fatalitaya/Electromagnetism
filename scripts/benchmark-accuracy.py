@@ -77,7 +77,7 @@ def check_energy_balance(values):
         raise ValueError(f"window energy imbalance {residual:g} J with {energy_scale:g} J exchanged")
 
 
-def difference(reference, actual):
+def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.001):
     if reference.keys() != actual.keys():
         key = min(reference.keys() ^ actual.keys())
         return math.inf, f"{key} missing from {'actual' if key in reference else 'reference'}"
@@ -89,13 +89,25 @@ def difference(reference, actual):
         if expected is None or value is None:
             return math.inf, f"{key} reference={expected} actual={value}"
         floor, relative = LIMITS[key[-1]]
+        if game_steady and key[0] == "reading":
+            if key[-1] == "temperature_K":
+                floor, relative = .1, 0
+            elif key[-1] in ("mean_V", "rms_V", "end_V", "mean_A", "rms_A", "end_A", "power_W"):
+                # Relative error at zero is undefined. Treat a small nonzero
+                # signal as zero only in an explicitly requested diagnostic run.
+                if expected == 0 or zero_floors and abs(expected) <= floor:
+                    relative = 0
+                else:
+                    floor = 0
+                    relative = endpoint_relative if key[-1] in ('end_V', 'end_A') else .001
         delta = abs(value - expected)
         scale = abs(expected)
         if key[0] == "window" and key[-1] in ("damping_J", "balance_change_J"):
             # Integration damping and roundoff approach zero under refinement.
             # Measure their size against the physical work in this window.
             scale = max(abs(reference[key[0], key[1], field]) for field in ENERGY_TRANSFERS)
-        ratio = delta / (floor + relative * scale)
+        allowance = floor + relative * scale
+        ratio = delta / allowance if allowance else math.inf
         if ratio > worst[0]:
             worst = ratio, f"{key} reference={expected:.10g} actual={value:.10g} abs_error={delta:.6g}"
     return worst
@@ -106,6 +118,9 @@ def replay(binary, options, env, timeout):
     return observations(output)
 
 
+EXPERIMENTS = "ABCDEFGHIJKL"
+
+
 def check(args, label, options, env):
     previous = None
     stable = 0
@@ -113,7 +128,7 @@ def check(args, label, options, env):
         settings = dict(env, EM_GAME_REFERENCE="1", EM_RADAU="1", EM_REPLAY_REFINEMENT=str(level))
         reference = replay(args.reference_binary or args.binary, options, settings, args.timeout)
         if previous is not None:
-            ratio, detail = difference(reference, previous)
+            ratio, detail = difference(reference, previous, args.game_steady, args.zero_floors)
             stable = stable + 1 if ratio < .1 else 0
             print(f"{label} reference level={level} tolerance_multiple={ratio:.6g} {detail}", flush=True)
             if stable == 2:
@@ -127,13 +142,26 @@ def check(args, label, options, env):
         if args.ringing_boundary is not None:
             options.extend(["--boundary", args.ringing_boundary])
     candidate_env = dict(env, EM_BRIDGE_REDUCED="1") if args.reduced_bridge else env
-    if args.choke_predict:
-        candidate_env = dict(candidate_env, EM_CHOKE_PREDICT="1")
-    actual = replay(args.binary, options, candidate_env, args.timeout)
-    check_energy_balance(actual)
-    ratio, detail = difference(reference, actual)
-    print(f"{label} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
-    return ratio <= 1
+    if args.choke_predict is not None:
+        candidate_env = dict(candidate_env, EM_CHOKE_PREDICT=str(int(args.choke_predict)))
+    # Each candidate gets a fresh process. Share only the converged observations,
+    # so no policy, factor cache or accepted state can leak between experiments.
+    experiments = EXPERIMENTS if args.experiment == "all" else [args.experiment]
+    passed = True
+    for group in experiments:
+        name = f"{label} [{group}]" if group else label
+        settings = dict(candidate_env, EM_SOLVER_EXPERIMENT=group) if group else candidate_env
+        try:
+            actual = replay(args.binary, options, settings, args.timeout)
+            check_energy_balance(actual)
+            ratio, detail = difference(reference, actual, args.game_steady, args.zero_floors,
+                                       args.endpoint_relative)
+            print(f"{name} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
+            passed &= ratio <= 1
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"{name} ERROR {error}", file=sys.stderr, flush=True)
+            passed = False
+    return passed
 
 
 def main():
@@ -146,15 +174,35 @@ def main():
                              help="enable loaded six-pulse bridge reduction only for candidate runs")
     parser.add_argument("--ringing-boundary", choices=("meters", "secondary-local"),
                         help="partition for the candidate ringing replay")
+    parser.add_argument("--experiment", choices=[*EXPERIMENTS, "all"],
+                        help="candidate-only solver experiment, or all A-L sharing one reference per interval")
     parser.add_argument("--binary", type=Path, default=BINARY, help="candidate benchmark executable")
     parser.add_argument("--reference-binary", type=Path, help="reference executable (default: candidate in full-transient mode)")
     parser.add_argument("--plant-after-event", action="store_true",
                         help="check both intervals of the 560.1 s plant snapshot, including protection acknowledgement")
-    parser.add_argument("--choke-predict", action="store_true",
-                        help="enable pre-Newton choke step prediction only for candidate runs")
+    parser.add_argument("--choke-predict", action=argparse.BooleanOptionalAction,
+                        help="override pre-Newton choke step prediction for candidate runs")
     parser.add_argument("--max-level", type=int, default=6, help="last reference refinement level")
     parser.add_argument("--timeout", type=float, default=300, help="maximum seconds per replay")
+    parser.add_argument("--game-steady", action="store_true",
+                        help="use 0.1%% relative V/A/RMS/power and 0.1 K on explicitly selected steady captures")
+    parser.add_argument("--zero-floors", action="store_true",
+                        help="with --game-steady use absolute error below 10 mV, 1 uA or 10 uW")
+    parser.add_argument("--endpoint-relative", type=float,
+                        help="game candidate end_V/end_A relative allowance (default 0.001). "
+                             "Reference convergence, moments and protection checks are unchanged.")
     args = parser.parse_args()
+    if args.endpoint_relative is None:
+        args.endpoint_relative = .001
+    elif not args.game_steady or not math.isfinite(args.endpoint_relative) or args.endpoint_relative <= 0:
+        parser.error("--endpoint-relative requires --game-steady and a finite positive fraction")
+    if args.zero_floors and not args.game_steady:
+        parser.error("--zero-floors requires --game-steady")
+    if args.game_steady and (not args.fixtures or args.plant_after_event):
+        parser.error("--game-steady needs explicit steady captures")
+    if args.game_steady:
+        print(f"game steady, 0.1% mean/RMS/power, {args.endpoint_relative:.4%} endpoint, 0.1 K, " +
+              ("absolute floors near zero" if args.zero_floors else "relative for every nonzero signal"))
     if args.ringing_boundary is not None and args.ringing_cycles is None:
         parser.error("--ringing-boundary requires --ringing-cycles")
     if args.max_level < 2 or not math.isfinite(args.timeout) or args.timeout <= 0:

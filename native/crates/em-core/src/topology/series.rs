@@ -228,8 +228,7 @@ impl SeriesPorts {
                 let resistor = b.element.shunt_conductance().is_some();
                 let junction_capacitor = matches!(b.element, Element::Capacitor { .. })
                     && junctions.contains(&(b.positive, b.negative));
-                (!included[i] && (resistor || junction_capacitor))
-                .then_some(i)
+                (!included[i] && (resistor || junction_capacitor)).then_some(i)
             })
             .collect();
         for &i in &shunts {
@@ -238,8 +237,15 @@ impl SeriesPorts {
         let mut parallel = std::collections::HashMap::<usize, Vec<usize>>::new();
         // The winding stage solver retains individual shunt current rows to avoid
         // cancellation across very low resistance rails.
-        let explicit_winding_currents = branches.iter().any(|b| matches!(b.element, Element::FieldShaft { .. }))
-            && !branches.iter().any(|b| matches!(b.element, Element::Inductor { .. } | Element::Capacitor { .. }));
+        let explicit_winding_currents = branches
+            .iter()
+            .any(|b| matches!(b.element, Element::FieldShaft { .. }))
+            && !branches.iter().any(|b| {
+                matches!(
+                    b.element,
+                    Element::Inductor { .. } | Element::Capacitor { .. }
+                )
+            });
         if super::passive::enabled() && !explicit_winding_currents {
             let mut representatives = std::collections::HashMap::new();
             for &i in &shunts {
@@ -381,24 +387,37 @@ impl SeriesPorts {
 
     pub(crate) fn parallel_conductance(&self, i: usize, branches: &[DcBranch]) -> Option<f64> {
         let members = self.parallel.get(&i)?;
-        Some(members.iter().map(|&j| branches[j].element.shunt_conductance().unwrap()).sum())
+        Some(
+            members
+                .iter()
+                .map(|&j| branches[j].element.shunt_conductance().unwrap())
+                .sum(),
+        )
     }
 
     /// Check the recovered currents in the representative's direction, as well
     /// as each resistor's voltage law and finite individual dissipation.
-    pub(crate) fn parallel_balanced(&self, branches: &[DcBranch], maps: &[Vec<Option<usize>>], full: &[f64]) -> bool {
+    pub(crate) fn parallel_balanced(
+        &self,
+        branches: &[DcBranch],
+        maps: &[Vec<Option<usize>>],
+        full: &[f64],
+    ) -> bool {
         let voltage = |row: Option<usize>| row.map_or(0.0, |r| full[r]);
         for (&representative, members) in &self.parallel {
             let pins = &maps[representative];
             let volts = voltage(pins[0]) - voltage(pins[1]);
             let mut recovered = 0.0;
             for &i in members {
-                let Element::Resistor { ohms } = branches[i].element else { return false };
+                let Element::Resistor { ohms } = branches[i].element else {
+                    return false;
+                };
                 let local = &maps[i];
                 let amps = full[local[2].unwrap()];
                 let signed = if local[0] == pins[0] { amps } else { -amps };
                 let drop = signed * ohms;
-                if !drop.is_finite() || !(signed * volts).is_finite()
+                if !drop.is_finite()
+                    || !(signed * volts).is_finite()
                     || (volts - drop).abs() > 1e-10 + 1e-9 * volts.abs()
                 {
                     return false;
@@ -406,7 +425,8 @@ impl SeriesPorts {
                 recovered += signed;
             }
             let port_amps = volts * self.parallel_conductance(representative, branches).unwrap();
-            if !recovered.is_finite() || !port_amps.is_finite()
+            if !recovered.is_finite()
+                || !port_amps.is_finite()
                 || (recovered - port_amps).abs() > 1e-12 + 1e-9 * port_amps.abs()
             {
                 return false;
@@ -464,7 +484,9 @@ impl SeriesPorts {
 
     /// Recover the signed terminal current after solving in compact coordinates.
     pub(crate) fn restore_shunts(
-        &self, maps: &[Vec<Option<usize>>], full: &mut [f64],
+        &self,
+        maps: &[Vec<Option<usize>>],
+        full: &mut [f64],
         current: impl Fn(usize, f64) -> f64,
     ) {
         for &i in &self.shunts {

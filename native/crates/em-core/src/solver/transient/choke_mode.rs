@@ -1,4 +1,4 @@
-//! Replay diagnostics for shunt-damped LC paths. Compare frozen exterior inputs
+//! Trial step prediction and replay diagnostics for shunt-damped LC paths. Compare frozen exterior inputs
 //! over one collocation step and linearly interpolated inputs over a full cycle.
 use super::{Collocation, Element, TransientCircuit, dc};
 use crate::topology::chokes::ChokeMode;
@@ -14,7 +14,75 @@ fn flag(name: &str, cached: &'static OnceLock<bool>) -> bool {
 
 pub(crate) fn predicting() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    flag("EM_CHOKE_PREDICT", &ENABLED)
+    *ENABLED.get_or_init(|| std::env::var("EM_CHOKE_PREDICT").as_deref() != Ok("0"))
+}
+
+/// Predict the same trapezoid defects that the game checks after a Lobatto
+/// solve. Assume a weakly damped LC mode with constant exterior inputs only
+/// for choosing h. No predicted value is delivered or used for acceptance.
+pub(super) fn storage_error(
+    c: &TransientCircuit,
+    mode: &ChokeMode,
+    accuracy: super::Accuracy,
+    h: f64,
+    swing: f64,
+) -> f64 {
+    let Some(model) = Model::new(c, mode) else {
+        return 0.;
+    };
+    let tau = (model.l * model.f).sqrt();
+    let theta = h / tau;
+    if model.decay * tau > 0.02 || theta > 2. {
+        return 0.;
+    }
+    let k = model.knot(c, mode);
+    let impedance = model.l / tau;
+    let v = k.vi;
+    let u = impedance * k.cap_amps;
+    // A sudden change of drive can invalidate the last accepted swing.
+    if !(0.5 * swing..=1.5 * swing).contains(&v.hypot(u)) {
+        return 0.;
+    }
+    // v + i*u rotates by (d + i*t)/(d - i*t). Integrating the two
+    // components gives changes in flux and charge. The endpoint trapezoid
+    // gives d times each change, so its defect is (1-d) times the change.
+    let defect = theta * theta / 12.;
+    let d = 1. - defect;
+    let t = theta * 0.5;
+    let scale = h / (d * d + t * t);
+    let flux = scale * (d * v - t * u);
+    let charge = scale * (d * u + t * v) / impedance;
+    let flux_error = defect * flux.abs() / (accuracy.flux + 0.01 * (model.l * k.i + flux).abs());
+    let charge_error = |initial: f64, change: f64| {
+        defect * change.abs() / (accuracy.charge + 0.01 * (initial + change).abs())
+    };
+    let mut score = flux_error.max(charge_error(model.f * k.vc, charge));
+    // Other shunted capacitors can carry the same ripple on a different
+    // DC bias. Predict their zero crossings only for a single mode and
+    // matching currents. A false match can only shorten the proposed step.
+    if c.layout.chokes.modes.len() == 1 && k.cap_amps.abs() > accuracy.current {
+        for &(i, _) in &c.layout.chokes.shunted {
+            if i == mode.capacitor {
+                continue;
+            }
+            let Element::Capacitor { farads } = c.branches[i].element else {
+                continue;
+            };
+            let old = &c.accepted.operating_point.branches[i];
+            if (old.current.abs() - k.cap_amps.abs()).abs()
+                > accuracy.current + 0.01 * k.cap_amps.abs()
+            {
+                continue;
+            }
+            let change = if old.current.is_sign_positive() == k.cap_amps.is_sign_positive() {
+                charge
+            } else {
+                -charge
+            };
+            score = score.max(charge_error(farads * old.voltage, change));
+        }
+    }
+    score
 }
 
 fn tracing() -> bool {
@@ -403,6 +471,7 @@ pub(super) fn observe(
     h: f64,
     theta: f64,
     swing: f64,
+    adaptive: bool,
     mid: &dc::DcOperatingPoint,
     end: &dc::DcOperatingPoint,
 ) {
@@ -431,13 +500,16 @@ pub(super) fn observe(
         }
         stats.max_swing_v = stats.max_swing_v.max(swing);
         let over = |amplitude| {
-            c.choke_propagation_error(rule, h, theta, amplitude)
+            let previous = c.accepted.integration_budget.credits().get(m.inductor);
+            let terminal = c.choke_terminal(m);
+            let mut predicted = previous.map(|p| p.choke[terminal]).unwrap_or_default();
+            c.choke_propagation_error(rule, h, theta, amplitude, &mut predicted, adaptive)
                 .is_some_and(|(error, allowance)| error > allowance)
         };
         stats.propagation_over_budget += u64::from(over(swing));
         if let Some(previous) = c.accepted.integration_budget.credits().get(m.inductor) {
             stats.predicted_over_budget +=
-                u64::from(over(previous.choke_swing_volts[c.choke_terminal(m)]));
+                u64::from(over(previous.choke[c.choke_terminal(m)].swing_volts));
         }
         if !(omega.is_finite() && omega > 0.0) {
             return;

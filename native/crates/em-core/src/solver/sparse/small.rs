@@ -36,22 +36,31 @@ pub(super) async fn solve(
         for (k, &col) in block.iter().enumerate() {
             checkpoint().await;
             // On equal magnitudes, choose the last row to match sparse pivot order.
-            let pivot = block[k..].iter().copied().max_by(|&i, &j| {
-                a[i][col].abs().total_cmp(&a[j][col].abs())
-            }).expect("pivot column belongs to its block");
+            let pivot = block[k..]
+                .iter()
+                .copied()
+                .max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))
+                .expect("pivot column belongs to its block");
             let diagonal = a[pivot][col];
             if diagonal.abs() <= 64.0 * f64::EPSILON {
-                return Err(rejected("Singular or ill-conditioned system: dependent branch constraints").into());
+                return Err(rejected(
+                    "Singular or ill-conditioned system: dependent branch constraints",
+                )
+                .into());
             }
             a.swap(col, pivot);
             b.swap(col, pivot);
             let pivot_divisor = crate::solver::Divisor::new(diagonal);
             for &row in &block[k + 1..] {
                 let factor = pivot_divisor.divide(a[row][col]);
-                if factor == 0.0 { continue; }
+                if factor == 0.0 {
+                    continue;
+                }
                 for &j in &block[k + 1..] {
                     let update = -factor * a[col][j];
-                    if update == 0.0 { continue; }
+                    if update == 0.0 {
+                        continue;
+                    }
                     fill += usize::from(a[row][j] == 0.0);
                     a[row][j] += update;
                     if !a[row][j].is_finite() {

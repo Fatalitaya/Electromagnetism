@@ -1,4 +1,4 @@
-"""Exercise one or four loaded SimuRail pairs from cee-three-phase-track.js."""
+"""Exercise one or four loaded SimuRail pairs from the AutoJS track scene."""
 import argparse
 import json
 import time

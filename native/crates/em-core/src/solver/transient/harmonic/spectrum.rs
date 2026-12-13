@@ -153,7 +153,7 @@ impl Spectrum {
                 return Ok(None);
             }
         }
-        candidate.operating_point = dc::point(&c.branches, end, &c.layout, &x).await?;
+        candidate.operating_point = dc::point(&c.branches, end, &c.layout, &x).await?.into();
         candidate.energy.stored_joules = candidate
             .operating_point
             .branches

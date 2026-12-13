@@ -5,9 +5,18 @@ use em_protocol::contract::{Diagnostic, Status};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Element {
-    ControlledGain { full_scale: f64, bias: f64, span: f64 },
-    IdealTransformer { gain: f64 },
-    AntennaPair { siemens: f64, coupling: f64 },
+    ControlledGain {
+        full_scale: f64,
+        bias: f64,
+        span: f64,
+    },
+    IdealTransformer {
+        gain: f64,
+    },
+    AntennaPair {
+        siemens: f64,
+        coupling: f64,
+    },
     Broadcast(super::broadcast::Station),
     FieldAcShaft {
         k: f64,
@@ -123,7 +132,6 @@ pub enum Element {
     },
 }
 
-
 pub(crate) fn rejected(reason: &str) -> Diagnostic {
     Diagnostic {
         status: Status::Rejected,
@@ -148,24 +156,91 @@ pub(crate) struct PassiveStamp {
     pub(crate) dissipated_watts: f64,
 }
 
+pub(crate) fn meter_residual(ohms: f64, values: &[f64]) -> [f64; 5] {
+    let [input, _, current, output, return_current] =
+        [values[0], values[1], values[2], values[3], values[4]];
+    [
+        current,
+        -current - return_current,
+        input - output - ohms * current,
+        return_current,
+        current + return_current,
+    ]
+}
+
 impl Element {
-    /// Scalar constitutive and storage row for an R, L or C. Converged
+    /// Scalar constitutive and storage row for an R, L, C or diode. Converged
     /// readings use the same law without assembling a local Jacobian.
-    pub(crate) fn passive_stamp(&self, volts: f64, amps: f64) -> Option<Result<PassiveStamp, Diagnostic>> {
-        let (constraint, derivatives, charge, charge_derivatives, stored_joules, dissipated_watts) = match *self {
-            Self::Resistor { ohms } => (volts - ohms * amps, [1.0, -1.0, -ohms], 0.0,
-                [0.0; 3], 0.0, ohms * amps * amps),
-            Self::Inductor { henries } => (volts, [1.0, -1.0, 0.0], -henries * amps,
-                [0.0, 0.0, -henries], 0.5 * henries * amps * amps, 0.0),
-            Self::Capacitor { farads } => (amps, [0.0, 0.0, 1.0], -farads * volts,
-                [-farads, farads, 0.0], 0.5 * farads * volts * volts, 0.0),
-            _ => return None,
-        };
-        Some(if [constraint, charge, stored_joules, dissipated_watts].iter().all(|x| x.is_finite()) {
-            Ok(PassiveStamp { constraint, derivatives, charge, charge_derivatives, stored_joules, dissipated_watts })
-        } else {
-            Err(rejected("Non-finite constitutive evaluation"))
-        })
+    pub(crate) fn passive_stamp(
+        &self,
+        volts: f64,
+        amps: f64,
+    ) -> Option<Result<PassiveStamp, Diagnostic>> {
+        let (constraint, derivatives, charge, charge_derivatives, stored_joules, dissipated_watts) =
+            match *self {
+                Self::Diode {
+                    saturation_amperes,
+                    thermal_volts,
+                    junction_farads,
+                } => {
+                    let (excess, exponential) = super::junction_exponent(volts / thermal_volts);
+                    let conduction = saturation_amperes * excess;
+                    let conductance = saturation_amperes * exponential / thermal_volts;
+                    if !conduction.is_finite() || !conductance.is_finite() {
+                        return Some(Err(rejected("Diode exponential overflow")));
+                    }
+                    (
+                        amps - conduction,
+                        [-conductance, conductance, 1.0],
+                        -junction_farads * volts,
+                        [-junction_farads, junction_farads, 0.0],
+                        0.5 * junction_farads * volts * volts,
+                        volts * conduction,
+                    )
+                }
+                Self::Resistor { ohms } => (
+                    volts - ohms * amps,
+                    [1.0, -1.0, -ohms],
+                    0.0,
+                    [0.0; 3],
+                    0.0,
+                    ohms * amps * amps,
+                ),
+                Self::Inductor { henries } => (
+                    volts,
+                    [1.0, -1.0, 0.0],
+                    -henries * amps,
+                    [0.0, 0.0, -henries],
+                    0.5 * henries * amps * amps,
+                    0.0,
+                ),
+                Self::Capacitor { farads } => (
+                    amps,
+                    [0.0, 0.0, 1.0],
+                    -farads * volts,
+                    [-farads, farads, 0.0],
+                    0.5 * farads * volts * volts,
+                    0.0,
+                ),
+                _ => return None,
+            };
+        Some(
+            if [constraint, charge, stored_joules, dissipated_watts]
+                .iter()
+                .all(|x| x.is_finite())
+            {
+                Ok(PassiveStamp {
+                    constraint,
+                    derivatives,
+                    charge,
+                    charge_derivatives,
+                    stored_joules,
+                    dissipated_watts,
+                })
+            } else {
+                Err(rejected("Non-finite constitutive evaluation"))
+            },
+        )
     }
 
     /// Union of static, storage, and initialization derivatives. Include
@@ -194,27 +269,39 @@ impl Element {
                 3 => col >= 2,
                 _ => false,
             },
-            Self::AcShaft { .. } | Self::ShaftBoundary { .. }
-            | Self::DcVoltageSource { .. } | Self::SineVoltageSource { .. } => {
-                if row < 2 { col == 2 } else { col < 2 }
+            Self::AcShaft { .. }
+            | Self::ShaftBoundary { .. }
+            | Self::DcVoltageSource { .. }
+            | Self::SineVoltageSource { .. } => {
+                if row < 2 {
+                    col == 2
+                } else {
+                    col < 2
+                }
             }
-            Self::Resistor { .. } | Self::Inductor { .. } | Self::Capacitor { .. }
-            | Self::Diode { .. } | Self::Broadcast(_) | Self::Impulse { .. } => row == 2 || col == 2,
+            Self::Resistor { .. }
+            | Self::Inductor { .. }
+            | Self::Capacitor { .. }
+            | Self::Diode { .. }
+            | Self::Broadcast(_)
+            | Self::Impulse { .. } => row == 2 || col == 2,
             Self::Audio(_) => row == 2 || col == 2,
             Self::Arc(_) => match row {
                 0 | 1 => col == 2,
                 2 => true,
                 _ => matches!(col, 0 | 1 | 3),
             },
-            Self::Bipolar(_) | Self::Mosfet(_) | Self::Meter { .. } | Self::BatteryContact { .. } =>
-                match row {
-                    0 => col == 2,
-                    1 => matches!(col, 2 | 4),
-                    2 => col <= 3,
-                    3 => col == 4,
-                    _ if matches!(self, Self::Meter { .. }) => matches!(col, 2 | 4),
-                    _ => matches!(col, 0 | 1 | 3 | 4),
-                },
+            Self::Bipolar(_)
+            | Self::Mosfet(_)
+            | Self::Meter { .. }
+            | Self::BatteryContact { .. } => match row {
+                0 => col == 2,
+                1 => matches!(col, 2 | 4),
+                2 => col <= 3,
+                3 => col == 4,
+                _ if matches!(self, Self::Meter { .. }) => matches!(col, 2 | 4),
+                _ => matches!(col, 0 | 1 | 3 | 4),
+            },
             Self::Regulator(_) => match row {
                 0 => col == 2,
                 1 => matches!(col, 2 | 4),
@@ -223,9 +310,15 @@ impl Element {
                 4 => matches!(col, 2 | 4 | 5),
                 _ => matches!(col, 0 | 1 | 5),
             },
-            Self::FieldShaft { .. } | Self::FieldAcShaft { .. } | Self::Relay { .. }
-            | Self::Converter { .. } | Self::Mixer { .. } | Self::RadioTransmitter { .. }
-            | Self::IdealTransformer { .. } | Self::AntennaPair { .. } | Self::ControlledGain { .. } => match row {
+            Self::FieldShaft { .. }
+            | Self::FieldAcShaft { .. }
+            | Self::Relay { .. }
+            | Self::Converter { .. }
+            | Self::Mixer { .. }
+            | Self::RadioTransmitter { .. }
+            | Self::IdealTransformer { .. }
+            | Self::AntennaPair { .. }
+            | Self::ControlledGain { .. } => match row {
                 0 => col == 2,
                 1 => col >= 2 && col % 2 == 0,
                 6 => matches!(col, 4 | 6),
@@ -258,15 +351,36 @@ impl Element {
     /// Declare the allowed AC bias conditions for each device model here.
     pub fn supports_stationary_ac_bias(&self) -> bool {
         match self {
-            Self::Broadcast(_) | Self::Audio(_) | Self::Impulse { .. } | Self::SineVoltageSource { .. }
-            | Self::AcShaft { .. } | Self::FieldAcShaft { .. }
-            | Self::RadioTransmitter { .. } | Self::Mixer { .. } => false,
-            Self::ControlledGain { .. } | Self::IdealTransformer { .. } | Self::AntennaPair { .. } | Self::FieldShaft { .. } | Self::Regulator(_) | Self::Arc(_)
-            | Self::TappedWire(_) | Self::Relay { .. } | Self::Converter { .. }
-            | Self::BatteryContact { .. } | Self::ShaftBoundary { .. } | Self::Meter { .. }
-            | Self::Rectifier(_) | Self::ThermalResistor(_) | Self::Windings(_) | Self::Bipolar(_)
-            | Self::Mosfet(_) | Self::Resistor { .. } | Self::DcVoltageSource { .. }
-            | Self::Capacitor { .. } | Self::Inductor { .. } | Self::Diode { .. } => true,
+            Self::Broadcast(_)
+            | Self::Audio(_)
+            | Self::Impulse { .. }
+            | Self::SineVoltageSource { .. }
+            | Self::AcShaft { .. }
+            | Self::FieldAcShaft { .. }
+            | Self::RadioTransmitter { .. }
+            | Self::Mixer { .. } => false,
+            Self::ControlledGain { .. }
+            | Self::IdealTransformer { .. }
+            | Self::AntennaPair { .. }
+            | Self::FieldShaft { .. }
+            | Self::Regulator(_)
+            | Self::Arc(_)
+            | Self::TappedWire(_)
+            | Self::Relay { .. }
+            | Self::Converter { .. }
+            | Self::BatteryContact { .. }
+            | Self::ShaftBoundary { .. }
+            | Self::Meter { .. }
+            | Self::Rectifier(_)
+            | Self::ThermalResistor(_)
+            | Self::Windings(_)
+            | Self::Bipolar(_)
+            | Self::Mosfet(_)
+            | Self::Resistor { .. }
+            | Self::DcVoltageSource { .. }
+            | Self::Capacitor { .. }
+            | Self::Inductor { .. }
+            | Self::Diode { .. } => true,
         }
     }
 
@@ -277,8 +391,12 @@ impl Element {
         let mut units = vec![Ampere; self.unknown_count()];
         units[0] = Volt;
         units[1] = Volt;
-        for port in 2..self.port_count() { units[2 * port - 1] = Volt; }
-        if let Some(state) = self.internal_state() { units[state.row] = state.unit; }
+        for port in 2..self.port_count() {
+            units[2 * port - 1] = Volt;
+        }
+        if let Some(state) = self.internal_state() {
+            units[state.row] = state.unit;
+        }
         units
     }
 
@@ -303,7 +421,8 @@ impl Element {
     }
 
     pub(crate) fn negative_internal_state(&self, values: &[f64]) -> Option<InternalState> {
-        self.internal_state().filter(|state| values[state.row] < 0.0)
+        self.internal_state()
+            .filter(|state| values[state.row] < 0.0)
     }
 
     pub fn thermal_node(&self) -> Option<(super::thermal::ThermalResistor, usize)> {
@@ -339,7 +458,7 @@ impl Element {
             Self::FieldAcShaft {
                 omega, pole_pairs, ..
             } => Some((omega * pole_pairs / std::f64::consts::TAU, 0.0)),
-            Self::Broadcast(ref station) => station.frequency().map(|hz| (hz,0.0)),
+            Self::Broadcast(ref station) => station.frequency().map(|hz| (hz, 0.0)),
             Self::RadioTransmitter { hertz, phase, .. } => Some((hertz, phase)),
             Self::Mixer { hertz, phase, .. } => Some((hertz, phase)),
             Self::SineVoltageSource { hertz, phase, .. } => Some((hertz, phase)),
@@ -351,7 +470,9 @@ impl Element {
     }
     pub fn source_voltage(&self, clock: f64) -> Option<f64> {
         match *self {
-            Self::SineVoltageSource { offset, peak, .. } => Some(offset + peak * super::catalog::sin_cos(clock).0),
+            Self::SineVoltageSource { offset, peak, .. } => {
+                Some(offset + peak * super::catalog::sin_cos(clock).0)
+            }
             Self::AcShaft {
                 k, omega, phase, ..
             } => Some(k * omega * super::catalog::sin_cos(clock + phase).0),
@@ -373,21 +494,36 @@ impl Element {
             if t < 0.0 || t > duration {
                 return Some(0.0);
             }
-            let normalization = super::catalog::coefficients!([rise, fall], {
-                let maximum = rise * fall / (fall - rise) * (fall / rise).ln();
-                (-maximum / fall).exp() - (-maximum / rise).exp()
-            }, 2, f64);
+            let normalization = super::catalog::coefficients!(
+                [rise, fall],
+                {
+                    let maximum = rise * fall / (fall - rise) * (fall / rise).ln();
+                    (-maximum / fall).exp() - (-maximum / rise).exp()
+                },
+                2,
+                f64
+            );
             Some(
                 peak * ((-t / fall).exp() - (-t / rise).exp()) / normalization
-                    + continuing * super::catalog::sin_cos(std::f64::consts::PI * t / duration).0.powi(2),
+                    + continuing
+                        * super::catalog::sin_cos(std::f64::consts::PI * t / duration)
+                            .0
+                            .powi(2),
             )
         } else {
             None
         }
     }
     pub fn port_count(&self) -> usize {
-        if matches!(self, Self::ControlledGain { .. }) { return 6; }
-        if matches!(self, Self::IdealTransformer { .. } | Self::AntennaPair { .. }) { return 4; }
+        if matches!(self, Self::ControlledGain { .. }) {
+            return 6;
+        }
+        if matches!(
+            self,
+            Self::IdealTransformer { .. } | Self::AntennaPair { .. }
+        ) {
+            return 4;
+        }
         if matches!(self, Self::FieldAcShaft { .. }) {
             return 4;
         }
@@ -419,8 +555,15 @@ impl Element {
         }
     }
     pub fn electrical_edges(&self) -> Vec<(usize, usize)> {
-        if matches!(self, Self::ControlledGain { .. }) { return vec![(0,1),(2,3),(4,5)]; }
-        if matches!(self, Self::IdealTransformer { .. } | Self::AntennaPair { .. }) { return vec![(0,1),(2,3)]; }
+        if matches!(self, Self::ControlledGain { .. }) {
+            return vec![(0, 1), (2, 3), (4, 5)];
+        }
+        if matches!(
+            self,
+            Self::IdealTransformer { .. } | Self::AntennaPair { .. }
+        ) {
+            return vec![(0, 1), (2, 3)];
+        }
         if matches!(self, Self::FieldAcShaft { .. }) {
             return vec![(0, 1), (2, 3)];
         }
@@ -493,9 +636,23 @@ impl Element {
                 phase,
             }
             .validate(),
-            Self::ControlledGain { full_scale, bias, span } if full_scale.is_finite() && full_scale > 0.0 && bias.is_finite() && span.is_finite() => Ok(()),
+            Self::ControlledGain {
+                full_scale,
+                bias,
+                span,
+            } if full_scale.is_finite()
+                && full_scale > 0.0
+                && bias.is_finite()
+                && span.is_finite() =>
+            {
+                Ok(())
+            }
             Self::IdealTransformer { gain } if gain.is_finite() && gain >= 0.0 => Ok(()),
-            Self::AntennaPair { siemens, coupling } if siemens.is_finite() && siemens > 0.0 && coupling.abs() < 1.0 => Ok(()),
+            Self::AntennaPair { siemens, coupling }
+                if siemens.is_finite() && siemens > 0.0 && coupling.abs() < 1.0 =>
+            {
+                Ok(())
+            }
             Self::Broadcast(ref station) => station.validate(),
             Self::RadioTransmitter {
                 hertz,
@@ -663,7 +820,11 @@ impl Element {
     pub fn is_nonlinear(&self) -> bool {
         if matches!(
             self,
-            Self::ControlledGain { .. } | Self::Rectifier(_) | Self::TappedWire(_) | Self::Arc(_) | Self::Regulator(_)
+            Self::ControlledGain { .. }
+                | Self::Rectifier(_)
+                | Self::TappedWire(_)
+                | Self::Arc(_)
+                | Self::Regulator(_)
         ) {
             return true;
         }
@@ -693,7 +854,11 @@ impl Element {
     pub fn constraint_is_current(&self) -> bool {
         matches!(
             self,
-            Self::Capacitor { .. } | Self::Diode { .. } | Self::Rectifier(_) | Self::Arc(_) | Self::Impulse { .. }
+            Self::Capacitor { .. }
+                | Self::Diode { .. }
+                | Self::Rectifier(_)
+                | Self::Arc(_)
+                | Self::Impulse { .. }
         )
     }
 
@@ -706,7 +871,6 @@ impl Element {
             _ => None,
         }
     }
-
 }
 
 impl DeviceModel for Element {
@@ -724,11 +888,18 @@ impl DeviceModel for Element {
         {
             return Err(rejected("Invalid local values or physical time"));
         }
-        if let Self::ControlledGain { full_scale, bias, span } = *self {
-            return Ok(super::radio_ports::controlled_gain(values, full_scale, bias, span));
+        if let Self::ControlledGain {
+            full_scale,
+            bias,
+            span,
+        } = *self
+        {
+            return Ok(
+                super::radio_ports::controlled_gain(values, full_scale, bias, span).finish(),
+            );
         }
         if let Self::AntennaPair { siemens, coupling } = *self {
-            return Ok(super::radio_ports::antenna_pair(values, siemens, coupling));
+            return Ok(super::radio_ports::antenna_pair(values, siemens, coupling).finish());
         }
         if let Self::Rectifier(model) = self {
             return model.evaluate(values);
@@ -804,37 +975,19 @@ impl DeviceModel for Element {
         }
         let turns_gain = match *self {
             Self::IdealTransformer { gain } => Some(gain),
-            Self::Mixer { hertz, phase, ratio } =>
-                Some(ratio * super::catalog::sin_cos(std::f64::consts::TAU * hertz * time_seconds + phase).1),
+            Self::Mixer {
+                hertz,
+                phase,
+                ratio,
+            } => Some(
+                ratio
+                    * super::catalog::sin_cos(std::f64::consts::TAU * hertz * time_seconds + phase)
+                        .1,
+            ),
             _ => None,
         };
         if let Some(gain) = turns_gain {
-            let mut jac = super::catalog::four_terminal_jacobian();
-            jac[14] = -gain;
-            jac[15] = gain;
-            jac[17] = 1.0;
-            jac[19] = -1.0;
-            jac[30] = 1.0;
-            jac[32] = gain;
-            let mut units = vec![ResidualUnit::Ampere; 7];
-            units[2] = ResidualUnit::Volt;
-            return Ok(Evaluation {
-                residual_units: units,
-                residual: vec![
-                    values[2],
-                    -values[2] - values[4] - values[6],
-                    values[3] - values[5] - gain * (values[0] - values[1]),
-                    values[4],
-                    values[2] + gain * values[4],
-                    values[6],
-                    values[4] + values[6],
-                ],
-                residual_jacobian: jac,
-                charge: vec![0.0; 7],
-                charge_jacobian: super::zero_jacobian(49),
-                stored_joules: 0.0,
-                dissipated_watts: 0.0,
-            });
+            return Ok(super::radio_ports::turns(values, gain).finish());
         }
         if let Self::Windings(model) = self {
             return model.evaluate(values);
@@ -898,8 +1051,16 @@ impl DeviceModel for Element {
             let output = values[0] - values[1];
             let current = values[2];
             let (low_gain, inverse_efficiency) = super::catalog::coefficients!(
-                [output_volts, knee_volts, efficiency], (output_volts / knee_volts, 1.0 / efficiency), 3, (f64, f64));
-            let ratio = if input > knee_volts { output_volts / input } else { low_gain };
+                [output_volts, knee_volts, efficiency],
+                (output_volts / knee_volts, 1.0 / efficiency),
+                3,
+                (f64, f64)
+            );
+            let ratio = if input > knee_volts {
+                output_volts / input
+            } else {
+                low_gain
+            };
             let derivative = if input > knee_volts {
                 -ratio / input
             } else {
@@ -948,8 +1109,12 @@ impl DeviceModel for Element {
         {
             let u = values[0] - values[1];
             let cell = values[1] - values[3];
-            let slope_magnitude = super::catalog::coefficients!([ohms, taper_volts],
-                (1.0 / taper_volts) / ohms, 2, f64);
+            let slope_magnitude = super::catalog::coefficients!(
+                [ohms, taper_volts],
+                (1.0 / taper_volts) / ohms,
+                2,
+                f64
+            );
             let (fraction, slope) = if u >= 0.0 {
                 ((full_volts - cell) / taper_volts, -slope_magnitude)
             } else {
@@ -988,8 +1153,7 @@ impl DeviceModel for Element {
             });
         }
         if let Self::Meter { ohms } = *self {
-            let [input, _reference, current, output, return_current] =
-                [values[0], values[1], values[2], values[3], values[4]];
+            let current = values[2];
             let mut jac = super::zero_jacobian(25);
             jac[2] = 1.0;
             jac[7] = -1.0;
@@ -1001,13 +1165,7 @@ impl DeviceModel for Element {
             jac[22] = 1.0;
             jac[24] = 1.0;
             return Ok(Evaluation {
-                residual: vec![
-                    current,
-                    -current - return_current,
-                    input - output - ohms * current,
-                    return_current,
-                    current + return_current,
-                ],
+                residual: meter_residual(ohms, values).to_vec(),
                 charge: vec![0.0; 5],
                 residual_jacobian: jac,
                 charge_jacobian: super::zero_jacobian(25),
@@ -1024,7 +1182,9 @@ impl DeviceModel for Element {
         }
         let [va, vb, current] = [values[0], values[1], values[2]];
         let voltage = va - vb;
-        let mut charge = vec![0.0; 3];
+        let (mut residual, mut charge, mut residual_units) = super::local_rows();
+        charge.resize(3, 0.0);
+        charge.fill(0.0);
         let mut charge_jacobian = super::zero_jacobian(9);
         let (constraint, derivatives, stored_joules, dissipated_watts) = match *self {
             Self::Impulse { ohms, .. } => (
@@ -1064,13 +1224,20 @@ impl DeviceModel for Element {
             | Self::RadioTransmitter { .. }
             | Self::FieldShaft { .. }
             | Self::FieldAcShaft { .. }
-            | Self::ControlledGain { .. } | Self::IdealTransformer { .. } | Self::AntennaPair { .. }
+            | Self::ControlledGain { .. }
+            | Self::IdealTransformer { .. }
+            | Self::AntennaPair { .. }
             | Self::Meter { .. } => {
                 unreachable!("multiport evaluation handled above")
             }
             Self::Broadcast(ref station) => {
                 let ohms = station.resistance();
-                (voltage - ohms * current, [1.0,-1.0,-ohms], 0.0, ohms * current * current)
+                (
+                    voltage - ohms * current,
+                    [1.0, -1.0, -ohms],
+                    0.0,
+                    ohms * current * current,
+                )
             }
             Self::ShaftBoundary {
                 newton_metres_per_ampere: k,
@@ -1101,36 +1268,35 @@ impl DeviceModel for Element {
                     0.0,
                 )
             }
-            Self::Diode {
-                saturation_amperes,
-                thermal_volts,
-                junction_farads,
-            } => {
-                let scaled = voltage / thermal_volts;
-                let (excess, exponential) = super::junction_exponent(scaled);
-                let conduction = saturation_amperes * excess;
-                let conductance = saturation_amperes * exponential / thermal_volts;
-                if !conduction.is_finite() || !conductance.is_finite() {
-                    return Err(rejected("Diode exponential overflow"));
-                }
-                charge[2] = -junction_farads * voltage;
-                charge_jacobian[6] = -junction_farads;
-                charge_jacobian[7] = junction_farads;
-                (
-                    current - conduction,
-                    [-conductance, conductance, 1.0],
-                    0.5 * junction_farads * voltage * voltage,
-                    voltage * conduction,
-                )
-            }
-            Self::Resistor { .. } | Self::Capacitor { .. } | Self::Inductor { .. } => {
-                let stamp = self.passive_stamp(voltage, current).expect("linear passive element")?;
+            Self::Diode { .. }
+            | Self::Resistor { .. }
+            | Self::Capacitor { .. }
+            | Self::Inductor { .. } => {
+                let stamp = self
+                    .passive_stamp(voltage, current)
+                    .expect("scalar passive element")?;
                 charge[2] = stamp.charge;
                 charge_jacobian[6..9].copy_from_slice(&stamp.charge_derivatives);
-                (stamp.constraint, stamp.derivatives, stamp.stored_joules, stamp.dissipated_watts)
+                (
+                    stamp.constraint,
+                    stamp.derivatives,
+                    stamp.stored_joules,
+                    stamp.dissipated_watts,
+                )
             }
         };
-        let residual = vec![current, -current, constraint];
+        residual.clear();
+        residual.extend([current, -current, constraint]);
+        residual_units.clear();
+        residual_units.extend([
+            ResidualUnit::Ampere,
+            ResidualUnit::Ampere,
+            if self.constraint_is_current() {
+                ResidualUnit::Ampere
+            } else {
+                ResidualUnit::Volt
+            },
+        ]);
         if residual.iter().chain(&charge).any(|v| !v.is_finite())
             || !dissipated_watts.is_finite()
             || !stored_joules.is_finite()
@@ -1138,15 +1304,7 @@ impl DeviceModel for Element {
             return Err(rejected("Non-finite constitutive evaluation"));
         }
         Ok(Evaluation {
-            residual_units: vec![
-                ResidualUnit::Ampere,
-                ResidualUnit::Ampere,
-                if self.constraint_is_current() {
-                    ResidualUnit::Ampere
-                } else {
-                    ResidualUnit::Volt
-                },
-            ],
+            residual_units,
             charge,
             residual,
             charge_jacobian,

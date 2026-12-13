@@ -7,7 +7,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 
 
-/** Java retains configuration and world bindings. The native session advances coil thermal state. */
+/** Coil ratings and block entity readings use °C. Native temperatures arrive in kelvin. */
 public class HeatingCoilDevice extends NativeElectricalDevice {
     public static final float AMBIENT_TEMPERATURE = 22f;
     public static final float RATED_TEMPERATURE = 600f;

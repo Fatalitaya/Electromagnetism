@@ -1,9 +1,6 @@
 package com.electromagnetism.content.lighting.bulb;
 
-/**
- * Bulb items provide the ratings and thermal parameters used to construct the fixture's circuit
- * model.
- */
+/** Bulb ratings and display properties shared by fixtures and factory lights. */
 public interface ILightBulb {
     int LIGHT_LEVEL_LOW_POWER = 10;
     int LIGHT_LEVEL_FULL_POWER = 15;
@@ -13,7 +10,7 @@ public interface ILightBulb {
      * display capabilities.
      *
      * @param dissipationFactor rated power divided by rated temperature rise, in W/K
-     * @param thermalMass filament thermal inertia parameter
+     * @param thermalMass item metadata only. Native heat capacity scales with rated power
      * @param overheatTemperature overheat threshold, in °C
      * @param minResistance cold resistance, in Ω
      * @param maxResistance resistance at the rated operating point, in Ω

@@ -63,7 +63,13 @@ impl Arc {
         let theta = x[3];
         let (contact, span) = super::catalog::coefficients!(
             [self.contact_ohms, self.hot_siemens, self.leakage_siemens],
-            (1.0 / self.contact_ohms, self.hot_siemens - self.leakage_siemens), 3, (f64, f64));
+            (
+                1.0 / self.contact_ohms,
+                self.hot_siemens - self.leakage_siemens
+            ),
+            3,
+            (f64, f64)
+        );
         // Blend smoothly from 90% to 110% of the ignition criterion, reaching half the conductance
         // change at the midpoint. A cold gap retains its specified leakage.
         let activation = ((self.ignition_criterion(u, theta) - 0.9) / 0.2).clamp(0.0, 1.0);

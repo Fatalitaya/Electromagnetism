@@ -155,29 +155,55 @@ impl Response {
     ) -> Option<AcceptedState> {
         let before = &circuit.accepted;
         let duration = end - before.time_seconds;
-        if !duration.is_finite() || duration <= 0.0 || !before.sampler.channels.is_empty()
-            || before.measurements.branches.iter().any(|m| m.pilot_quadrature.is_some()) {
+        if !duration.is_finite()
+            || duration <= 0.0
+            || !before.sampler.channels.is_empty()
+            || before
+                .measurements
+                .branches
+                .iter()
+                .any(|m| m.pilot_quadrature.is_some())
+        {
             return None;
         }
         // Each span has at most 64 extrema of either modal signal. Carry
         // the candidate's complete window moments and ledger across spans.
         // The enclosing circuit publishes only the completed trajectory.
         let spans = match self.modes {
-            Modes::Oscillatory { omega, .. } => (omega * duration / (31.0 * std::f64::consts::TAU)).ceil(),
+            Modes::Oscillatory { omega, .. } => {
+                (omega * duration / (31.0 * std::f64::consts::TAU)).ceil()
+            }
             Modes::Real { .. } => 1.0,
         };
-        if !(1.0..=4096.0).contains(&spans) { return None; }
+        if !(1.0..=4096.0).contains(&spans) {
+            return None;
+        }
         let mut state = None;
         for i in 1..=spans as usize {
             checkpoint().await;
-            let right = if i == spans as usize { end } else { before.time_seconds + duration * (i as f64 / spans) };
-            state = Some(self.advance_span(circuit, state.as_ref().unwrap_or(before), right, accuracy).await?);
+            let right = if i == spans as usize {
+                end
+            } else {
+                before.time_seconds + duration * (i as f64 / spans)
+            };
+            state = Some(
+                self.advance_span(circuit, state.as_ref().unwrap_or(before), right, accuracy)
+                    .await?,
+            );
         }
-        state.filter(|last| (last.energy.balance_residual_joules() - before.energy.balance_residual_joules()).abs() <= accuracy.energy)
+        state.filter(|last| {
+            (last.energy.balance_residual_joules() - before.energy.balance_residual_joules()).abs()
+                <= accuracy.energy
+        })
     }
 
-    async fn advance_span(&self, circuit: &TransientCircuit, before: &AcceptedState, end: f64,
-        accuracy: Accuracy) -> Option<AcceptedState> {
+    async fn advance_span(
+        &self,
+        circuit: &TransientCircuit,
+        before: &AcceptedState,
+        end: f64,
+        accuracy: Accuracy,
+    ) -> Option<AcceptedState> {
         let seconds = end - before.time_seconds;
         if !seconds.is_finite() || seconds <= 0.0 || !before.sampler.channels.is_empty() {
             return None;
@@ -227,7 +253,7 @@ impl Response {
             })
         };
         let mut state = before.clone();
-        let point = &mut state.operating_point;
+        let point = std::sync::Arc::make_mut(&mut state.operating_point);
         for (&port, &r) in &circuit.layout.rows {
             let signal = wave(r);
             if !signal.consistent(self.modes, point.voltages[&port]) {
@@ -283,7 +309,8 @@ impl Response {
             m.peak_current = m.peak_current.max(p.current.abs()).max(final_current.abs());
             let mut points = v_peak;
             if let Modes::Oscillatory { omega, .. } = self.modes
-                && (voltage.0[1] != 0.0 || voltage.0[2] != 0.0) {
+                && (voltage.0[1] != 0.0 || voltage.0[2] != 0.0)
+            {
                 let slices = (omega * seconds * 32.0 / std::f64::consts::TAU).ceil() as usize;
                 points.extend((1..slices).map(|j| seconds * j as f64 / slices as f64));
                 points.sort_by(f64::total_cmp);
@@ -397,14 +424,22 @@ impl Wave {
 
     fn zeroes(self, modes: Modes, end: f64, extrema: &[f64], cuts: &mut Vec<f64>) {
         let [offset, cosine, sine] = self.0;
-        if cosine == 0.0 && sine == 0.0 { return; }
+        if cosine == 0.0 && sine == 0.0 {
+            return;
+        }
         // A decaying sinusoid with zero offset has the same roots as its
         // undamped carrier. Each advance_span covers at most 32 cycles.
-        if offset == 0.0 && let Modes::Oscillatory { omega, .. } = modes {
+        if offset == 0.0
+            && let Modes::Oscillatory { omega, .. } = modes
+        {
             let pi = std::f64::consts::PI;
             let phase = (-cosine).atan2(sine).rem_euclid(pi);
-            cuts.extend((0..=65).map(|j| (phase + f64::from(j) * pi) / omega)
-                .take_while(|t| *t < end).filter(|t| *t > 0.0));
+            cuts.extend(
+                (0..=65)
+                    .map(|j| (phase + f64::from(j) * pi) / omega)
+                    .take_while(|t| *t < end)
+                    .filter(|t| *t > 0.0),
+            );
             return;
         }
         let mut lo = 0.0;
@@ -532,16 +567,30 @@ mod tests {
     // Discharge a 1 F capacitor through a series resistor and 1 H inductor.
     fn discharge(resistance_ohms: f64) -> TransientCircuit {
         let port = |n| PortId {
-            device: DeviceId { instance: Id([0, n]), generation: 0 },
+            device: DeviceId {
+                instance: Id([0, n]),
+                generation: 0,
+            },
             terminal: 0,
         };
         let branch = |n, a, b, element| DcBranch {
-            id: Id([1, n]), positive: port(a), negative: port(b), additional_ports: vec![], element,
+            id: Id([1, n]),
+            positive: port(a),
+            negative: port(b),
+            additional_ports: vec![],
+            element,
         };
         let branches = vec![
             branch(0, 1, 0, Element::Capacitor { farads: 1.0 }),
             branch(1, 1, 2, Element::Inductor { henries: 1.0 }),
-            branch(2, 2, 0, Element::Resistor { ohms: resistance_ohms }),
+            branch(
+                2,
+                2,
+                0,
+                Element::Resistor {
+                    ohms: resistance_ohms,
+                },
+            ),
         ];
         let initial = InitialConditions::from([
             (branches[0].id, InitialStorage::ChargeCoulombs(1.0)),
@@ -558,16 +607,25 @@ mod tests {
         let omega = 3.0_f64.sqrt() / 2.0;
         let (sin, cos) = (omega * t).sin_cos();
         let accuracy = Accuracy {
-            relative: 1e-3, voltage: 1e-6, current: 1e-9,
-            charge: 1e-15, flux: 1e-12, energy: 1e-9, minimum_step: 1e-12,
+            relative: 1e-3,
+            voltage: 1e-6,
+            current: 1e-9,
+            charge: 1e-15,
+            flux: 1e-12,
+            energy: 1e-9,
+            minimum_step: 1e-12,
         };
         for (ohms, volts, amps) in [
             (2.5, (4.0 * slow - fast) / 3.0, 2.0 * (slow - fast) / 3.0),
             (1.0, slow * (cos + sin / (2.0 * omega)), slow * sin / omega),
         ] {
             let circuit = discharge(ohms);
-            let response = complete(Response::compile(&circuit.branches, &circuit.layout)).unwrap().unwrap();
-            let state = complete(async { Ok(response.advance(&circuit, t, accuracy).await) }).unwrap().unwrap();
+            let response = complete(Response::compile(&circuit.branches, &circuit.layout))
+                .unwrap()
+                .unwrap();
+            let state = complete(async { Ok(response.advance(&circuit, t, accuracy).await) })
+                .unwrap()
+                .unwrap();
             assert!((state.operating_point.branches[0].voltage - volts).abs() < 1e-11);
             assert!((state.operating_point.branches[1].current - amps).abs() < 1e-11);
             let heat_joules = 0.5 * (1.0 - volts * volts - amps * amps);
@@ -578,6 +636,10 @@ mod tests {
     #[test]
     fn repeated_pole_falls_back_to_transient_solver() {
         let circuit = discharge(2.0);
-        assert!(complete(Response::compile(&circuit.branches, &circuit.layout)).unwrap().is_none());
+        assert!(
+            complete(Response::compile(&circuit.branches, &circuit.layout))
+                .unwrap()
+                .is_none()
+        );
     }
 }

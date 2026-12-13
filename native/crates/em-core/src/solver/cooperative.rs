@@ -89,17 +89,21 @@ pub fn with_helper<T>(available: bool, work: impl FnOnce() -> T) -> T {
     work()
 }
 
-pub(super) async fn trajectories<A: Send, B>(
+// Keep both large verification trajectories out of the enclosing trial future.
+// Build them only when this step actually needs independent verification.
+pub(super) fn trajectories<A: Send, B>(
     heavy: bool,
     full: impl Future<Output = Result<A, super::SolveError>> + Send,
     halves: impl Future<Output = Result<B, super::SolveError>>,
-) -> Result<(A, B), super::SolveError> {
-    let full = super::progress::timed_trajectory(0, full);
-    let halves = super::progress::timed_trajectory(1, halves);
-    if !heavy || !helper_available() {
-        return Ok((full.await?, halves.await?));
+) -> impl Future<Output = Result<(A, B), super::SolveError>> {
+    let full = Box::pin(super::progress::timed_trajectory(0, full));
+    let halves = Box::pin(super::progress::timed_trajectory(1, halves));
+    async move {
+        if !heavy || !helper_available() {
+            return Ok((full.await?, halves.await?));
+        }
+        poll_pair(full, halves).await
     }
-    poll_pair(full, halves).await
 }
 
 pub(super) fn helper_available() -> bool {
@@ -142,7 +146,9 @@ pub(super) async fn poll_pair<A: Send, B>(
                                 }));
                             });
                             // The worker holds this permit until the scope joins.
-                            if let Poll::Ready(result) = with_helper(false, || second.as_mut().poll(cx)) {
+                            if let Poll::Ready(result) =
+                                with_helper(false, || second.as_mut().poll(cx))
+                            {
                                 second_result = Some(result);
                             }
                         })

@@ -13,7 +13,7 @@ pub(super) const BITSET_MAX_ROWS: usize = 4 * u128::BITS as usize;
 /// floating-point update order.
 enum ColumnRows {
     Small(Vec<u128>),
-    Medium(Vec<[u128; 4]>),
+    Medium { words: usize, bits: Vec<u128> },
     Large(Vec<BTreeSet<usize>>),
 }
 
@@ -21,8 +21,14 @@ impl ColumnRows {
     fn new(rows: usize) -> Self {
         if rows <= u128::BITS as usize {
             Self::Small(vec![0; rows])
-        } else if rows <= BITSET_MAX_ROWS {
-            Self::Medium(vec![[0; 4]; rows])
+        } else if rows <= 2048 {
+            // At most 512 KiB. Size the column bitmap independently of
+            // the solver choice so coupled winding stages can also use it.
+            let words = rows.div_ceil(128);
+            Self::Medium {
+                words,
+                bits: vec![0; rows * words],
+            }
         } else {
             Self::Large(vec![BTreeSet::new(); rows])
         }
@@ -31,23 +37,31 @@ impl ColumnRows {
     fn insert(&mut self, column: usize, row: usize) {
         match self {
             Self::Small(columns) => columns[column] |= 1_u128 << row,
-            Self::Medium(columns) => columns[column][row / 128] |= 1_u128 << (row % 128),
-            Self::Large(columns) => { columns[column].insert(row); }
+            Self::Medium { words, bits } => {
+                bits[column * *words + row / 128] |= 1_u128 << (row % 128)
+            }
+            Self::Large(columns) => {
+                columns[column].insert(row);
+            }
         }
     }
 
     fn remove(&mut self, column: usize, row: usize) {
         match self {
             Self::Small(columns) => columns[column] &= !(1_u128 << row),
-            Self::Medium(columns) => columns[column][row / 128] &= !(1_u128 << (row % 128)),
-            Self::Large(columns) => { columns[column].remove(&row); }
+            Self::Medium { words, bits } => {
+                bits[column * *words + row / 128] &= !(1_u128 << (row % 128))
+            }
+            Self::Large(columns) => {
+                columns[column].remove(&row);
+            }
         }
     }
 
     fn clear(&mut self, column: usize) {
         match self {
             Self::Small(columns) => columns[column] = 0,
-            Self::Medium(columns) => columns[column] = [0; 4],
+            Self::Medium { words, bits } => bits[column * *words..(column + 1) * *words].fill(0),
             Self::Large(columns) => columns[column].clear(),
         }
     }
@@ -59,9 +73,10 @@ impl ColumnRows {
                 let bits = columns[column] & u128::MAX.checked_shl(start as u32).unwrap_or(0);
                 Self::append_bits(bits, 0, rows);
             }
-            Self::Medium(columns) => {
+            Self::Medium { words, bits } => {
                 let mut mask = u128::MAX << (start % 128);
-                for (word, &bits) in columns[column].iter().enumerate().skip(start / 128) {
+                let column = &bits[column * *words..(column + 1) * *words];
+                for (word, &bits) in column.iter().enumerate().skip(start / 128) {
                     Self::append_bits(bits & mask, word * 128, rows);
                     mask = u128::MAX;
                 }
@@ -82,19 +97,84 @@ impl ColumnRows {
 #[derive(Clone, Default, Debug, PartialEq)]
 struct Row(Vec<(usize, f64)>);
 impl Row {
-    fn get(&self, col: &usize) -> Option<&f64> { self.0.binary_search_by_key(col, |e| e.0).ok().map(|i| &self.0[i].1) }
-    fn remove(&mut self, col: &usize) -> Option<f64> { self.0.binary_search_by_key(col, |e| e.0).ok().map(|i| self.0.remove(i).1) }
-    fn iter(&self) -> impl Iterator<Item = (&usize, &f64)> { self.0.iter().map(|(c,v)| (c,v)) }
-    fn keys(&self) -> impl Iterator<Item = &usize> { self.0.iter().map(|(c,_)| c) }
-    fn values(&self) -> impl Iterator<Item = &f64> { self.0.iter().map(|(_,v)| v) }
+    // Walk both sorted patterns once in the common case. Visit deleted
+    // entries last to preserve accumulation order and sparse fill limits.
+    fn differences<'a>(&'a self, base: &'a Self) -> impl Iterator<Item = (usize, f64)> + 'a {
+        let mut previous = base.0.as_slice();
+        let mut matched = 0;
+        let mut current = self.0.iter();
+        let mut removed = base.0.iter();
+        std::iter::from_fn(move || {
+            for &(col, value) in current.by_ref() {
+                while previous.first().is_some_and(|entry| entry.0 < col) {
+                    previous = &previous[1..];
+                }
+                if let Some(&(j, old)) = previous.first()
+                    && j == col
+                {
+                    previous = &previous[1..];
+                    matched += 1;
+                    if value != old {
+                        return Some((col, value - old));
+                    }
+                } else {
+                    return Some((col, value));
+                }
+            }
+            if matched < base.0.len() {
+                for &(col, value) in removed.by_ref() {
+                    if self.get(&col).is_none() {
+                        matched += 1;
+                        return Some((col, -value));
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    fn upper(&self, row: usize) -> (f64, &[(usize, f64)]) {
+        let entries = &self.0;
+        let pivot = if entries[0].0 == row {
+            0
+        } else {
+            entries.partition_point(|&(col, _)| col < row)
+        };
+        debug_assert_eq!(entries[pivot].0, row);
+        (entries[pivot].1, &entries[pivot + 1..])
+    }
+
+    fn get(&self, col: &usize) -> Option<&f64> {
+        self.0
+            .binary_search_by_key(col, |e| e.0)
+            .ok()
+            .map(|i| &self.0[i].1)
+    }
+    fn remove(&mut self, col: &usize) -> Option<f64> {
+        self.0
+            .binary_search_by_key(col, |e| e.0)
+            .ok()
+            .map(|i| self.0.remove(i).1)
+    }
+    fn iter(&self) -> impl Iterator<Item = (&usize, &f64)> {
+        self.0.iter().map(|(c, v)| (c, v))
+    }
+    fn keys(&self) -> impl Iterator<Item = &usize> {
+        self.0.iter().map(|(c, _)| c)
+    }
+    fn values(&self) -> impl Iterator<Item = &f64> {
+        self.0.iter().map(|(_, v)| v)
+    }
     fn range(&self, range: std::ops::RangeFrom<usize>) -> impl Iterator<Item = (&usize, &f64)> {
-        let start = self.0.partition_point(|(c,_)| *c < range.start);
-        self.0[start..].iter().map(|(c,v)| (c,v))
+        let start = self.0.partition_point(|(c, _)| *c < range.start);
+        self.0[start..].iter().map(|(c, v)| (c, v))
     }
 }
 impl std::ops::Index<&usize> for Row {
     type Output = f64;
-    fn index(&self, col: &usize) -> &f64 { self.get(col).expect("existing pivot") }
+    fn index(&self, col: &usize) -> &f64 {
+        self.get(col).expect("existing pivot")
+    }
 }
 
 // Retain row operations to solve further right-hand sides against the same coefficient matrix.
@@ -106,7 +186,11 @@ struct Elimination {
 
 enum RowOperation {
     Swap(usize, usize),
-    Subtract { row: usize, pivot: usize, factor: f64 },
+    Subtract {
+        row: usize,
+        pivot: usize,
+        factor: f64,
+    },
 }
 
 struct Factors {
@@ -121,40 +205,55 @@ impl Factors {
         let mut bound = vec![0.0; old.rows.len()];
         let mut changed = vec![false; old.rows.len()];
         for (row, (previous, current)) in old.rows.iter().zip(&new.rows).enumerate() {
-            if row % 64 == 0 { super::cooperative::checkpoint().await; }
-            if previous == current { continue; }
-            for &(column, value) in &previous.0 {
-                let difference = (value - current.get(&column).copied().unwrap_or(0.0)).abs();
-                if difference != 0.0 {
-                    changed[column] = true;
-                    bound[row] += difference;
-                }
+            if row % 64 == 0 {
+                super::cooperative::checkpoint().await;
             }
-            for &(column, value) in &current.0 {
-                if previous.get(&column).is_none() {
-                    changed[column] = true;
-                    bound[row] += value.abs();
-                }
+            for (column, difference) in previous.differences(current) {
+                changed[column] = true;
+                bound[row] += difference.abs();
             }
             bound[row] = self.elimination.scales[row].divide(bound[row]);
         }
         // Propagate row-sum bounds through the equilibrated pivot permutation
         // and triangular solves without relying on cancellation.
         for (i, op) in self.elimination.operations.iter().enumerate() {
-            if i % 128 == 0 { super::cooperative::checkpoint().await; }
+            if i % 128 == 0 {
+                super::cooperative::checkpoint().await;
+            }
             match *op {
                 RowOperation::Swap(i, j) => bound.swap(i, j),
-                RowOperation::Subtract { row, pivot, factor } => bound[row] += factor.abs() * bound[pivot],
+                RowOperation::Subtract { row, pivot, factor } => {
+                    bound[row] += factor.abs() * bound[pivot]
+                }
             }
         }
         for (i, row) in self.upper.rows.iter().enumerate().rev() {
-            if i % 64 == 0 { super::cooperative::checkpoint().await; }
-            let tail: f64 = row.range(i + 1..).map(|(&j, &a)| a.abs() * bound[j]).sum();
-            bound[i] = (bound[i] + tail) / row[&i].abs();
+            if i % 64 == 0 {
+                super::cooperative::checkpoint().await;
+            }
+            let (diagonal, entries) = row.upper(i);
+            let tail: f64 = entries.iter().map(|&(j, a)| a.abs() * bound[j]).sum();
+            bound[i] = (bound[i] + tail) / diagonal.abs();
             // Keep a margin below the unit bound for a nonsingular update.
-            if !bound[i].is_finite() || (changed[i] && bound[i] >= 0.5) { return false; }
+            if !bound[i].is_finite() || (changed[i] && bound[i] >= 0.5) {
+                return false;
+            }
         }
         true
+    }
+}
+
+impl Elimination {
+    async fn apply(&self, b: &mut [f64]) {
+        for (i, op) in self.operations.iter().enumerate() {
+            if i % 128 == 0 {
+                super::cooperative::checkpoint().await;
+            }
+            match *op {
+                RowOperation::Swap(i, j) => b.swap(i, j),
+                RowOperation::Subtract { row, pivot, factor } => b[row] -= factor * b[pivot],
+            }
+        }
     }
 }
 
@@ -176,8 +275,10 @@ struct CachedMatrix {
 }
 
 mod indexed;
-mod refactor;
+mod mixed;
 pub(super) mod reduction;
+mod refactor;
+pub(super) mod row_update;
 mod small;
 
 pub(crate) struct Symbolic {
@@ -186,9 +287,19 @@ pub(crate) struct Symbolic {
     contacts: Vec<usize>,
     dynamic_cut: Vec<usize>,
     affine_stages: std::sync::Mutex<Vec<(u64, Matrix, std::sync::Arc<PreparedMatrix>)>>,
-    stage_reductions: std::sync::Mutex<Vec<(std::sync::Arc<Matrix>, Vec<usize>, u64, Option<std::sync::Arc<reduction::Reduced>>)>>,
+    stage_reductions: std::sync::Mutex<
+        Vec<(
+            std::sync::Arc<Matrix>,
+            Vec<usize>,
+            u64,
+            Option<std::sync::Arc<reduction::Reduced>>,
+        )>,
+    >,
     matrices: std::sync::Mutex<Vec<CachedMatrix>>,
-    order: Vec<usize>, inverse: Vec<usize>, blocks: Vec<Vec<usize>>, work: usize,
+    order: Vec<usize>,
+    inverse: Vec<usize>,
+    blocks: Vec<Vec<usize>>,
+    work: usize,
 }
 
 #[derive(Default, PartialEq)]
@@ -200,13 +311,17 @@ pub struct Matrix {
 // Take ownership of the factors before suspension. Another trajectory or nested solve may use this
 // thread meanwhile.
 thread_local! {
+    static PORT_ROWS: std::cell::Cell<Matrix> = std::cell::Cell::default();
     static PERMUTED_ROWS: std::cell::Cell<Matrix> = std::cell::Cell::default();
     static UPPER_ROWS: std::cell::Cell<Matrix> = std::cell::Cell::default();
 }
 
 impl Clone for Matrix {
     fn clone(&self) -> Self {
-        Self { rows: self.rows.clone(), entries: self.entries }
+        Self {
+            rows: self.rows.clone(),
+            entries: self.entries,
+        }
     }
 
     fn clone_from(&mut self, source: &Self) {
@@ -219,6 +334,12 @@ impl Clone for Matrix {
 }
 
 impl Matrix {
+    pub(super) fn port_network(&self) -> Self {
+        let mut network = PORT_ROWS.take();
+        network.clone_from(self);
+        network
+    }
+
     pub fn new(size: usize) -> Result<Self, Diagnostic> {
         if size > MAX_UNKNOWNS {
             return Err(rejected("Sparse unknown resource limit exceeded"));
@@ -230,18 +351,31 @@ impl Matrix {
     }
 
     pub(super) fn reset(&mut self, size: usize) -> Result<(), Diagnostic> {
-        if size > MAX_UNKNOWNS { return Err(rejected("Sparse unknown resource limit exceeded")); }
+        if size > MAX_UNKNOWNS {
+            return Err(rejected("Sparse unknown resource limit exceeded"));
+        }
         self.rows.resize_with(size, Row::default);
-        for row in &mut self.rows { row.0.clear(); }
+        for row in &mut self.rows {
+            row.0.clear();
+        }
         self.entries = 0;
         Ok(())
     }
 
     /// The compiled stamp list supplies each slot once, in increasing column order.
-    pub(super) fn append(&mut self, row: usize, col: usize, value: f64) -> Result<(), super::SolveError> {
-        if value == 0.0 { return Ok(()); }
+    pub(super) fn append(
+        &mut self,
+        row: usize,
+        col: usize,
+        value: f64,
+    ) -> Result<(), super::SolveError> {
+        if value == 0.0 {
+            return Ok(());
+        }
         if !value.is_finite() || self.entries == MAX_ENTRIES {
-            return Err(super::permanent("Invalid compiled sparse coefficient or fill limit"));
+            return Err(super::permanent(
+                "Invalid compiled sparse coefficient or fill limit",
+            ));
         }
         debug_assert!(self.rows[row].0.last().is_none_or(|&(last, _)| last < col));
         self.rows[row].0.push((col, value));
@@ -255,8 +389,13 @@ impl Matrix {
 
     /// Compact rows can omit zero entries. Check the bound slot before
     /// falling back to insertion, including when a coefficient cancels.
-    pub(crate) fn add_bound(&mut self, row: usize, col: usize, slot: usize, value: f64)
-        -> Result<(), super::SolveError> {
+    pub(crate) fn add_bound(
+        &mut self,
+        row: usize,
+        col: usize,
+        slot: usize,
+        value: f64,
+    ) -> Result<(), super::SolveError> {
         if let Some((column, coefficient)) = self.rows[row].0.get_mut(slot)
             && *column == col
         {
@@ -269,7 +408,12 @@ impl Matrix {
         self.add_solver(row, col, value)
     }
 
-    pub(crate) fn add_solver(&mut self, row: usize, col: usize, value: f64) -> Result<(), super::SolveError> {
+    pub(crate) fn add_solver(
+        &mut self,
+        row: usize,
+        col: usize,
+        value: f64,
+    ) -> Result<(), super::SolveError> {
         if row >= self.rows.len() || col >= self.rows.len() || !value.is_finite() {
             return Err(super::permanent("Invalid sparse coefficient or index"));
         }
@@ -303,6 +447,10 @@ impl Matrix {
 
     /// Both workspaces start from the same fixed matrix. Only device and constraint rows
     /// can have acquired (or lost) coefficients since the previous assembly.
+    pub(super) fn coefficients(&self, row: usize) -> &[(usize, f64)] {
+        &self.rows[row].0
+    }
+
     pub(super) fn restore_rows(&mut self, fixed: &Self, rows: &[usize]) {
         if rows.len() == self.rows.len() {
             self.clone_from(fixed);
@@ -325,21 +473,29 @@ impl Matrix {
         let mut block = Matrix::new(owned.len())?;
         for (i, &row) in owned.iter().enumerate() {
             for (&col, &value) in self.rows[row].iter() {
-                if let Ok(j) = owned.binary_search(&col) { block.append(i,j,value)?; }
+                if let Ok(j) = owned.binary_search(&col) {
+                    block.append(i, j, value)?;
+                }
             }
         }
         Ok(block)
     }
 
     pub(super) fn row_product(&self, row: usize, x: &[f64]) -> f64 {
-        self.rows[row].iter().map(|(&col, &value)| value * x[col]).sum()
+        self.rows[row]
+            .iter()
+            .map(|(&col, &value)| value * x[col])
+            .sum()
     }
 
     pub(super) fn product_and_magnitude(&self, row: usize, x: &[f64]) -> (f64, f64) {
-        self.rows[row].0.iter().fold((0.0, 0.0), |(sum, magnitude), &(col, value)| {
-            let term = value * x[col];
-            (sum + term, magnitude + term.abs())
-        })
+        self.rows[row]
+            .0
+            .iter()
+            .fold((0.0, 0.0), |(sum, magnitude), &(col, value)| {
+                let term = value * x[col];
+                (sum + term, magnitude + term.abs())
+            })
     }
 
     pub(crate) fn row_magnitude(&self, row: usize, x: &[f64]) -> f64 {
@@ -392,35 +548,64 @@ impl Matrix {
         let mut work = MAX_WORK;
         let order = self.minimum_degree(&mut work)?;
         let mut inverse = vec![0; order.len()];
-        for (new, &old) in order.iter().enumerate() { inverse[old] = new; }
-        let blocks = self.blocks().into_iter().map(|block| {
-            let mut block: Vec<_> = block.into_iter().map(|old| inverse[old]).collect();
-            block.sort_unstable(); block
-        }).collect();
-        Ok(Symbolic { newton_factors: Default::default(), pivots: Vec::new(), contacts: Vec::new(), dynamic_cut: Vec::new(), affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default(), order, inverse, blocks, work })
+        for (new, &old) in order.iter().enumerate() {
+            inverse[old] = new;
+        }
+        let blocks = self
+            .blocks()
+            .into_iter()
+            .map(|block| {
+                let mut block: Vec<_> = block.into_iter().map(|old| inverse[old]).collect();
+                block.sort_unstable();
+                block
+            })
+            .collect();
+        Ok(Symbolic {
+            newton_factors: Default::default(),
+            pivots: Vec::new(),
+            contacts: Vec::new(),
+            dynamic_cut: Vec::new(),
+            affine_stages: Default::default(),
+            stage_reductions: Default::default(),
+            matrices: Default::default(),
+            order,
+            inverse,
+            blocks,
+            work,
+        })
     }
 
-    pub(crate) fn solve_symbolic(&self, rhs: &[f64], symbolic: &Symbolic) -> Result<Vec<f64>, Diagnostic> {
+    pub(crate) fn solve_symbolic(
+        &self,
+        rhs: &[f64],
+        symbolic: &Symbolic,
+    ) -> Result<Vec<f64>, Diagnostic> {
         super::cooperative::complete(self.solve_symbolic_async(rhs, symbolic)).map_err(Into::into)
     }
 
     pub(super) async fn solve_symbolic_async(
-        &self, rhs: &[f64], symbolic: &Symbolic,
+        &self,
+        rhs: &[f64],
+        symbolic: &Symbolic,
     ) -> Result<Vec<f64>, super::SolveError> {
         super::progress::matrix_size(self.rows.len(), self.entries);
         if let Some(reduced) = reduction::Reduced::compile(self, symbolic).await? {
-            if let Some(x) = reduced.solve(self, rhs, None).await? { return Ok(x); }
+            if let Some(x) = reduced.solve(self, rhs, None).await? {
+                return Ok(x);
+            }
         }
         let matrix = self.permute(symbolic).await?;
         matrix.solve_permuted(rhs, symbolic, None).await
     }
 
-    /// For bitset columns, try full factorization first to avoid unnecessary condensation and
-    /// voltage recovery.
+    /// The indexed workspace can pivot directly without first compiling
+    /// a one-use condensation and recovering every eliminated voltage.
     pub(super) async fn solve_newton_async(
-        &self, rhs: &[f64], symbolic: &Symbolic,
+        &self,
+        rhs: &[f64],
+        symbolic: &Symbolic,
     ) -> Result<Vec<f64>, super::SolveError> {
-        if self.rows.len() > BITSET_MAX_ROWS {
+        if self.rows.len() > BITSET_MAX_ROWS && !indexed::supported(self.rows.len(), MAX_ENTRIES) {
             return self.solve_symbolic_async(rhs, symbolic).await;
         }
         super::progress::matrix_size(self.rows.len(), self.entries);
@@ -445,9 +630,11 @@ impl Matrix {
     }
 
     pub(super) async fn solve_after_reduction(
-        &self, rhs: &[f64], symbolic: &Symbolic,
+        &self,
+        rhs: &[f64],
+        symbolic: &Symbolic,
     ) -> Result<Vec<f64>, super::SolveError> {
-        if self.rows.len() <= BITSET_MAX_ROWS {
+        if self.rows.len() <= BITSET_MAX_ROWS || indexed::supported(self.rows.len(), MAX_ENTRIES) {
             return self.solve_newton_async(rhs, symbolic).await;
         }
         // The stage reduction already failed its original-equation check.
@@ -474,20 +661,41 @@ impl Matrix {
             // The permutation is bijective, so finite, unique coefficients can be written directly
             // to their destinations.
             target.0.clear();
-            target.0.extend(self.rows[row].0.iter().map(|&(col, value)| (symbolic.inverse[col], value)));
+            target.0.extend(
+                self.rows[row]
+                    .0
+                    .iter()
+                    .map(|&(col, value)| (symbolic.inverse[col], value)),
+            );
             target.0.sort_unstable_by_key(|&(col, _)| col);
         }
         matrix.entries = self.entries;
     }
 
-    async fn solve_permuted(&self, rhs: &[f64], symbolic: &Symbolic, cache: Option<&FactorCache>) -> Result<Vec<f64>, super::SolveError> {
+    async fn solve_permuted(
+        &self,
+        rhs: &[f64],
+        symbolic: &Symbolic,
+        cache: Option<&FactorCache>,
+    ) -> Result<Vec<f64>, super::SolveError> {
         super::progress::linear_solve();
         let order = &symbolic.order;
         if rhs.len() != order.len() {
-            return Err(super::permanent("Invalid sparse right-hand side or symbolic layout"));
+            return Err(super::permanent(
+                "Invalid sparse right-hand side or symbolic layout",
+            ));
         }
         let b: Vec<_> = order.iter().map(|&old| rhs[old]).collect();
-        let solution = self.solve_blocks(&b, MAX_ENTRIES, symbolic.work, &symbolic.blocks, cache, false).await?;
+        let solution = self
+            .solve_blocks(
+                &b,
+                MAX_ENTRIES,
+                symbolic.work,
+                &symbolic.blocks,
+                cache,
+                false,
+            )
+            .await?;
         let mut x = vec![0.0; order.len()];
         for (new, &old) in order.iter().enumerate() {
             x[old] = solution[new];
@@ -543,47 +751,102 @@ impl Matrix {
         Ok(order)
     }
 
-    async fn solve_blocks(&self, rhs: &[f64], max_entries: usize, work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
+    async fn solve_blocks(
+        &self,
+        rhs: &[f64],
+        max_entries: usize,
+        work: usize,
+        blocks: &[Vec<usize>],
+        cache: Option<&FactorCache>,
+        reduced: bool,
+    ) -> Result<Vec<f64>, super::SolveError> {
         let sample = super::replay_profile::matrix_sample();
         let cached = sample.is_some() && cache.is_some_and(|c| c.get().is_some());
-        let result = self.eliminate(rhs, max_entries, work, blocks, cache, reduced).await;
+        let result = self
+            .eliminate(rhs, max_entries, work, blocks, cache, reduced)
+            .await;
         if let Some((number, start)) = sample {
             let nanos = start.elapsed().as_nanos();
-            let entries: Vec<_> = self.rows.iter().enumerate().flat_map(|(i, row)|
-                row.0.iter().map(move |&(j, value)| format!("[{i},{j},{value:e}]"))).collect();
-            let x = result.as_ref().map_or_else(|_| "null".to_string(), |x| format!("{x:?}"));
-            println!(concat!(r#"{{"matrix_sample":{},"custom_ns":{},"blocks":{},"cached":{},"reduced":{},"#,
-                r#""entries":[{}],"rhs":{:?},"solution":{}}}"#),
-                number, nanos, blocks.len(), cached, reduced,
-                entries.join(","), rhs, x);
+            let entries: Vec<_> = self
+                .rows
+                .iter()
+                .enumerate()
+                .flat_map(|(i, row)| {
+                    row.0
+                        .iter()
+                        .map(move |&(j, value)| format!("[{i},{j},{value:e}]"))
+                })
+                .collect();
+            let x = result
+                .as_ref()
+                .map_or_else(|_| "null".to_string(), |x| format!("{x:?}"));
+            println!(
+                concat!(
+                    r#"{{"matrix_sample":{},"custom_ns":{},"blocks":{},"cached":{},"reduced":{},"#,
+                    r#""entries":[{}],"rhs":{:?},"solution":{}}}"#
+                ),
+                number,
+                nanos,
+                blocks.len(),
+                cached,
+                reduced,
+                entries.join(","),
+                rhs,
+                x
+            );
         }
         result
     }
 
-    async fn eliminate(&self, rhs: &[f64], max_entries: usize, mut work: usize, blocks: &[Vec<usize>], cache: Option<&FactorCache>, reduced: bool) -> Result<Vec<f64>, super::SolveError> {
+    async fn eliminate(
+        &self,
+        rhs: &[f64],
+        max_entries: usize,
+        mut work: usize,
+        blocks: &[Vec<usize>],
+        cache: Option<&FactorCache>,
+        reduced: bool,
+    ) -> Result<Vec<f64>, super::SolveError> {
         let n = self.rows.len();
         if rhs.len() != n || rhs.iter().any(|v| !v.is_finite()) {
             return Err(super::permanent("Invalid sparse right-hand side"));
+        }
+        // Leave cached factors and tiny systems on their specialized paths.
+        if super::experiment::options().mixed
+            && cache.is_none()
+            && (9..=128).contains(&n)
+            && max_entries >= n * n
+            && work >= n * n * (n + 16)
+            && let Some(x) = mixed::solve(self, rhs, blocks, reduced).await
+        {
+            return Ok(x);
         }
         let timing = super::progress::timer();
         // Use stack elimination for small islands when the budget covers even complete fill.
         if n <= small::LIMIT && cache.is_none() && max_entries >= n * n && work >= n * n * (n + 2) {
             return small::solve(self, rhs, blocks, timing, reduced).await;
         }
-        if cache.is_none() && (129..=indexed::MAX_ROWS).contains(&n) && max_entries >= n*n {
-            return indexed::solve(self, rhs, blocks, work, timing, reduced).await;
+        // On a cache miss, record the pivot operations directly from the
+        // indexed workspace. A hit still uses the compact triangular solve.
+        if indexed::supported(n, max_entries) && cache.is_none_or(|c| c.get().is_none()) {
+            return indexed::solve(self, rhs, blocks, work, timing, reduced, cache).await;
         }
         let cached = cache.and_then(FactorCache::get);
         if let Some(factors) = cached {
-            let mut b: Vec<_> = rhs.iter().zip(&factors.elimination.scales).map(|(&value, scale)| scale.divide(value)).collect();
-            for (i, op) in factors.elimination.operations.iter().enumerate() {
-                if i % 128 == 0 { super::cooperative::checkpoint().await; }
-                match *op {
-                    RowOperation::Swap(i, j) => b.swap(i, j),
-                    RowOperation::Subtract { row, pivot, factor } => b[row] -= factor * b[pivot],
-                }
-            }
-            let solution = self.back_substitute(&factors.upper, &b, blocks, rhs).await;
+            let mut b: Vec<_> = rhs
+                .iter()
+                .zip(&factors.elimination.scales)
+                .map(|(&value, scale)| scale.divide(value))
+                .collect();
+            factors.elimination.apply(&mut b).await;
+            // Only reduction::substitute sets reduced. It validates all
+            // original rows after reconstruction and refines their defects,
+            // including when these factors precondition a changed boundary.
+            let solution = if reduced {
+                factors.upper.solve_upper(&mut b, blocks).await.map(|()| b)
+            } else {
+                self.back_substitute(&factors.upper, &b, blocks, rhs).await
+            };
             super::progress::substituted(timing, true);
             return solution;
         }
@@ -600,7 +863,9 @@ impl Matrix {
         let mut b = rhs.to_vec();
         let mut columns = ColumnRows::new(n);
         for (row, values) in a.rows.iter_mut().enumerate() {
-            super::cooperative::checkpoint().await;
+            if row % 16 == 0 || values.0.len() > 128 {
+                super::cooperative::checkpoint().await;
+            }
             let scale = values.values().fold(0.0_f64, |s, v| s.max(v.abs()));
             if scale == 0.0 {
                 return Err(rejected("Singular system: empty equation").into());
@@ -610,7 +875,9 @@ impl Matrix {
                 *value = scale.divide(*value);
                 columns.insert(*col, row);
             }
-            if let Some(record) = &mut record { record.scales.push(scale); }
+            if let Some(record) = &mut record {
+                record.scales.push(scale);
+            }
             b[row] = scale.divide(b[row]);
             if !b[row].is_finite() {
                 return Err(rejected("Non-finite equilibrated right-hand side").into());
@@ -621,39 +888,53 @@ impl Matrix {
 
         for block in blocks {
             for &col in block {
-                super::cooperative::checkpoint().await;
+                if col % 16 == 0 {
+                    super::cooperative::checkpoint().await;
+                }
                 columns.rows_from(col, col, &mut remaining);
-                if remaining.is_empty() { return Err(rejected("Singular system: empty pivot column").into()); }
+                if remaining.is_empty() {
+                    return Err(rejected("Singular system: empty pivot column").into());
+                }
                 spend(&mut work, remaining.len()).map_err(super::SolveError::Permanent)?;
-                let (pivot, diagonal) = remaining.iter()
+                let (pivot, diagonal) = remaining
+                    .iter()
                     .map(|&row| (row, a.rows[row][&col]))
                     .max_by(|(_, x), (_, y)| x.abs().total_cmp(&y.abs()))
                     .unwrap();
                 if diagonal.abs() <= 64.0 * f64::EPSILON {
                     return Err(rejected(
                         "Singular or ill-conditioned system: dependent branch constraints",
-                    ).into());
+                    )
+                    .into());
                 }
                 if col != pivot {
-                    if let Some(record) = &mut record { record.operations.push(RowOperation::Swap(col, pivot)); }
+                    if let Some(record) = &mut record {
+                        record.operations.push(RowOperation::Swap(col, pivot));
+                    }
                     // Subsequent pivots search only rows below col. Only the displaced
                     // equation at pivot needs its column index updated.
-                    for &j in a.rows[pivot].keys() { columns.remove(j, pivot); }
-                    for &j in a.rows[col].keys() { columns.insert(j, pivot); }
+                    for &j in a.rows[pivot].keys() {
+                        columns.remove(j, pivot);
+                    }
+                    for &j in a.rows[col].keys() {
+                        columns.insert(j, pivot);
+                    }
                     a.rows.swap(col, pivot);
                 }
                 b.swap(col, pivot);
                 tail.clear();
-                tail.extend(a.rows[col]
-                    .range(col + 1..)
-                    .map(|(&j, &v)| (j, v)));
+                tail.extend(a.rows[col].range(col + 1..).map(|(&j, &v)| (j, v)));
                 // The swap may remove pivot from the rows below col, but cannot add a
                 // new row there. remove() below checks the displaced equation.
                 columns.clear(col);
                 let pivot_divisor = super::Divisor::new(diagonal);
-                for &row in &remaining {
-                    if row == col { continue; }
-                    super::cooperative::checkpoint().await;
+                for (i, &row) in remaining.iter().enumerate() {
+                    if row == col {
+                        continue;
+                    }
+                    if i % 16 == 15 || tail.len() > 128 {
+                        super::cooperative::checkpoint().await;
+                    }
                     let Some(value) = a.rows[row].remove(&col) else {
                         continue;
                     };
@@ -666,7 +947,9 @@ impl Matrix {
                     }
                     spend(&mut work, tail.len() + 1).map_err(super::SolveError::Permanent)?;
                     for (entry, &(j, v)) in tail.iter().enumerate() {
-                        if entry % 128 == 127 { super::cooperative::checkpoint().await; }
+                        if entry % 128 == 127 {
+                            super::cooperative::checkpoint().await;
+                        }
                         let previous_entries = a.entries;
                         a.add_solver(row, j, -factor * v)?;
                         if a.entries > previous_entries {
@@ -679,11 +962,18 @@ impl Matrix {
                             return Err(super::permanent("Sparse fill resource limit exceeded"));
                         }
                     }
-                    if record.as_ref().is_some_and(|r| r.operations.len() >= MAX_ENTRIES) {
+                    if record
+                        .as_ref()
+                        .is_some_and(|r| r.operations.len() >= MAX_ENTRIES)
+                    {
                         record = None;
                     }
                     if let Some(record) = &mut record {
-                        record.operations.push(RowOperation::Subtract { row, pivot: col, factor });
+                        record.operations.push(RowOperation::Subtract {
+                            row,
+                            pivot: col,
+                            factor,
+                        });
                     }
                     b[row] -= factor * b[col];
                     if !b[row].is_finite() {
@@ -698,28 +988,27 @@ impl Matrix {
         let solution = self.back_substitute(&a, &b, blocks, rhs).await?;
         super::progress::substituted(timing, false);
         if let (Some(cache), Some(elimination)) = (cache, record) {
-            let _ = cache.set(Factors { upper: a, elimination });
+            let _ = cache.set(Factors {
+                upper: a,
+                elimination,
+            });
         } else if reusable {
             UPPER_ROWS.set(a);
         }
         Ok(solution)
     }
 
-    async fn back_substitute(&self, a: &Matrix, b: &[f64], blocks: &[Vec<usize>], rhs: &[f64]) -> Result<Vec<f64>, super::SolveError> {
-        let mut x = vec![0.0; rhs.len()];
+    async fn back_substitute(
+        &self,
+        a: &Matrix,
+        b: &[f64],
+        blocks: &[Vec<usize>],
+        rhs: &[f64],
+    ) -> Result<Vec<f64>, super::SolveError> {
+        let mut x = b.to_vec();
+        a.solve_upper(&mut x, blocks).await?;
         let mut block_norm = vec![0.0; rhs.len()];
         for block in blocks {
-            for &row in block.iter().rev() {
-                super::cooperative::checkpoint().await;
-                let tail: f64 = a.rows[row]
-                    .range(row + 1..)
-                    .map(|(&col, &v)| v * x[col])
-                    .sum();
-                x[row] = (b[row] - tail) / a.rows[row][&row];
-                if !x[row].is_finite() {
-                    return Err(rejected("Non-finite linear solution").into());
-                }
-            }
             let norm = block
                 .iter()
                 .fold(0.0_f64, |norm, &row| norm.max(x[row].abs()));
@@ -731,9 +1020,46 @@ impl Matrix {
         Ok(x)
     }
 
-    async fn check_solution(&self, x: &[f64], block_norm: &[f64], rhs: &[f64]) -> Result<(), super::SolveError> {
+    // This triangular solve is also used for the intermediate vector in a
+    // low-rank update. The caller validates the final, physical system.
+    async fn solve_upper(
+        &self,
+        x: &mut [f64],
+        blocks: &[Vec<usize>],
+    ) -> Result<(), super::SolveError> {
+        // Only already solved coordinates occur in a pivot's upper tail.
+        // Overwrite the scaled RHS as each block is back-substituted.
+        // A pivot and its upper tail share one position in the sorted row.
+        // Count across blocks so singleton blocks also share a clock check.
+        let mut solved = 0;
+        for block in blocks {
+            for &row in block.iter().rev() {
+                let entries = &self.rows[row].0;
+                if solved % 32 == 0 || entries.len() > 128 {
+                    super::cooperative::checkpoint().await;
+                }
+                solved += 1;
+                let (diagonal, entries) = self.rows[row].upper(row);
+                let tail: f64 = entries.iter().map(|&(col, v)| v * x[col]).sum();
+                x[row] = (x[row] - tail) / diagonal;
+                if !x[row].is_finite() {
+                    return Err(rejected("Non-finite linear solution").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_solution(
+        &self,
+        x: &[f64],
+        block_norm: &[f64],
+        rhs: &[f64],
+    ) -> Result<(), super::SolveError> {
         for (row, values) in self.rows.iter().enumerate() {
-            super::cooperative::checkpoint().await;
+            if row % 32 == 0 || values.0.len() > 128 {
+                super::cooperative::checkpoint().await;
+            }
             let mut product = 0.0;
             let mut magnitude = 0.0;
             let mut coefficient_norm = 0.0;
@@ -745,15 +1071,28 @@ impl Matrix {
             }
             let scale = rhs[row].abs() + magnitude;
             let residual = (product - rhs[row]).abs();
+            // When the relative bound already passes, a row norm below
+            // 1/(64 eps) also guarantees finite roundoff for any finite block
+            // norm. Avoid subnormal arithmetic on this common path.
+            if scale.is_finite()
+                && block_norm[row].is_finite()
+                && coefficient_norm <= 1.0 / (64.0 * f64::EPSILON)
+                && (residual == 0.0 || residual <= 1e-10 * scale)
+            {
+                continue;
+            }
             // Zero solution components need a normwise roundoff allowance. Newton subsequently
             // verifies residuals in physical units.
             // At subnormal magnitudes a representable solution coordinate has
             // fixed absolute spacing. Its rounding error is amplified by the
             // row norm even when eps * ||x|| underflows to zero. The products
             // and final subtraction can each round by a subnormal unit too.
-            let unit = f64::from_bits(1);
-            let coordinate_roundoff = (64.0 * f64::EPSILON * block_norm[row]).max(64.0 * unit);
-            let roundoff = coordinate_roundoff * coefficient_norm + (values.0.len() + 1) as f64 * unit;
+            // A row is bounded by MAX_ENTRIES, so its subnormal units fit
+            // directly in the significand without a subnormal multiply.
+            let units = f64::from_bits((values.0.len() + 1) as u64);
+            let coordinate_roundoff =
+                (64.0 * f64::EPSILON * block_norm[row]).max(f64::from_bits(64));
+            let roundoff = coordinate_roundoff * coefficient_norm + units;
             if !scale.is_finite()
                 || !residual.is_finite()
                 || !roundoff.is_finite()
@@ -803,12 +1142,16 @@ impl Symbolic {
             return Ok(None);
         }
         let key = step.to_bits();
-        if let Some((_, _, _, plan)) = self
-            .stage_reductions
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(m, rows, h, _)| *h == key && rows == changing && (std::sync::Arc::ptr_eq(m, fixed) || m == fixed))
+        if let Some((_, _, _, plan)) =
+            self.stage_reductions
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(m, rows, h, _)| {
+                    *h == key
+                        && rows == changing
+                        && (std::sync::Arc::ptr_eq(m, fixed) || m == fixed)
+                })
         {
             if plan.is_some() {
                 super::progress::stage_cache_hit();
@@ -831,17 +1174,48 @@ impl Symbolic {
         // in the corresponding block.
         let n = self.order.len();
         let order: Vec<_> = self.order.iter().flat_map(|&old| [old, n + old]).collect();
-        let mut inverse = vec![0; 2*n];
-        for (new, &old) in order.iter().enumerate() { inverse[old] = new; }
-        let blocks = self.blocks.iter().map(|block| block.iter().flat_map(|&i| [2*i, 2*i+1]).collect()).collect();
-        let pivots=self.pivots.iter().flat_map(|&(a,b)| [(a,b),(a+n,b+n)]).collect();
-        let contacts=self.contacts.iter().flat_map(|&i| [i,i+n]).collect();
-        let dynamic_cut = self.dynamic_cut.iter().flat_map(|&row| [row, n + row]).collect();
-        Self { newton_factors: Default::default(), order, inverse, blocks, work: MAX_WORK, pivots, contacts, dynamic_cut, affine_stages:Default::default(), stage_reductions: Default::default(), matrices: Default::default() }
+        let mut inverse = vec![0; 2 * n];
+        for (new, &old) in order.iter().enumerate() {
+            inverse[old] = new;
+        }
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|block| block.iter().flat_map(|&i| [2 * i, 2 * i + 1]).collect())
+            .collect();
+        let pivots = self
+            .pivots
+            .iter()
+            .flat_map(|&(a, b)| [(a, b), (a + n, b + n)])
+            .collect();
+        let contacts = self.contacts.iter().flat_map(|&i| [i, i + n]).collect();
+        let dynamic_cut = self
+            .dynamic_cut
+            .iter()
+            .flat_map(|&row| [row, n + row])
+            .collect();
+        Self {
+            newton_factors: Default::default(),
+            order,
+            inverse,
+            blocks,
+            work: MAX_WORK,
+            pivots,
+            contacts,
+            dynamic_cut,
+            affine_stages: Default::default(),
+            stage_reductions: Default::default(),
+            matrices: Default::default(),
+        }
     }
 
     /// Each pair eliminates a degree-two node voltage and a redundant series current.
-    pub(crate) fn plan_series(&mut self, nodes: usize, mappings: &[Vec<Option<usize>>], branches: &[super::dc::DcBranch]) {
+    pub(crate) fn plan_series(
+        &mut self,
+        nodes: usize,
+        mappings: &[Vec<Option<usize>>],
+        branches: &[super::dc::DcBranch],
+    ) {
         let mut incident = vec![Vec::new(); nodes];
         use crate::model::element::Element;
         for (mapping, branch) in mappings.iter().zip(branches) {
@@ -856,7 +1230,9 @@ impl Symbolic {
                 _ => {}
             }
             for (local, row) in mapping.iter().enumerate() {
-                if let Some(row) = *row && row < nodes {
+                if let Some(row) = *row
+                    && row < nodes
+                {
                     let current = match local {
                         0 | 1 => mapping[2],
                         _ => mapping.get(local + 1).copied().flatten(),
@@ -868,7 +1244,11 @@ impl Symbolic {
         let mut used = BTreeSet::new();
         for (node, edges) in incident.iter().enumerate() {
             if edges.len() == 2 {
-                if let Some(current) = edges.iter().flatten().find(|&&current| !used.contains(&current)) {
+                if let Some(current) = edges
+                    .iter()
+                    .flatten()
+                    .find(|&&current| !used.contains(&current))
+                {
                     used.insert(*current);
                     self.pivots.push((node, *current));
                 }
@@ -878,70 +1258,256 @@ impl Symbolic {
             // A zero-volt source is an actual equipotential connection. At a
             // junction otherwise touched only by positive fixed resistances,
             // its own signed current is determined by the original KCL row.
-            let fixed_currents: BTreeSet<_> = branches.iter().zip(mappings)
+            let fixed_currents: BTreeSet<_> = branches
+                .iter()
+                .zip(mappings)
                 .filter(|(branch, _)| branch.element.shunt_conductance().is_some())
-                .filter_map(|(_, map)| map[2]).collect();
+                .filter_map(|(_, map)| map[2])
+                .collect();
             for (branch, map) in branches.iter().zip(mappings) {
                 if !matches!(branch.element, Element::DcVoltageSource { volts: 0.0 })
-                    || map[0] == map[1] { continue; }
+                    || map[0] == map[1]
+                {
+                    continue;
+                }
                 let current = map[2].unwrap();
-                if used.contains(&current) { continue; }
+                if used.contains(&current) {
+                    continue;
+                }
                 if let Some(&node) = map[..2].iter().flatten().find(|&&node| {
-                    incident[node].len() > 2 && incident[node].iter().all(|i|
-                        i.is_some_and(|i| i == current || fixed_currents.contains(&i)))
+                    incident[node].len() > 2
+                        && incident[node]
+                            .iter()
+                            .all(|i| i.is_some_and(|i| i == current || fixed_currents.contains(&i)))
                 }) {
                     self.pivots.push((node, current));
                     used.insert(current);
                 }
             }
-            let (interior, _) = crate::topology::passive::tree_rows(nodes, mappings, branches, false);
+            let (interior, _) =
+                crate::topology::passive::tree_rows(nodes, mappings, branches, false);
             // First substitute fixed resistor currents. The remaining interior
             // node diagonals then belong to the conductance Laplacian.
-            self.contacts.extend(self.order.iter().copied().filter(|&row| row < nodes && interior[row]));
+            self.contacts.extend(
+                self.order
+                    .iter()
+                    .copied()
+                    .filter(|&row| row < nodes && interior[row]),
+            );
         }
         if crate::topology::passive::linear_dynamic_enabled()
-            && branches.iter().any(|b| b.element.is_nonlinear() && b.element.fixed_resistance_thermal_row().is_none()) {
-            let (interior, currents) = crate::topology::passive::tree_rows(nodes, mappings, branches, true);
+            && branches.iter().any(|b| {
+                b.element.is_nonlinear() && b.element.fixed_resistance_thermal_row().is_none()
+            })
+        {
+            let (interior, currents) =
+                crate::topology::passive::tree_rows(nodes, mappings, branches, true);
             self.dynamic_cut = currents;
-            self.dynamic_cut.extend(self.order.iter().copied().filter(|&row| row < nodes && interior[row]));
+            self.dynamic_cut.extend(
+                self.order
+                    .iter()
+                    .copied()
+                    .filter(|&row| row < nodes && interior[row]),
+            );
         }
     }
 
-    pub(super) fn prepared(&self, branches: &std::sync::Arc<Vec<super::dc::DcBranch>>, step: u64)
-        -> Option<std::sync::Arc<PreparedMatrix>>
-    {
+    pub(super) fn prepared(
+        &self,
+        branches: &std::sync::Arc<Vec<super::dc::DcBranch>>,
+        step: u64,
+    ) -> Option<std::sync::Arc<PreparedMatrix>> {
         let owner = std::sync::Arc::downgrade(branches);
-        self.matrices.lock().ok()?.iter().find(|entry| {
-            entry.step == step && entry.branches.ptr_eq(&owner)
-        }).map(|entry| entry.matrix.clone())
+        self.matrices
+            .lock()
+            .ok()?
+            .iter()
+            .find(|entry| entry.step == step && entry.branches.ptr_eq(&owner))
+            .map(|entry| entry.matrix.clone())
     }
 
-    pub(super) async fn prepare(&self, branches: &std::sync::Arc<Vec<super::dc::DcBranch>>, step: u64, matrix: Matrix)
-        -> Result<std::sync::Arc<PreparedMatrix>, super::SolveError>
-    {
+    pub(super) async fn prepare(
+        &self,
+        branches: &std::sync::Arc<Vec<super::dc::DcBranch>>,
+        step: u64,
+        matrix: Matrix,
+    ) -> Result<std::sync::Arc<PreparedMatrix>, super::SolveError> {
         let prepared = std::sync::Arc::new(PreparedMatrix::new(matrix, self).await?);
         if let Ok(mut entries) = self.matrices.lock() {
-            if entries.len() >= 4 { entries.remove(0); }
-            entries.push(CachedMatrix { branches: std::sync::Arc::downgrade(branches), step, matrix: prepared.clone() });
+            if entries.len() >= 4 {
+                entries.remove(0);
+            }
+            entries.push(CachedMatrix {
+                branches: std::sync::Arc::downgrade(branches),
+                step,
+                matrix: prepared.clone(),
+            });
         }
         Ok(prepared)
     }
 }
 
+/// A passive port response is an intermediate prediction. Its consumer
+/// verifies the complete nonlinear stage equations after applying port currents.
+/// Unit responses and condensed systems retain the ordinary checked solve.
+pub(super) enum PortPredictor {
+    Checked(Box<PreparedMatrix>),
+    Direct {
+        entries: usize,
+        inputs: Vec<(usize, super::Divisor)>,
+        lower: Vec<(usize, usize, f64)>,
+        upper: Vec<(usize, usize, f64)>,
+        tails: Vec<(usize, f64)>,
+    },
+}
+
+impl PortPredictor {
+    pub(super) async fn new(mut prepared: PreparedMatrix, symbolic: &Symbolic) -> Self {
+        if prepared.reduction.is_some() {
+            return Self::Checked(Box::new(prepared));
+        }
+        let Some(factors) = prepared.factors.take() else {
+            return Self::Checked(Box::new(prepared));
+        };
+        // Trace every pivot swap backwards from the physical solution slots.
+        // Each subtraction can then address its final slot directly without
+        // moving the RHS. Keep the numerical updates in their original order.
+        let mut slots = symbolic.order.clone();
+        let mut lower = Vec::with_capacity(factors.elimination.operations.len());
+        for (index, op) in factors.elimination.operations.into_iter().rev().enumerate() {
+            if index % 128 == 0 {
+                super::cooperative::checkpoint().await;
+            }
+            match op {
+                RowOperation::Swap(i, j) => slots.swap(i, j),
+                RowOperation::Subtract { row, pivot, factor } => {
+                    lower.push((slots[row], slots[pivot], factor))
+                }
+            }
+        }
+        lower.reverse();
+        let mut inputs = vec![(0, super::Divisor::Direct(1.0)); slots.len()];
+        for (i, slot) in slots.into_iter().enumerate() {
+            inputs[slot] = (symbolic.order[i], factors.elimination.scales[i]);
+        }
+        let mut upper = Vec::with_capacity(inputs.len());
+        let mut tails = Vec::with_capacity(factors.upper.entries);
+        for block in &symbolic.blocks {
+            for &row in block.iter().rev() {
+                let entries = &factors.upper.rows[row].0;
+                if upper.len() % 32 == 0 || entries.len() > 128 {
+                    super::cooperative::checkpoint().await;
+                }
+                let pivot = entries.partition_point(|&(col, _)| col < row);
+                debug_assert_eq!(entries[pivot].0, row);
+                tails.extend(
+                    entries[pivot + 1..]
+                        .iter()
+                        .map(|&(col, v)| (symbolic.order[col], v)),
+                );
+                upper.push((symbolic.order[row], tails.len(), entries[pivot].1));
+            }
+        }
+        // The predictor now owns a packed copy of every coefficient it needs.
+        // Recycle only the row buffers, never the factors or a checked fallback.
+        if inputs.len() <= BITSET_MAX_ROWS {
+            if let Some(original) = prepared.original_for_reduction {
+                PORT_ROWS.set(original);
+            }
+            PERMUTED_ROWS.set(prepared.matrix);
+            UPPER_ROWS.set(factors.upper);
+        }
+        Self::Direct {
+            entries: prepared.original_entries,
+            inputs,
+            lower,
+            upper,
+            tails,
+        }
+    }
+
+    pub(super) async fn predict(
+        &self,
+        rhs: &[f64],
+        symbolic: &Symbolic,
+    ) -> Result<Vec<f64>, super::SolveError> {
+        let (entries, inputs, lower, upper, tails) = match self {
+            Self::Checked(matrix) => return matrix.solve(rhs, symbolic).await,
+            Self::Direct {
+                entries,
+                inputs,
+                lower,
+                upper,
+                tails,
+            } => (entries, inputs, lower, upper, tails),
+        };
+        if inputs.len() != rhs.len() {
+            return Err(super::permanent("Invalid passive port right-hand side"));
+        }
+        super::progress::matrix_size(rhs.len(), *entries);
+        super::progress::linear_solve();
+        let timing = super::progress::timer();
+        let mut x: Vec<_> = inputs
+            .iter()
+            .map(|&(row, scale)| scale.divide(rhs[row]))
+            .collect();
+        for chunk in lower.chunks(128) {
+            super::cooperative::checkpoint().await;
+            for &(row, pivot, factor) in chunk {
+                x[row] -= factor * x[pivot];
+            }
+        }
+        let mut start = 0;
+        for (index, &(row, end, diagonal)) in upper.iter().enumerate() {
+            if index % 32 == 0 || end - start > 128 {
+                super::cooperative::checkpoint().await;
+            }
+            let sum: f64 = tails[start..end].iter().map(|&(col, v)| v * x[col]).sum();
+            x[row] = (x[row] - sum) / diagonal;
+            if !x[row].is_finite() {
+                return Err(rejected("Non-finite passive port solution").into());
+            }
+            start = end;
+        }
+        super::progress::substituted(timing, true);
+        Ok(x)
+    }
+}
+
 impl PreparedMatrix {
-    pub(super) async fn new(matrix: Matrix, symbolic: &Symbolic) -> Result<Self, super::SolveError> {
+    pub(super) async fn new(
+        matrix: Matrix,
+        symbolic: &Symbolic,
+    ) -> Result<Self, super::SolveError> {
         let original_entries = matrix.entries;
         let reduction = reduction::Reduced::compile(&matrix, symbolic).await?;
-        let matrix = if reduction.is_some() { matrix } else { matrix.permute(symbolic).await? };
-        Ok(Self { original_for_reduction: None, original_entries, reduction, matrix, factors: Default::default(), fallback: Default::default() })
+        let matrix = if reduction.is_some() {
+            matrix
+        } else {
+            matrix.permute(symbolic).await?
+        };
+        Ok(Self {
+            original_for_reduction: None,
+            original_entries,
+            reduction,
+            matrix,
+            factors: Default::default(),
+            fallback: Default::default(),
+        })
     }
     /// Reuse the full factors for two right-hand sides at the same Jacobian. Fall back to
     /// condensation if pivoting or validation fails.
-    pub(super) async fn newton_pair(original: Matrix, symbolic: &Symbolic) -> Result<Self, super::SolveError> {
-        if original.rows.len() > BITSET_MAX_ROWS || (symbolic.pivots.is_empty() && symbolic.contacts.is_empty()) {
+    pub(super) async fn newton_pair(
+        original: Matrix,
+        symbolic: &Symbolic,
+    ) -> Result<Self, super::SolveError> {
+        if original.rows.len() > BITSET_MAX_ROWS
+            || (symbolic.pivots.is_empty() && symbolic.contacts.is_empty())
+        {
             return Self::new(original, symbolic).await;
         }
-        let matrix = original.permute(symbolic).await?;
+        let mut matrix = PERMUTED_ROWS.take();
+        original.permute_into(symbolic, &mut matrix).await;
         Ok(Self {
             original_entries: original.entries,
             original_for_reduction: Some(original),
@@ -952,26 +1518,43 @@ impl PreparedMatrix {
         })
     }
 
-    pub(super) async fn solve(&self, rhs: &[f64], symbolic: &Symbolic) -> Result<Vec<f64>, super::SolveError> {
+    pub(super) async fn solve(
+        &self,
+        rhs: &[f64],
+        symbolic: &Symbolic,
+    ) -> Result<Vec<f64>, super::SolveError> {
         super::progress::matrix_size(rhs.len(), self.original_entries);
         if let Some(original) = &self.original_for_reduction {
-            let result = self.matrix.solve_permuted(rhs, symbolic, Some(&self.factors)).await;
+            let result = self
+                .matrix
+                .solve_permuted(rhs, symbolic, Some(&self.factors))
+                .await;
             if result.is_err()
                 && let Some(reduced) = reduction::Reduced::compile(original, symbolic).await?
-                && let Some(x) = reduced.solve(original, rhs, None).await? {
+                && let Some(x) = reduced.solve(original, rhs, None).await?
+            {
                 return Ok(x);
             }
             return result;
         }
         if let Some(reduction) = &self.reduction {
-            if let Some(x) = reduction.solve(&self.matrix, rhs, Some(&self.factors)).await? { return Ok(x); }
+            if let Some(x) = reduction
+                .solve(&self.matrix, rhs, Some(&self.factors))
+                .await?
+            {
+                return Ok(x);
+            }
             if self.fallback.get().is_none() {
-                let _ = self.fallback.set((self.matrix.permute(symbolic).await?, Default::default()));
+                let _ = self
+                    .fallback
+                    .set((self.matrix.permute(symbolic).await?, Default::default()));
             }
             let (matrix, factors) = self.fallback.get().expect("initialized full system");
             return matrix.solve_permuted(rhs, symbolic, Some(factors)).await;
         }
-        self.matrix.solve_permuted(rhs, symbolic, Some(&self.factors)).await
+        self.matrix
+            .solve_permuted(rhs, symbolic, Some(&self.factors))
+            .await
     }
 }
 

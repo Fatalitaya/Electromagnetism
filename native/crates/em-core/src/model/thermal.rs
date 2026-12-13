@@ -99,7 +99,12 @@ impl ThermalResistor {
         if residual.iter().chain(&jacobian).any(|v| !v.is_finite()) || !heat.is_finite() {
             return Err(rejected("Non-finite electrothermal candidate"));
         }
-        Ok(ThermalBalance { residual, jacobian, heat_joules: heat, cooling_watts: cooling })
+        Ok(ThermalBalance {
+            residual,
+            jacobian,
+            heat_joules: heat,
+            cooling_watts: cooling,
+        })
     }
 
     pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {

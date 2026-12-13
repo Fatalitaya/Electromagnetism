@@ -57,10 +57,16 @@ impl Windings {
         Ok(model)
     }
     pub fn tapped(magnetizing: f64, leakage: f64, gain: f64) -> Result<Self, Diagnostic> {
-        if !magnetizing.is_finite() || magnetizing <= 0.0 || !leakage.is_finite()
-            || leakage <= 0.0 || !gain.is_finite() || gain < 0.0
+        if !magnetizing.is_finite()
+            || magnetizing <= 0.0
+            || !leakage.is_finite()
+            || leakage <= 0.0
+            || !gain.is_finite()
+            || gain < 0.0
         {
-            return Err(rejected("Invalid tapped transformer inductance or turns ratio"));
+            return Err(rejected(
+                "Invalid tapped transformer inductance or turns ratio",
+            ));
         }
         let model = Self {
             tap: Some(TransformerTap {
@@ -111,8 +117,10 @@ impl Windings {
             // Refer the secondary current to the primary of the ideal transformer.
             let gain = tap.secondary_turns_per_primary_turn;
             let core = tap.magnetizing_henries * gain.mul_add(secondary, primary);
-            return (tap.leakage_henries.mul_add(primary, core),
-                gain.mul_add(core, tap.leakage_henries * secondary));
+            return (
+                tap.leakage_henries.mul_add(primary, core),
+                gain.mul_add(core, tap.leakage_henries * secondary),
+            );
         }
         (
             self.primary_henries * primary + self.mutual_henries * secondary,
@@ -126,8 +134,10 @@ impl Windings {
             let magnetizing = tap.magnetizing_henries;
             let denominator = magnetizing.mul_add(gain.mul_add(gain, 1.0), leakage);
             let differential = gain.mul_add(primary, -secondary);
-            return ((primary + magnetizing * gain * (differential / leakage)) / denominator,
-                (secondary - magnetizing * (differential / leakage)) / denominator);
+            return (
+                (primary + magnetizing * gain * (differential / leakage)) / denominator,
+                (secondary - magnetizing * (differential / leakage)) / denominator,
+            );
         }
         let det = self.primary_henries * self.secondary_henries - self.mutual_henries.powi(2);
         (
@@ -137,12 +147,29 @@ impl Windings {
     }
     pub fn energy(self, primary: f64, secondary: f64) -> f64 {
         if let Some(tap) = self.tap {
-            let excitation = tap.secondary_turns_per_primary_turn.mul_add(secondary, primary);
-            return 0.5 * (tap.magnetizing_henries * excitation.powi(2)
-                + tap.leakage_henries * (primary.powi(2) + secondary.powi(2)));
+            let excitation = tap
+                .secondary_turns_per_primary_turn
+                .mul_add(secondary, primary);
+            return 0.5
+                * (tap.magnetizing_henries * excitation.powi(2)
+                    + tap.leakage_henries * (primary.powi(2) + secondary.powi(2)));
         }
         let (a, b) = self.fluxes(primary, secondary);
         0.5 * (a * primary + b * secondary)
+    }
+    // The collocation matrix applies flux derivatives to current increments.
+    // Its algebraic rows need no absolute fluxes or stored energy.
+    pub(crate) fn residual(self, x: &[f64]) -> [f64; 7] {
+        let (ip, is) = (x[2], x[4]);
+        [
+            ip,
+            -ip - is - x[6],
+            x[0] - x[1] - self.primary_ohms * ip,
+            is,
+            x[3] - x[5] - self.secondary_ohms * is,
+            x[6],
+            is + x[6],
+        ]
     }
     pub(crate) fn balance(self, x: &[f64]) -> Result<([f64; 7], [f64; 2], f64, f64), Diagnostic> {
         self.validate()?;
@@ -151,19 +178,16 @@ impl Windings {
         }
         let (ip, is) = (x[2], x[4]);
         let (fp, fs) = self.fluxes(ip, is);
-        let residual = [
-            ip,
-            -ip - is - x[6],
-            x[0] - x[1] - self.primary_ohms * ip,
-            is,
-            x[3] - x[5] - self.secondary_ohms * is,
-            x[6],
-            is + x[6],
-        ];
+        let residual = self.residual(x);
         let stored_joules = self.energy(ip, is);
         let dissipated_watts = self.primary_ohms * ip * ip + self.secondary_ohms * is * is;
-        if residual.iter().any(|v| !v.is_finite()) || !fp.is_finite() || !fs.is_finite()
-            || !stored_joules.is_finite() || !dissipated_watts.is_finite() || stored_joules < 0.0 {
+        if residual.iter().any(|v| !v.is_finite())
+            || !fp.is_finite()
+            || !fs.is_finite()
+            || !stored_joules.is_finite()
+            || !dissipated_watts.is_finite()
+            || stored_joules < 0.0
+        {
             return Err(rejected("Non-finite winding candidate"));
         }
         Ok((residual, [fp, fs], stored_joules, dissipated_watts))

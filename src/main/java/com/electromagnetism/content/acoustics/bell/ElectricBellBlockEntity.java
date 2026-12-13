@@ -63,9 +63,8 @@ public class ElectricBellBlockEntity extends SmartBlockEntity {
         hasSoundInstance = false;
     }
 
-    /** Notify tracking clients only when playback parameters change. */
     public boolean nativeAvailable(){return nativeAvailable;}
-    /** Derive the sound envelope from accepted coil power. */
+    /** Volume follows the square root of accepted coil power and saturates at 20 W. */
     public void acceptNative(com.electromagnetism.simulation.SimulationProtocol.Reading reading) {
         boolean changed=!nativeAvailable;nativeAvailable=true;
         double strength=Math.sqrt(Math.max(0,reading.activePower())/20.0);

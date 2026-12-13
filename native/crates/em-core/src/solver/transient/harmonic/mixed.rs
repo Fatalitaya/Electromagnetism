@@ -58,8 +58,13 @@ impl Plan {
                 m.torque_seconds += work / omega;
             }
         }
-        mid.operating_point = predictor;
-        c.integrate_storage_work(old, None, &mut mid, crate::solver::transient::Collocation::Radau)?;
+        mid.operating_point = predictor.into();
+        c.integrate_storage_work(
+            old,
+            None,
+            &mut mid,
+            crate::solver::transient::Collocation::Radau,
+        )?;
         mid.time_seconds = stage_time;
         mid.source_phases.insert(
             c.branches[self.reference.source].clock_id(),
@@ -136,7 +141,9 @@ impl Plan {
         let Some(finer) = trajectory(4 * count).await? else {
             return Ok(None);
         };
-        Ok(self.trajectories_agree(c, &fine, &finer, energy_floor).then(|| Trial::single(finer, 0.)))
+        Ok(self
+            .trajectories_agree(c, &fine, &finer, energy_floor)
+            .then(|| Trial::single(finer, 0.)))
     }
 
     pub(super) fn trajectories_agree(
@@ -148,7 +155,14 @@ impl Plan {
     ) -> bool {
         let close =
             |a: f64, b: f64, floor: f64| (a - b).abs() <= floor + 0.006 * a.abs().max(b.abs());
-        if c.gameplay_window_error(&c.accepted, coarse, fine, energy_floor, fine.time_seconds - c.accepted.time_seconds) > 1.0 {
+        if c.gameplay_window_error(
+            &c.accepted,
+            coarse,
+            fine,
+            energy_floor,
+            fine.time_seconds - c.accepted.time_seconds,
+        ) > 1.0
+        {
             return false;
         }
         // Compare charge, flux, detector state and temperature at the window boundary. Equal RMS

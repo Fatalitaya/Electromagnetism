@@ -7,10 +7,18 @@ impl Plan {
     }
 
     pub(super) fn winding_blocker(&self, c: &TransientCircuit) -> Option<&'static str> {
-        if radau::reference_replay() { return Some("reference-replay"); }
-        if !c.accepted.sampler.channels.is_empty() { return Some("sampled-winding"); }
-        if !self.reference.linear_electrical_storage { return Some("nonlinear-winding-network"); }
-        if c.accepted.time_seconds < *self.retry_after.lock().unwrap() { return Some("winding-retry-delay"); }
+        if radau::reference_replay() {
+            return Some("reference-replay");
+        }
+        if !c.accepted.sampler.channels.is_empty() {
+            return Some("sampled-winding");
+        }
+        if !self.reference.linear_electrical_storage {
+            return Some("nonlinear-winding-network");
+        }
+        if c.accepted.time_seconds < *self.retry_after.lock().unwrap() {
+            return Some("winding-retry-delay");
+        }
         let Some(plan) = c.linear_plan.get().and_then(Option::as_ref) else {
             return Some("no-winding-forcing-plan");
         };
@@ -63,16 +71,28 @@ impl Plan {
                 // can still carry roundoff current; keep that current in the
                 // homogeneous solution when selecting the forced representation.
                 residual <= 0.006_f64.powi(2) * peak
-                    || [2, 4].into_iter().all(|j| wave.local[j].matches_at(p.local_values[j], phase))
+                    || [2, 4]
+                        .into_iter()
+                        .all(|j| wave.local[j].matches_at(p.local_values[j], phase))
             });
-        let steps_per_cycle = if near_periodic { 16.0 } else { 32.0 };
+        let transformer = c.single_transformer();
+        let winding_forcing = c
+            .linear_plan
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|plan| plan.supports_winding_forcing());
+        let steps_per_cycle = if transformer && near_periodic {
+            8.0
+        } else if near_periodic {
+            16.0
+        } else {
+            32.0
+        };
         let count = (steps_per_cycle * h * self.reference.omega / TAU).ceil() as usize;
         if count == 0 || count > 96 {
             return Ok(None);
         }
         let period_step = h / count as f64;
-        let winding_forcing = c.linear_plan.get().and_then(Option::as_ref)
-            .is_some_and(|plan| plan.supports_winding_forcing());
         if !near_periodic && winding_forcing {
             // Resolve the steepest part at the initial boundary with dyadic
             // intervals. Grow by four in the tail before the regular grid.
@@ -84,7 +104,10 @@ impl Plan {
         knots.extend((1..=count).map(|j| h * j as f64 / count as f64));
         // The general linear descriptor uses ordinary Radau stages. Only the
         // winding-specific descriptor can lift a phase-corrected forcing term.
-        let forced = near_periodic && winding_forcing;
+        // For a single sine source the particular response is known even
+        // during startup. The homogeneous state still starts from the measured
+        // flux and keeps the boundary mesh and transient work quadrature.
+        let forced = (near_periodic || transformer) && winding_forcing;
         let trajectory = async |substeps: usize| -> Result<Option<AcceptedState>, SolveError> {
             let mut state = c.accepted.clone();
             for interval in knots.windows(2) {
@@ -98,23 +121,51 @@ impl Plan {
                     if !(state.time_seconds < state.time_seconds + (t - state.time_seconds) / 3.0) {
                         return Ok(None);
                     }
-                    let Some((mut next, first_watts)) =
-                        c.winding_substep(&state, t, forced).await?
+                    // A uniform mesh divides the captured duration, not a
+                    // difference of two rounded absolute world timestamps.
+                    let duration = if near_periodic && forced {
+                        period_step / substeps as f64
+                    } else {
+                        t - state.time_seconds
+                    };
+                    let Some((mut next, first_watts)) = c
+                        .winding_substep(&state, t, duration, forced, t == end)
+                        .await?
                     else {
                         return Ok(None);
                     };
-                    self.correct_work_split(c, &state, &mut next, &first_watts, forced)?;
+                    self.correct_work_split(
+                        c,
+                        &state,
+                        &mut next,
+                        &first_watts,
+                        duration,
+                        near_periodic && forced,
+                    )?;
                     state = next;
                 }
             }
             Ok(Some(state))
         };
         let initial_refinement = if near_periodic { 1 } else { 2 };
-        let Some(mut coarse) = trajectory(initial_refinement).await? else {
+        // The first pair starts at the same immutable boundary. The JNI
+        // scheduler only overlaps these solves when it has a spare worker.
+        let (Some(mut coarse), mut first) = crate::solver::cooperative::trajectories(
+            true,
+            trajectory(initial_refinement),
+            trajectory(initial_refinement * 2),
+        )
+        .await?
+        else {
             return Ok(None);
         };
         for multiple in [2, 4, 8] {
-            let Some(fine) = trajectory(initial_refinement * multiple).await? else {
+            let refined = if multiple == 2 {
+                first.take()
+            } else {
+                trajectory(initial_refinement * multiple).await?
+            };
+            let Some(fine) = refined else {
                 return Ok(None);
             };
             let error = c
@@ -137,10 +188,10 @@ impl Plan {
         old: &AcceptedState,
         next: &mut AcceptedState,
         first_watts: &[f64],
+        h: f64,
         near_periodic: bool,
     ) -> Result<(), SolveError> {
         let reference = &self.reference;
-        let h = next.time_seconds - old.time_seconds;
         let a = reference.direction * old.source_phases[&c.branches[reference.source].clock_id()];
         let window = PhaseWindow::new(a, a + reference.omega * h);
         let phases = [a + reference.omega * h / 3.0, a + reference.omega * h]

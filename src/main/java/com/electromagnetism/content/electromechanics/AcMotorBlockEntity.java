@@ -1,6 +1,5 @@
 package com.electromagnetism.content.electromechanics;
 
-import com.electromagnetism.config.ModConfigs;
 import com.electromagnetism.integration.cee.CeeMechanicalSource;
 import com.electromagnetism.simulation.ShaftExchange;
 import com.electromagnetism.simulation.NativeLinearBridge;
@@ -61,9 +60,8 @@ public class AcMotorBlockEntity extends GeneratingKineticBlockEntity implements 
     }
 
     public void acceptElectricalDrive(double rpm, ShaftExchange shaft, double availableNewtonMetres) {
-        float nextCapacity = (float) Math.max(0, availableNewtonMetres * Math.signum(rpm)
-                / ModConfigs.server().nativeTorquePerBaseStress.getF());
         float nextRpm = (float) rpm;
+        float nextCapacity = ShaftExchange.baseStress(availableNewtonMetres * Math.signum(nextRpm), nextRpm);
         boolean speedChanged = nextRpm != generatedRpm || reconcileLoadedRotation;
         var metrics=com.electromagnetism.integration.cee.world.CircuitMetrics.of(level);
         metrics.shaft(shaft);

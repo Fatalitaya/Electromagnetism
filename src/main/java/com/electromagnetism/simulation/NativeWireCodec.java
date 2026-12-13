@@ -1,6 +1,7 @@
 package com.electromagnetism.simulation;
 
-import java.io.ByteArrayOutputStream;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -11,6 +12,9 @@ import static com.electromagnetism.simulation.SimulationProtocol.*;
 final class NativeWireCodec {
     static final int MAGIC = 0x424e4d45;
     static final int MAX_BYTES = 2 * 1024 * 1024;
+    private static final ReadingSource[] READING_SOURCES = ReadingSource.values();
+    private static final SampleQuality[] SAMPLE_QUALITIES = SampleQuality.values();
+    private static final EventAction[] EVENT_ACTIONS = EventAction.values();
     private NativeWireCodec() {}
 
     static SimulationFailure rejected(String reason) { return new SimulationFailure(Status.REJECTED, reason); }
@@ -41,16 +45,43 @@ final class NativeWireCodec {
     }
 
     static final class Writer {
-        private final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        private static final VarHandle INTS = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+        private static final VarHandle LONGS = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
         private final int limit;
+        private byte[] output = new byte[128];
+        private int size;
+
         Writer() { this(MAX_BYTES); }
         Writer(int limit) { this.limit=limit; }
-        Writer raw(byte[] bytes) {
-            if (bytes.length > limit - output.size()) throw rejected("Batch exceeds byte limit");
-            output.writeBytes(bytes); return this;
+
+        private void reserve(int length) {
+            if (length > limit - size) throw rejected("Batch exceeds byte limit");
+            int required = size + length;
+            if (required > output.length)
+                output = Arrays.copyOf(output, Math.min(limit, Math.max(required, output.length * 2)));
         }
-        Writer integer(int value) { return raw(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()); }
-        Writer longInteger(long value) { return raw(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(value).array()); }
+
+        Writer raw(byte[] bytes) {
+            reserve(bytes.length);
+            System.arraycopy(bytes, 0, output, size, bytes.length);
+            size += bytes.length;
+            return this;
+        }
+
+        Writer integer(int value) {
+            reserve(Integer.BYTES);
+            INTS.set(output, size, value);
+            size += Integer.BYTES;
+            return this;
+        }
+
+        Writer longInteger(long value) {
+            reserve(Long.BYTES);
+            LONGS.set(output, size, value);
+            size += Long.BYTES;
+            return this;
+        }
+
         Writer number(double value) {
             if (!Double.isFinite(value)) throw rejected("Non-finite numeric field");
             return longInteger(Double.doubleToRawLongBits(value));
@@ -61,7 +92,7 @@ final class NativeWireCodec {
         Writer string(String value) { return blob(value.getBytes(StandardCharsets.UTF_8)); }
         Writer optional(OptionalDouble value) { integer(value.isPresent()?1:0);if(value.isPresent())number(value.getAsDouble());return this; }
         Writer blob(byte[] bytes) { return integer(bytes.length).raw(bytes); }
-        byte[] bytes() { return output.toByteArray(); }
+        byte[] bytes() { return Arrays.copyOf(output, size); }
     }
 
     static final class Reader {
@@ -160,7 +191,7 @@ final class NativeWireCodec {
         var meterIds = new HashSet<UUID>();
         for (int i=0;i<count;i++) {
             UUID id = r.uuid();
-            var source = typed ? ReadingSource.values()[r.count(1)] : legacyMeter(id) ? ReadingSource.TERMINAL_DIFFERENCE : ReadingSource.BRANCH;
+            var source = typed ? READING_SOURCES[r.count(1)] : legacyMeter(id) ? ReadingSource.TERMINAL_DIFFERENCE : ReadingSource.BRANCH;
             var ids = source==ReadingSource.BRANCH ? branchIds : meterIds;
             if (!ids.add(id) || ids.size() > (source==ReadingSource.BRANCH ? MAX_BRANCHES : 32))
                 throw rejected("Invalid observation identity or count");
@@ -182,17 +213,17 @@ final class NativeWireCodec {
             var values=new ArrayList<WaveformSample>(samples);
             for (int j=0;j<samples;j++) {
                 double time=r.number();
-                int quality=r.count(SampleQuality.values().length-1);
+                int quality=r.count(SAMPLE_QUALITIES.length-1);
                 if (time<=accepted.start() || time>accepted.end()) throw rejected("Waveform sample outside accepted interval");
-                values.add(new WaveformSample(time,r.optional(),SampleQuality.values()[quality]));
+                values.add(new WaveformSample(time,r.optional(),SAMPLE_QUALITIES[quality]));
             }
             waveforms.add(new Waveform(id,positive,negative,values,dropped));
         }
         int eventCount=r.count(MAX_BRANCHES);var events=new ArrayList<ProtectionEvent>(eventCount);var eventIds=new HashSet<UUID>();
         for (int i=0;i<eventCount;i++) {
             var eventId=r.uuid();var branchId=r.uuid();double time=r.number(),temperature=r.number(),stored=r.number();int action=r.integer();
-            if(action<0 || action>=EventAction.values().length)throw rejected("Unknown native event action");
-            var event=new ProtectionEvent(eventId,branchId,time,temperature,stored,EventAction.values()[action]);
+            if(action<0 || action>=EVENT_ACTIONS.length)throw rejected("Unknown native event action");
+            var event=new ProtectionEvent(eventId,branchId,time,temperature,stored,EVENT_ACTIONS[action]);
             if (!eventIds.add(event.id()) || event.time()!=accepted.end()) throw rejected("Invalid protection event identity/boundary");
             events.add(event);
         }
@@ -231,6 +262,8 @@ final class NativeWireCodec {
         return w.bytes();
     }
 
+    // Parameter names define wire order. Keep tags and counts aligned with em_protocol::wire
+    // and the value order with Element::from_parameters.
     record Model(int tag, String... parameters) {}
     static Model model(String name) {
         return switch (name) {
@@ -285,6 +318,7 @@ final class NativeWireCodec {
     private static Model audioModel() {
         return new Model(24,"sampleSeconds","peakVolts","resistanceOhms");
     }
+    // All 32 position slots travel on the wire. Only portCount terminals have bindings.
     private static Model tappedModel() {
         var names=new ArrayList<String>(List.of("ambientOhms","coefficientPerKelvin","heatCapacityJoulesPerKelvin","conductanceWattsPerKelvin","ambientKelvin","tripKelvin","portCount"));
         for(int i=0;i<32;i++)names.add("position"+i);
@@ -352,7 +386,7 @@ final class NativeWireCodec {
         double[] samples = audio == null ? null : audio.samples();
         double start = audio == null ? 0 : audio.audioStart();
         if (SimulationProtocol.audioModel(name) && audio==null) {
-            // Older direct parameter callers supply the same initial window as saved branches.
+            // Extract the inline frame before checking the model's exact set of parameter names.
             var legacy=new HashMap<>(values);
             var initial=legacy.remove("startSeconds");
             if (initial==null) throw rejected("Missing initial audio window");
@@ -369,7 +403,8 @@ final class NativeWireCodec {
         if (samples == null) {
             for (double value : ordered) w.number(value);
         } else {
-            // Native model installation includes the initial window after the RF prefix.
+            // Wire order is optional RF fields, start time (s), sample period (s), peak voltage (V),
+            // source resistance (Ω), then 800 normalized samples.
             int prefix = ordered.length - 3;
             for (int j=0;j<prefix;j++) w.number(ordered[j]);
             w.number(start);

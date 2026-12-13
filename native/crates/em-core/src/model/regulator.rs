@@ -25,15 +25,29 @@ impl Regulator {
     }
     pub(crate) fn gain(self, detector: f64) -> (f64, f64) {
         let sensed = detector.max(1e-12);
-        let (lower, upper) = super::catalog::coefficients!([self.target, self.minimum, self.maximum],
-            ((self.target/self.maximum).powi(2), (self.target/self.minimum).powi(2)), 3, (f64, f64));
-        if sensed < lower { return (self.maximum, 0.0); }
-        if sensed > upper { return (self.minimum, 0.0); }
+        let (lower, upper) = super::catalog::coefficients!(
+            [self.target, self.minimum, self.maximum],
+            (
+                (self.target / self.maximum).powi(2),
+                (self.target / self.minimum).powi(2)
+            ),
+            3,
+            (f64, f64)
+        );
+        if sensed < lower {
+            return (self.maximum, 0.0);
+        }
+        if sensed > upper {
+            return (self.minimum, 0.0);
+        }
         let requested = self.target / sensed.sqrt();
         let gain = requested.clamp(self.minimum, self.maximum);
-        let derivative = if requested > self.minimum && requested < self.maximum && detector > 1e-12 {
+        let derivative = if requested > self.minimum && requested < self.maximum && detector > 1e-12
+        {
             -0.5 * gain / sensed
-        } else { 0.0 };
+        } else {
+            0.0
+        };
         (gain, derivative)
     }
 

@@ -22,17 +22,14 @@ final class NativeModelParameters {
         if(!Double.isFinite(ratedVolts) || ratedVolts<=0)throw new IllegalArgumentException("Positive finite insulation voltage rating required");
         UUID loss=branchId(device,"series_loss"),insulation=branchId(device,"insulation");
         branches.add(new Branch(loss,internal,negative,"thermal_fuse",winding));
+        // At rated voltage the 1 GΩ insulation dissipates V²/10⁹ W. Size cooling for a 100 K rise.
         double conductance=ratedVolts*ratedVolts/1e11;
         branches.add(new Branch(insulation,positive,internal,"thermal_fuse",thermal(1e9,conductance,conductance,393.15)));
         context.devicesByBranch().put(loss,device);context.devicesByBranch().put(insulation,device);
     }
     /**
-     * Build the thermal model from SI parameters and retain old CEE temperature fields as save
-     * data.
-     */
-    /**
-     * Commands switch the contacts at a boundary. Open contacts retain finite insulation
-     * resistance and its associated heating.
+     * The closed 1 mΩ contact has a 100 K equilibrium rise at rated current. Opening it
+     * preserves the 1 s thermal time constant and allows leakage heating through 1 TΩ.
      */
     static Map<String,Double> switchContact(boolean closed) {
         double rating=ModConfigs.server().nativeSwitchRatedAmperes.getF();

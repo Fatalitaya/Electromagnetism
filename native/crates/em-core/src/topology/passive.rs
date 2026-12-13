@@ -30,8 +30,12 @@ pub(crate) fn tree_rows(
         let fixed_resistor = branch.element.shunt_conductance().is_some()
             || matches!(branch.element, crate::model::element::Element::ThermalResistor(model)
                 if model.coefficient_per_kelvin == 0.0 && model.ambient_ohms.recip().is_finite());
-        let storage = dynamic && matches!(branch.element,
-            crate::model::element::Element::Inductor { .. } | crate::model::element::Element::Capacitor { .. });
+        let storage = dynamic
+            && matches!(
+                branch.element,
+                crate::model::element::Element::Inductor { .. }
+                    | crate::model::element::Element::Capacitor { .. }
+            );
         if (fixed_resistor || storage) && a != z {
             if let Some(a) = a {
                 adjacent[a].push((z, map[2].unwrap(), storage));
@@ -89,11 +93,12 @@ pub(crate) fn tree_rows(
             let stage_ports = 2 * count;
             // The left and right stage port voltages can all couple.
             (1..=2).contains(&storage_count)
-                && stage_ports.saturating_mul(stage_ports.saturating_sub(1)) / 2 <= 2 * (component.len() + edges)
-        } else { count.saturating_mul(count.saturating_sub(1)) / 2 <= edges };
-        if count >= 2 && fits
-            && edges == component.len() + count - 1
-        {
+                && stage_ports.saturating_mul(stage_ports.saturating_sub(1)) / 2
+                    <= 2 * (component.len() + edges)
+        } else {
+            count.saturating_mul(count.saturating_sub(1)) / 2 <= edges
+        };
+        if count >= 2 && fits && edges == component.len() + count - 1 {
             current_rows.extend(currents);
             for row in component {
                 interior[row] = true;

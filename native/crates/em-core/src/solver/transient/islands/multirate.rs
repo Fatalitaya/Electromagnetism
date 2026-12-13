@@ -4,10 +4,9 @@ use crate::solver::transient::{GameStepPolicy, reduced_step};
 
 impl TransientCircuit {
     pub(crate) fn multirate_ready(&self) -> bool {
-        self.plans
-            .get()
-            .is_some_and(|p| !p.joint_trajectory && p.islands.len() > 1
-                && !p.islands.iter().all(|i| i.rc.is_some()))
+        self.plans.get().is_some_and(|p| {
+            !p.joint_trajectory && p.islands.len() > 1 && !p.islands.iter().all(|i| i.rc.is_some())
+        })
     }
 
     pub(in crate::solver::transient) async fn prepare_game_units(&self) -> Result<(), SolveError> {
@@ -29,10 +28,15 @@ impl TransientCircuit {
         prefix.retain(|p| p.time_seconds <= end);
         if let Some(point) = prefix.back() {
             self.accepted = point.clone();
-            if self.accepted.time_seconds == end { return Ok(self.accepted); }
+            if self.accepted.time_seconds == end {
+                return Ok(self.accepted);
+            }
         }
         let mut suggested = end - self.accepted.time_seconds;
-        if !self.constant_electrical() && !self.sampled_broadcast() && self.envelope_frequency().is_none() {
+        if !self.constant_electrical()
+            && !self.sampled_broadcast()
+            && self.envelope_frequency().is_none()
+        {
             suggested = suggested.min(self.storage_step_limit(accuracy, 0.01));
         }
         while self.accepted.time_seconds < end {
@@ -48,15 +52,19 @@ impl TransientCircuit {
                 suggested.min(seed.source_step_limit())
             };
             let mut next = (start + limit).min(end);
-            if !policy.backward_euler() && !analytic && !sampled_radio && envelope.is_none()
+            if !policy.backward_euler()
+                && !analytic
+                && !sampled_radio
+                && envelope.is_none()
                 && !super::super::reference_replay()
             {
-                next = next.min(start + seed.choke_step_limit(next - start, accuracy.minimum_step));
+                next = next.min(start + seed.choke_step_limit(next - start, accuracy));
             }
             if !sampled_radio && seed.has_radio() {
                 next = next.min(seed.next_audio_boundary());
             }
-            if policy.backward_euler() || !sampled_radio && !analytic && !seed.supports_game_stage() {
+            if policy.backward_euler() || !sampled_radio && !analytic && !seed.supports_game_stage()
+            {
                 next = next.min(seed.accepted.sampler.next_time());
             }
             let step = next - start;
@@ -73,7 +81,7 @@ impl TransientCircuit {
             } else if sampled_radio {
                 seed.broadcast_window(next, accuracy).await
             } else if analytic {
-                seed.constant_trial(next).await
+                seed.constant_trial(next, accuracy.gameplay()).await
             } else if let Some(hz) = envelope {
                 seed.envelope_window(next, hz, accuracy, policy).await
             } else if at_floor && next <= seed.accepted.sampler.next_time() {
@@ -89,11 +97,17 @@ impl TransientCircuit {
                 Ok(t) if t.error <= 1.0 => t,
                 Err(error) if !error.retryable() => return Err(error),
                 Ok(_) | Err(_) => {
-                    if !at_floor && let Some(shorter) = reduced_step(start, next, step * 0.5, accuracy.minimum_step) {
+                    if !at_floor
+                        && let Some(shorter) =
+                            reduced_step(start, next, step * 0.5, accuracy.minimum_step)
+                    {
                         suggested = shorter;
                         continue;
                     }
-                    let reason = crate::solver::progress::accuracy_failure("Unit cannot reduce the failed trial endpoint", &self.branches);
+                    let reason = crate::solver::progress::accuracy_failure(
+                        "Unit cannot reduce the failed trial endpoint",
+                        &self.branches,
+                    );
                     return Err(crate::solver::permanent(&reason));
                 }
             };
@@ -117,14 +131,18 @@ impl TransientCircuit {
                 .unwrap_or(trial.end);
             let event = crossed(&point);
             if point.time_seconds <= start || point.time_seconds > next {
-                return Err(crate::solver::permanent("Invalid fault-domain unit boundary"));
+                return Err(crate::solver::permanent(
+                    "Invalid fault-domain unit boundary",
+                ));
             }
             point
                 .measurements
                 .prepend_window(&self.accepted.measurements)?;
             self.commit_owned_candidate(point);
             if keep_prefix {
-                if prefix.len()==4 {prefix.pop_front();}
+                if prefix.len() == 4 {
+                    prefix.pop_front();
+                }
                 prefix.push_back(self.accepted.clone());
             }
             if event {
@@ -142,14 +160,16 @@ impl TransientCircuit {
     ) -> Result<Trial, SolveError> {
         let plans = self.plans.get().unwrap();
         policies.resize(plans.islands.len(), GameStepPolicy::default());
-        let mut prefixes=vec![std::collections::VecDeque::new();plans.islands.len()];
+        let mut prefixes = vec![std::collections::VecDeque::new(); plans.islands.len()];
         loop {
             let mut result = self.accepted.clone();
             result.energy.stored_joules = 0.0;
-            result.operating_point.power_balance_watts = 0.0;
+            std::sync::Arc::make_mut(&mut result.operating_point).power_balance_watts = 0.0;
             let mut boundary = end;
             let mut representative: Option<(&Island, AcceptedState, bool)> = None;
-            for ((island, prefix), policy) in plans.islands.iter().zip(&mut prefixes).zip(&mut *policies) {
+            for ((island, prefix), policy) in
+                plans.islands.iter().zip(&mut prefixes).zip(&mut *policies)
+            {
                 if let Some((previous, state, backward_euler)) = &representative
                     && *backward_euler == policy.backward_euler()
                     && island.same_equations_as_previous
@@ -190,11 +210,23 @@ impl TransientCircuit {
                         .analytic_interval(unit.accepted.time_seconds, end, &curves)
                         .await?;
                     rc.advance(unit, end).await?
-                } else if !policy.backward_euler() && let Some(response) = &island.two_state
-                    && let Some(state) = response.advance(&unit, end, Accuracy { energy: accuracy.energy / plans.islands.len() as f64, ..accuracy }).await {
+                } else if !policy.backward_euler()
+                    && let Some(response) = &island.two_state
+                    && let Some(state) = response
+                        .advance(
+                            &unit,
+                            end,
+                            Accuracy {
+                                energy: accuracy.energy / plans.islands.len() as f64,
+                                ..accuracy
+                            },
+                        )
+                        .await
+                {
                     state
                 } else {
-                    unit.advance_unit(end, accuracy, prefix, plans.protected > 0, policy).await?
+                    unit.advance_unit(end, accuracy, prefix, plans.protected > 0, policy)
+                        .await?
                 };
                 if state.time_seconds < end {
                     boundary = state.time_seconds;
@@ -214,10 +246,8 @@ impl TransientCircuit {
                         slot.clone_from(channel);
                     }
                 }
-                result
-                    .operating_point
-                    .voltages
-                    .extend(&state.operating_point.voltages);
+                let output = std::sync::Arc::make_mut(&mut result.operating_point);
+                output.voltages.extend(&state.operating_point.voltages);
                 result.source_phases.extend(&state.source_phases);
                 for ((&i, p), m) in island
                     .indices
@@ -225,7 +255,7 @@ impl TransientCircuit {
                     .zip(&state.operating_point.branches)
                     .zip(&state.measurements.branches)
                 {
-                    result.operating_point.branches[i].clone_from(p);
+                    output.branches[i].clone_from(p);
                     result.measurements.branches[i].clone_from(m);
                 }
                 representative = Some((island, state, policy.backward_euler()));

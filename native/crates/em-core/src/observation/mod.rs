@@ -7,6 +7,36 @@ use em_protocol::contract::{Diagnostic, Reading};
 pub mod periodicity;
 pub mod waveform;
 
+/// Only game meters keep a sub-ULP carry across windows. Physical work and the
+/// snapshot remain f64 joules. Q64.64 has an exact binary conversion factor.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MeterCounter {
+    units: i128,
+    fraction: f64,
+}
+
+impl MeterCounter {
+    const SCALE: f64 = (1_u128 << 64) as f64;
+
+    fn joules(self) -> f64 {
+        (self.units as f64 + self.fraction) / Self::SCALE
+    }
+
+    fn add(&mut self, joules: f64) -> Option<()> {
+        let scaled = joules * Self::SCALE;
+        if !(0.0..i128::MAX as f64).contains(&scaled) {
+            return None;
+        }
+        let fraction = self.fraction + scaled.fract();
+        self.units = self
+            .units
+            .checked_add(scaled as i128)?
+            .checked_add(fraction as i128)?;
+        self.fraction = fraction.fract();
+        Some(())
+    }
+}
+
 /// Use the backward Euler ledger's endpoint quadrature. Peaks are maxima among accepted samples.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BranchMoments {
@@ -88,15 +118,43 @@ impl BranchMoments {
         })
     }
 
-    fn reset_window(&mut self) {
-        *self = Self {
+    pub(crate) fn seed_meter(&self, counters: &mut [MeterCounter; 3]) -> bool {
+        for (counter, &base) in counters.iter_mut().zip(&self.fields()[9..]) {
+            if counter.joules() != base {
+                *counter = MeterCounter::default();
+                if counter.add(base).is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn finish_meter(&mut self, counters: &mut [MeterCounter; 3]) -> bool {
+        let mut next = *counters;
+        for (counter, &increment) in next.iter_mut().zip(&self.fields()[6..9]) {
+            if counter.add(increment).is_none() {
+                return false;
+            }
+        }
+        *counters = next;
+        [
+            self.total_absorbed_joules,
+            self.total_returned_joules,
+            self.total_dissipated_joules,
+        ] = next.map(MeterCounter::joules);
+        true
+    }
+
+    fn fresh_window(&self) -> Self {
+        Self {
             pilot_quadrature: self.pilot_quadrature.map(|[time, ..]| [time, 0.0, 0.0]),
             periodicity: self.periodicity,
             total_absorbed_joules: self.total_absorbed_joules,
             total_returned_joules: self.total_returned_joules,
             total_dissipated_joules: self.total_dissipated_joules,
             ..Self::default()
-        };
+        }
     }
 
     pub(crate) fn integrate(
@@ -108,8 +166,41 @@ impl BranchMoments {
         self.integrate_stage(before, after, h, h, None)
     }
 
-    pub(crate) fn integrate_stage(&mut self, before: &BranchOperatingPoint, after: &BranchOperatingPoint,
-        h: f64, physical_seconds: f64, work: Option<(f64, f64)>) -> Result<(), Diagnostic> {
+    pub(crate) fn integrate_stage(
+        &mut self,
+        before: &BranchOperatingPoint,
+        after: &BranchOperatingPoint,
+        h: f64,
+        physical_seconds: f64,
+        work: Option<(f64, f64)>,
+    ) -> Result<(), Diagnostic> {
+        self.integrate_signal(
+            [before.voltage, before.current],
+            [after.voltage, after.current],
+            h,
+            physical_seconds,
+        )?;
+        self.integrate_work(after, h, work)
+    }
+
+    pub(crate) fn integrate_constant(
+        &mut self,
+        point: &BranchOperatingPoint,
+        signal: [f32; 2],
+        seconds: f64,
+    ) -> Result<(), Diagnostic> {
+        let signal = signal.map(f64::from);
+        self.integrate_signal(signal, signal, seconds, seconds)?;
+        self.integrate_work(point, seconds, None)
+    }
+
+    fn integrate_signal(
+        &mut self,
+        [old_voltage, old_current]: [f64; 2],
+        [voltage, current]: [f64; 2],
+        h: f64,
+        physical_seconds: f64,
+    ) -> Result<(), Diagnostic> {
         if let Some([time, cosine, sine]) = &mut self.pilot_quadrature {
             let start = *time;
             *time += physical_seconds;
@@ -117,25 +208,33 @@ impl BranchMoments {
             if *time > 0.01 && physical_seconds > 0.0 {
                 let weight = h * ((*time - start.max(0.01)) / physical_seconds);
                 let (s, c) = (std::f64::consts::TAU * 50.0 * *time).sin_cos();
-                *cosine += weight * after.voltage * c;
-                *sine += weight * after.voltage * s;
+                *cosine += weight * voltage * c;
+                *sine += weight * voltage * s;
             }
         }
-        self.periodicity.integrate(before.voltage, after.voltage, physical_seconds)?;
-        self.voltage_seconds += h * after.voltage;
-        self.current_seconds += h * after.current;
-        self.voltage_squared_seconds += h * after.voltage * after.voltage;
-        self.current_squared_seconds += h * after.current * after.current;
-        self.peak_voltage = self
-            .peak_voltage
-            .max(before.voltage.abs())
-            .max(after.voltage.abs());
-        self.peak_current = self
-            .peak_current
-            .max(before.current.abs())
-            .max(after.current.abs());
-        let (absorbed, returned) = work.unwrap_or_else(||
-            (h * after.observed_watts.max(0.0), h * (-after.observed_watts).max(0.0)));
+        self.periodicity
+            .integrate(old_voltage, voltage, physical_seconds)?;
+        self.voltage_seconds += h * voltage;
+        self.current_seconds += h * current;
+        self.voltage_squared_seconds += h * voltage * voltage;
+        self.current_squared_seconds += h * current * current;
+        self.peak_voltage = self.peak_voltage.max(old_voltage.abs()).max(voltage.abs());
+        self.peak_current = self.peak_current.max(old_current.abs()).max(current.abs());
+        Ok(())
+    }
+
+    fn integrate_work(
+        &mut self,
+        after: &BranchOperatingPoint,
+        h: f64,
+        work: Option<(f64, f64)>,
+    ) -> Result<(), Diagnostic> {
+        let (absorbed, returned) = work.unwrap_or_else(|| {
+            (
+                h * after.observed_watts.max(0.0),
+                h * (-after.observed_watts).max(0.0),
+            )
+        });
         let dissipated = h * after.dissipated_watts;
         self.absorbed_joules += absorbed;
         self.returned_joules += returned;
@@ -165,11 +264,21 @@ impl Measurements {
         }
     }
 
+    /// Start a trial without copying the previous window's integrals and peaks.
+    pub(crate) fn trial_window(&self, time: f64) -> Self {
+        Self {
+            window_start: time,
+            branches: self
+                .branches
+                .iter()
+                .map(BranchMoments::fresh_window)
+                .collect(),
+        }
+    }
+
     pub fn reset_window(&mut self, time: f64) {
         self.window_start = time;
-        self.branches
-            .iter_mut()
-            .for_each(BranchMoments::reset_window);
+        self.branches.iter_mut().for_each(|m| *m = m.fresh_window());
     }
 
     /// Join adjacent windows on one trajectory. The trial seed already includes prefix lifetime

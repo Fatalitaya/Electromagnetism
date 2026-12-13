@@ -88,7 +88,7 @@ final class WorldInputHistory {
     }
     SimulationCoordinator.Frame restoreAcceptedPrefix(byte[] payload) {
         var reader=new NativeWireCodec.Reader(payload,CHECKPOINT_BYTES);
-        // Older history records begin with capture cursors and a pause reason.
+        // Skip the capture cursors and pause reason. Only the installed frame and pending effects survive.
         for(int i=0;i<4;i++)reader.number();
         reader.string();
         var installed=reader.count(1)==0?null:decodeFrame(reader.blob());

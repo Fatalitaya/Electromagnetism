@@ -53,9 +53,20 @@ pub(crate) fn sin_cos(angle: f64) -> (f64, f64) {
     (s * cd + c * sd, c * cd - s * sd)
 }
 
+// exp(-746) is below half the smallest f64 subnormal.
+pub(super) const EXP_UNDERFLOW: f64 = -746.0;
+
 // Expand around the nearest tabulated voltage. Return the current and the analytic
 // derivative of that same polynomial. The zero anchor preserves sub-ulp forward currents.
 pub(crate) fn junction_exponent(x: f64) -> (f64, f64) {
+    if x <= EXP_UNDERFLOW {
+        return (-1.0, 0.0);
+    }
+    // exp(-38) is below half the spacing from -1 toward zero. The
+    // differential conductance still needs the unrounded exponential.
+    if x <= -38.0 {
+        return (-1.0, x.exp());
+    }
     if !(-32.0..=32.0).contains(&x) {
         return (x.exp_m1(), x.exp());
     }

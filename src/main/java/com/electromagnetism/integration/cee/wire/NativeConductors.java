@@ -58,30 +58,38 @@ public final class NativeConductors {
                 }
                 double ohms=wire.wireType().getResistance()*length;
                 if(!Double.isFinite(ohms)||ohms<=0)throw new IllegalArgumentException("Conductor resistance must be positive and finite");
-                var parameters=new HashMap<>(thermal(Math.max(1e-5,ohms),length));
-                var extra=new ArrayList<PortId>();var positions=new ArrayList<Double>();positions.add(0.0);positions.add(1.0);
-                var cuts=geometry.cuts.stream()
-                        .filter(cut -> stableTaps.containsKey(cut.node()) || !removedCollector(sd, cut))
-                        .sorted(Comparator.comparingDouble(WireSimulationState.CutWireEntry::point).thenComparing(c->{var semantic=stableTaps.get(c.node());if(semantic==null)throw new IllegalArgumentException("Unidentified conductor cut owner");return semantic;})).toList();
-                var groups=new HashMap<Float,PortId>();
-                for(var cut:cuts) {
-                    float fraction=cut.point();if(!Float.isFinite(fraction)||fraction<0||fraction>1)throw new IllegalArgumentException("Invalid conductor contact position");
-                    PortId port=fraction==0?a:fraction==1?b:groups.get(fraction);
-                    if(port==null) {
-                        if(extra.size()>=30)throw new IllegalArgumentException("Conductor contact count exceeds 30");
-                        var semantic=stableTaps.get(cut.node());
-                        if(semantic==null)throw new IllegalArgumentException("No stable owner for conductor cut: "+cut.handle().name);
-                        UUID instance=UUID.nameUUIDFromBytes((id+"/tap/"+semantic).getBytes(StandardCharsets.UTF_8));
-                        var owner=new DeviceId(instance,0);if(!identities.add(owner))throw new IllegalArgumentException("Duplicate conductor contact identity");
-                        port=new PortId(owner,0);devices.add(new DeviceInput(owner,"ports",List.of(port),Map.of()));
-                        groups.put(fraction,port);extra.add(port);positions.add((double)fraction);
+                var wireParameters = thermal(Math.max(1e-5, ohms), length);
+                if (geometry.cuts.isEmpty()) {
+                    branches.add(new Branch(id, a, b, "thermal_fuse", wireParameters));
+                } else {
+                    var extra=new ArrayList<PortId>();var positions=new ArrayList<Double>();positions.add(0.0);positions.add(1.0);
+                    var cuts=geometry.cuts.stream()
+                            .filter(cut -> stableTaps.containsKey(cut.node()) || !removedCollector(sd, cut))
+                            .sorted(Comparator.comparingDouble(WireSimulationState.CutWireEntry::point).thenComparing(c->{var semantic=stableTaps.get(c.node());if(semantic==null)throw new IllegalArgumentException("Unidentified conductor cut owner");return semantic;})).toList();
+                    var groups=new HashMap<Float,PortId>();
+                    for(var cut:cuts) {
+                        float fraction=cut.point();if(!Float.isFinite(fraction)||fraction<0||fraction>1)throw new IllegalArgumentException("Invalid conductor contact position");
+                        PortId port=fraction==0?a:fraction==1?b:groups.get(fraction);
+                        if(port==null) {
+                            if(extra.size()>=30)throw new IllegalArgumentException("Conductor contact count exceeds 30");
+                            var semantic=stableTaps.get(cut.node());
+                            if(semantic==null)throw new IllegalArgumentException("No stable owner for conductor cut: "+cut.handle().name);
+                            UUID instance=UUID.nameUUIDFromBytes((id+"/tap/"+semantic).getBytes(StandardCharsets.UTF_8));
+                            var owner=new DeviceId(instance,0);if(!identities.add(owner))throw new IllegalArgumentException("Duplicate conductor contact identity");
+                            port=new PortId(owner,0);devices.add(new DeviceInput(owner,"ports",List.of(port),Map.of()));
+                            groups.put(fraction,port);extra.add(port);positions.add((double)fraction);
+                        }
+                        var previous=taps.put(cut.node(),port);if(previous!=null&&!previous.equals(port))throw new IllegalArgumentException("Contact node belongs to two conductors");
                     }
-                    var previous=taps.put(cut.node(),port);if(previous!=null&&!previous.equals(port))throw new IllegalArgumentException("Contact node belongs to two conductors");
-                }
-                if(extra.isEmpty())branches.add(new Branch(id,a,b,"thermal_fuse",parameters));
-                else {
-                    parameters.put("portCount",(double)(2+extra.size()));for(int i=0;i<32;i++)parameters.put("position"+i,i<positions.size()?positions.get(i):0.0);
-                    branches.add(new Branch(id,a,b,"tapped_wire",parameters,extra));
+                    if (extra.isEmpty()) {
+                        branches.add(new Branch(id, a, b, "thermal_fuse", wireParameters));
+                    } else {
+                        var parameters = new HashMap<>(wireParameters);
+                        parameters.put("portCount", (double) (2 + extra.size()));
+                        for (int i = 0; i < 32; i++)
+                            parameters.put("position" + i, i < positions.size() ? positions.get(i) : 0.0);
+                        branches.add(new Branch(id, a, b, "tapped_wire", parameters, extra));
+                    }
                 }
                 if(owners.putIfAbsent(id,connection)!=null)throw new IllegalArgumentException("Duplicate conductor identity");
                 if(geometry.isCatenary)catenary.add(id);

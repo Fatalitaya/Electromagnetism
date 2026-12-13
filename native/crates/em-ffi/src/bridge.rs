@@ -26,9 +26,21 @@ struct Entry {
     session: Mutex<CircuitSession>,
     continuation: Mutex<Option<(Vec<u8>, em_protocol::contract::Revision, TickContinuation)>>,
     staged: Mutex<Option<(em_protocol::contract::Revision, CircuitSession)>>,
-    retained: Mutex<Option<(em_protocol::contract::Revision, CircuitSession, Option<(Vec<u8>,Vec<u8>)>)>>,
-    decision: Mutex<Option<(em_protocol::contract::Revision, em_protocol::contract::Revision, bool)>>,
-    tick_receipt: Mutex<Option<(Vec<u8>,Vec<u8>)>>,
+    retained: Mutex<
+        Option<(
+            em_protocol::contract::Revision,
+            CircuitSession,
+            Option<(Vec<u8>, Vec<u8>)>,
+        )>,
+    >,
+    decision: Mutex<
+        Option<(
+            em_protocol::contract::Revision,
+            em_protocol::contract::Revision,
+            bool,
+        )>,
+    >,
+    tick_receipt: Mutex<Option<(Vec<u8>, Vec<u8>)>>,
     cancelled: AtomicBool,
     closed: AtomicBool,
 }
@@ -81,56 +93,126 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
             // Release the registry lock before waiting for the session to avoid reversing
             // destruction's lock order.
             let registered = registry().lock().map_err(|_| "Registry quarantined")?;
-            let mut sources = request.sources.clone();sources.sort_by_key(|(handle,_)| *handle);
-            if sources.windows(2).any(|pair| pair[0].0 == pair[1].0) { return Err("Duplicate repartition source".into()); }
-            let entries = sources.iter().map(|(handle,_)| registered.entries.get(handle).cloned().ok_or("Unknown repartition source"))
-                .collect::<Result<Vec<_>,_>>()?;
+            let mut sources = request.sources.clone();
+            sources.sort_by_key(|(handle, _)| *handle);
+            if sources.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err("Duplicate repartition source".into());
+            }
+            let entries = sources
+                .iter()
+                .map(|(handle, _)| {
+                    registered
+                        .entries
+                        .get(handle)
+                        .cloned()
+                        .ok_or("Unknown repartition source")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             drop(registered);
-            let guards = entries.iter().map(|e| e.session.lock().map_err(|_| "Session quarantined")).collect::<Result<Vec<_>,_>>()?;
+            let guards = entries
+                .iter()
+                .map(|e| e.session.lock().map_err(|_| "Session quarantined"))
+                .collect::<Result<Vec<_>, _>>()?;
             for entry in &entries {
-                if entry.staged.lock().map_err(|_| "Tick candidate quarantined")?.is_some()
-                    || entry.retained.lock().map_err(|_| "Retained candidate quarantined")?.is_some()
-                    || entry.continuation.lock().map_err(|_| "Tick continuation quarantined")?.is_some() {
+                if entry
+                    .staged
+                    .lock()
+                    .map_err(|_| "Tick candidate quarantined")?
+                    .is_some()
+                    || entry
+                        .retained
+                        .lock()
+                        .map_err(|_| "Retained candidate quarantined")?
+                        .is_some()
+                    || entry
+                        .continuation
+                        .lock()
+                        .map_err(|_| "Tick continuation quarantined")?
+                        .is_some()
+                {
                     return Err("Repartition requires resolved source ticks".into());
                 }
             }
             let mut registry = registry().lock().map_err(|_| "Registry quarantined")?;
-            for ((handle,_),entry) in sources.iter().zip(&entries) {
-                if entry.closed.load(Ordering::Acquire) || entry.cancelled.load(Ordering::Acquire)
-                    || !registry.entries.get(handle).is_some_and(|current| Arc::ptr_eq(current,entry)) {
+            for ((handle, _), entry) in sources.iter().zip(&entries) {
+                if entry.closed.load(Ordering::Acquire)
+                    || entry.cancelled.load(Ordering::Acquire)
+                    || !registry
+                        .entries
+                        .get(handle)
+                        .is_some_and(|current| Arc::ptr_eq(current, entry))
+                {
                     return Err("Repartition source changed ownership".into());
                 }
             }
-            if registry.entries.len() - sources.len() + request.targets.len() > 64 { return Err("Live session limit exceeded".into()); }
-            for (revision,_) in &request.targets {
-                if registry.entries.values().any(|entry| entry.identity == revision.session) { return Err("Destination identity already owned".into()); }
+            if registry.entries.len() - sources.len() + request.targets.len() > 64 {
+                return Err("Live session limit exceeded".into());
             }
-            let inputs = guards.iter().zip(&sources).map(|(session,(_,revision))| (&**session,*revision)).collect::<Vec<_>>();
-            let clock=inputs.iter().map(|(session,_)|session.accepted().time_seconds).fold(0.0,f64::max);
-            let candidates = CircuitSession::repartition(&inputs,&request.targets,clock).map_err(|d| d.reason)?;
-            let last = registry.next.checked_add(candidates.len() as u64).ok_or("Handle space exhausted")?;
+            for (revision, _) in &request.targets {
+                if registry
+                    .entries
+                    .values()
+                    .any(|entry| entry.identity == revision.session)
+                {
+                    return Err("Destination identity already owned".into());
+                }
+            }
+            let inputs = guards
+                .iter()
+                .zip(&sources)
+                .map(|(session, (_, revision))| (&**session, *revision))
+                .collect::<Vec<_>>();
+            let clock = inputs
+                .iter()
+                .map(|(session, _)| session.accepted().time_seconds)
+                .fold(0.0, f64::max);
+            let candidates = CircuitSession::repartition(&inputs, &request.targets, clock)
+                .map_err(|d| d.reason)?;
+            let last = registry
+                .next
+                .checked_add(candidates.len() as u64)
+                .ok_or("Handle space exhausted")?;
             let first = registry.next + 1;
-            for (handle,_) in &sources { registry.entries.remove(handle); }
-            for entry in &entries { entry.closed.store(true,Ordering::Release); }
+            for (handle, _) in &sources {
+                registry.entries.remove(handle);
+            }
+            for entry in &entries {
+                entry.closed.store(true, Ordering::Release);
+            }
             w.u32(candidates.len() as u32);
-            for (index,session) in candidates.into_iter().enumerate() {
-                let handle = first + index as u64;let identity = session.revision().session;
-                registry.entries.insert(handle,Arc::new(Entry { identity,session:Mutex::new(session),continuation:Mutex::default(),staged:Mutex::default(),retained:Mutex::default(),decision:Mutex::default(),tick_receipt:Mutex::default(),cancelled:AtomicBool::new(false),closed:AtomicBool::new(false) }));
+            for (index, session) in candidates.into_iter().enumerate() {
+                let handle = first + index as u64;
+                let identity = session.revision().session;
+                registry.entries.insert(
+                    handle,
+                    Arc::new(Entry {
+                        identity,
+                        session: Mutex::new(session),
+                        continuation: Mutex::default(),
+                        staged: Mutex::default(),
+                        retained: Mutex::default(),
+                        decision: Mutex::default(),
+                        tick_receipt: Mutex::default(),
+                        cancelled: AtomicBool::new(false),
+                        closed: AtomicBool::new(false),
+                    }),
+                );
                 w.u64(handle);
             }
             registry.next = last;
         }
         Command::InspectSnapshot(bytes) => {
-            let mut reader=Reader::new(&bytes)?;
-            if reader.u32()? > 1 {return Err("Invalid snapshot cancellation flag".into());}
-            let snapshot=reader.blob()?;
+            let mut reader = Reader::new(&bytes)?;
+            if reader.u32()? > 1 {
+                return Err("Invalid snapshot cancellation flag".into());
+            }
+            let snapshot = reader.blob()?;
             reader.finish()?;
-            let session=CircuitSession::from_snapshot(&snapshot).map_err(|d|d.reason)?;
+            let session = CircuitSession::from_snapshot(&snapshot).map_err(|d| d.reason)?;
             w.revision(session.revision());
             w.f64(session.accepted().time_seconds);
         }
         Command::Info => {
-
             w.u64(1);
         }
         Command::Create {
@@ -301,86 +383,194 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                     if entry.closed.load(Ordering::Acquire) {
                         return Err("Closed session".into());
                     }
-                    if let Command::RetainTick {base,candidate,restore} = command {
-                        if session.revision()!=base {return Err("Stale retained tick base".into());}
-                        let mut staged=entry.staged.lock().map_err(|_| "Tick candidate quarantined")?;
-                        let mut retained=entry.retained.lock().map_err(|_| "Retained candidate quarantined")?;
-                        let mut receipt=entry.tick_receipt.lock().map_err(|_| "Tick receipt quarantined")?;
-                        let active=staged.as_ref().is_some_and(|(b,s)| *b==base && s.revision()==candidate);
-                        let parked=retained.as_ref().is_some_and(|(b,s,_)| *b==base && s.revision()==candidate);
+                    if let Command::RetainTick {
+                        base,
+                        candidate,
+                        restore,
+                    } = command
+                    {
+                        if session.revision() != base {
+                            return Err("Stale retained tick base".into());
+                        }
+                        let mut staged = entry
+                            .staged
+                            .lock()
+                            .map_err(|_| "Tick candidate quarantined")?;
+                        let mut retained = entry
+                            .retained
+                            .lock()
+                            .map_err(|_| "Retained candidate quarantined")?;
+                        let mut receipt = entry
+                            .tick_receipt
+                            .lock()
+                            .map_err(|_| "Tick receipt quarantined")?;
+                        let active = staged
+                            .as_ref()
+                            .is_some_and(|(b, s)| *b == base && s.revision() == candidate);
+                        let parked = retained
+                            .as_ref()
+                            .is_some_and(|(b, s, _)| *b == base && s.revision() == candidate);
                         if restore {
-                            if active && retained.is_none() {return Ok(w.0);}
-                            if !parked || staged.is_some() {return Err("Cannot restore retained candidate".into());}
-                            let (b,s,r)=retained.take().unwrap();
-                            *staged=Some((b,s));
-                            *receipt=r;
+                            if active && retained.is_none() {
+                                return Ok(w.0);
+                            }
+                            if !parked || staged.is_some() {
+                                return Err("Cannot restore retained candidate".into());
+                            }
+                            let (b, s, r) = retained.take().unwrap();
+                            *staged = Some((b, s));
+                            *receipt = r;
                         } else {
-                            if parked && staged.is_none() {return Ok(w.0);}
-                            if !active || retained.is_some() {return Err("Cannot retain staged candidate".into());}
-                            let (b,s)=staged.take().unwrap();
-                            *retained=Some((b,s,receipt.take()));
+                            if parked && staged.is_none() {
+                                return Ok(w.0);
+                            }
+                            if !active || retained.is_some() {
+                                return Err("Cannot retain staged candidate".into());
+                            }
+                            let (b, s) = staged.take().unwrap();
+                            *retained = Some((b, s, receipt.take()));
                         }
                         return Ok(w.0);
                     }
-                    if let Command::ResolveTick { base, candidate, accept } = command {
-                        let mut slot = entry.staged.lock().map_err(|_| "Tick candidate quarantined")?;
-                        let mut decision=entry.decision.lock().map_err(|_| "Tick decision quarantined")?;
-                        if let Some((old_base, old_candidate, old_accept))=*decision
-                            && (old_base,old_candidate)==(base,candidate) {
-                            return if old_accept==accept { Ok(w.0) } else { Err("Conflicting tick decision".into()) };
+                    if let Command::ResolveTick {
+                        base,
+                        candidate,
+                        accept,
+                    } = command
+                    {
+                        let mut slot = entry
+                            .staged
+                            .lock()
+                            .map_err(|_| "Tick candidate quarantined")?;
+                        let mut decision = entry
+                            .decision
+                            .lock()
+                            .map_err(|_| "Tick decision quarantined")?;
+                        if let Some((old_base, old_candidate, old_accept)) = *decision
+                            && (old_base, old_candidate) == (base, candidate)
+                        {
+                            return if old_accept == accept {
+                                Ok(w.0)
+                            } else {
+                                Err("Conflicting tick decision".into())
+                            };
                         }
-                        if !accept && session.revision()==base {
-                            let mut retained=entry.retained.lock().map_err(|_| "Retained candidate quarantined")?;
-                            if retained.as_ref().is_some_and(|(b,s,_)| *b==base && s.revision()==candidate) {
+                        if !accept && session.revision() == base {
+                            let mut retained = entry
+                                .retained
+                                .lock()
+                                .map_err(|_| "Retained candidate quarantined")?;
+                            if retained
+                                .as_ref()
+                                .is_some_and(|(b, s, _)| *b == base && s.revision() == candidate)
+                            {
                                 retained.take();
-                                *decision=Some((base,candidate,false));
+                                *decision = Some((base, candidate, false));
                                 return Ok(w.0);
                             }
                         }
-                        if !accept && slot.is_none() && session.revision()==base {
-                            let mut pending=entry.continuation.lock().map_err(|_| "Tick continuation quarantined")?;
-                            if let Some((key,r,_))=pending.as_ref() {
-                                if *r!=base || !matches!(wire::decode(key)?.command,Command::Tick {revision,base:Some(b),..}
-                                    if revision==candidate && b==base) {return Err("Stale abort request".into());}
+                        if !accept && slot.is_none() && session.revision() == base {
+                            let mut pending = entry
+                                .continuation
+                                .lock()
+                                .map_err(|_| "Tick continuation quarantined")?;
+                            if let Some((key, r, _)) = pending.as_ref() {
+                                if *r != base
+                                    || !matches!(wire::decode(key)?.command,Command::Tick {revision,base:Some(b),..}
+                                    if revision==candidate && b==base)
+                                {
+                                    return Err("Stale abort request".into());
+                                }
                                 pending.take();
-                            } else { return Err("No matching candidate to discard".into()); }
-                            *decision=Some((base,candidate,false));
+                            } else {
+                                return Err("No matching candidate to discard".into());
+                            }
+                            *decision = Some((base, candidate, false));
                             return Ok(w.0);
                         }
-                        if session.revision() != base || !slot.as_ref().is_some_and(|(r, s)| *r == base && s.revision() == candidate) {
+                        if session.revision() != base
+                            || !slot
+                                .as_ref()
+                                .is_some_and(|(r, s)| *r == base && s.revision() == candidate)
+                        {
                             return Err("Staged tick revision conflict".into());
                         }
                         let (_, next) = slot.take().unwrap();
                         if accept {
-                            entry.retained.lock().map_err(|_| "Retained candidate quarantined")?.take();
+                            entry
+                                .retained
+                                .lock()
+                                .map_err(|_| "Retained candidate quarantined")?
+                                .take();
                             *session = next;
                         }
-                        *decision=Some((base,candidate,accept));
+                        *decision = Some((base, candidate, accept));
                         return Ok(w.0);
                     }
-                    if let Command::Tick { staged, base, revision, world_tick, offset, seconds, edits } = command {
-                        let mut receipt=entry.tick_receipt.lock().map_err(|_| "Tick receipt quarantined")?;
-                        if session.revision()==revision && let Some((request,response))=receipt.as_ref() && request==bytes {
+                    if let Command::Tick {
+                        staged,
+                        base,
+                        revision,
+                        world_tick,
+                        offset,
+                        seconds,
+                        edits,
+                    } = command
+                    {
+                        let mut receipt = entry
+                            .tick_receipt
+                            .lock()
+                            .map_err(|_| "Tick receipt quarantined")?;
+                        if session.revision() == revision
+                            && let Some((request, response)) = receipt.as_ref()
+                            && request == bytes
+                        {
                             return Ok(response.clone());
                         }
-                        if base.is_some_and(|r| r != session.revision()) { return Err("Stale tick base".into()); }
-                        let mut prepared = entry.staged.lock().map_err(|_| "Tick candidate quarantined")?;
+                        if base.is_some_and(|r| r != session.revision()) {
+                            return Err("Stale tick base".into());
+                        }
+                        let mut prepared = entry
+                            .staged
+                            .lock()
+                            .map_err(|_| "Tick candidate quarantined")?;
                         if prepared.is_some() {
-                            if let Some((request,response))=receipt.as_ref() && request==bytes { return Ok(response.clone()); }
+                            if let Some((request, response)) = receipt.as_ref()
+                                && request == bytes
+                            {
+                                return Ok(response.clone());
+                            }
                             return Err("Previous tick awaits disposition".into());
                         }
-                        if let Some((_,held,_))=entry.retained.lock().map_err(|_| "Retained candidate quarantined")?.as_ref()
-                            && (!staged || revision.sequence<=held.revision().sequence) {return Err("Invalid alternate candidate revision".into());}
-                        let start=world_tick as f64*0.05+offset;
-                        if start+1e-9<session.accepted().time_seconds {
+                        if let Some((_, held, _)) = entry
+                            .retained
+                            .lock()
+                            .map_err(|_| "Retained candidate quarantined")?
+                            .as_ref()
+                            && (!staged || revision.sequence <= held.revision().sequence)
+                        {
+                            return Err("Invalid alternate candidate revision".into());
+                        }
+                        let start = world_tick as f64 * 0.05 + offset;
+                        if start + 1e-9 < session.accepted().time_seconds {
                             return Err("Tick transaction overlaps committed physics".into());
                         }
-                        let mut slot = entry.continuation.lock().map_err(|_| "Tick continuation quarantined")?;
-                        let remaining = || deadline.map_or(u64::MAX, |end|
-                            end.saturating_duration_since(std::time::Instant::now()).as_nanos() as u64);
+                        let mut slot = entry
+                            .continuation
+                            .lock()
+                            .map_err(|_| "Tick continuation quarantined")?;
+                        let remaining = || {
+                            deadline.map_or(u64::MAX, |end| {
+                                end.saturating_duration_since(std::time::Instant::now())
+                                    .as_nanos() as u64
+                            })
+                        };
                         if let Some((key, owner, _)) = slot.as_ref()
-                            && (key != bytes || *owner != session.revision()) {
-                            return Err("Tick continuation belongs to different inputs or revision".into());
+                            && (key != bytes || *owner != session.revision())
+                        {
+                            return Err(
+                                "Tick continuation belongs to different inputs or revision".into(),
+                            );
                         }
                         if remaining() == 0 {
                             slot.take();
@@ -393,31 +583,67 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                         let mut continuation = if let Some((_, _, pending)) = slot.take() {
                             pending
                         } else {
-                            if let Some((previous_base,previous_candidate,_))=*entry.decision.lock().map_err(|_| "Tick decision quarantined")?
-                                && base==Some(previous_base) && revision.sequence<=previous_candidate.sequence {
+                            if let Some((previous_base, previous_candidate, _)) = *entry
+                                .decision
+                                .lock()
+                                .map_err(|_| "Tick decision quarantined")?
+                                && base == Some(previous_base)
+                                && revision.sequence <= previous_candidate.sequence
+                            {
                                 return Err("Expired candidate revision".into());
                             }
                             capture_tick(&session, bytes, world_tick, revision.sequence, "switch");
                             // A sub-window request includes the committed boundary state
                             // and the real edits for the remainder of this world tick.
                             if offset > 0.0 {
-                                capture_tick(&session, bytes, world_tick, revision.sequence, "subwindow");
+                                capture_tick(
+                                    &session,
+                                    bytes,
+                                    world_tick,
+                                    revision.sequence,
+                                    "subwindow",
+                                );
                             }
-                            if revision.topology != session.revision().topology ||
-                                revision.parameters != session.revision().parameters {
-                                capture_tick(&session, bytes, world_tick, revision.sequence, "edit");
+                            if revision.topology != session.revision().topology
+                                || revision.parameters != session.revision().parameters
+                            {
+                                capture_tick(
+                                    &session,
+                                    bytes,
+                                    world_tick,
+                                    revision.sequence,
+                                    "edit",
+                                );
                             }
-                            prepare_tick(&session, revision, start, offset, seconds, edits, &entry.cancelled, deadline)?
+                            prepare_tick(
+                                &session,
+                                revision,
+                                start,
+                                offset,
+                                seconds,
+                                edits,
+                                &entry.cancelled,
+                                deadline,
+                            )?
                         };
                         static TICK_LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
                         let log = TICK_LOG.get_or_init(|| {
                             let path = std::env::var_os("EM_NATIVE_TICK_LOG")?;
-                            std::fs::OpenOptions::new().create(true).append(true).open(path)
-                                .map(Mutex::new).map_err(|e| eprintln!("Opening native tick log: {e}")).ok()
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(path)
+                                .map(Mutex::new)
+                                .map_err(|e| eprintln!("Opening native tick log: {e}"))
+                                .ok()
                         });
                         let result = if log.is_some() {
-                            em_core::solver::profile_advance(|| continuation.poll_for(&entry.cancelled, remaining().max(1)))
-                        } else { continuation.poll_for(&entry.cancelled, remaining().max(1)) };
+                            em_core::solver::profile_advance(|| {
+                                continuation.poll_for(&entry.cancelled, remaining().max(1))
+                            })
+                        } else {
+                            continuation.poll_for(&entry.cancelled, remaining().max(1))
+                        };
                         if first_slice && (clock.elapsed().as_millis() >= 10 || result.is_err()) {
                             capture_tick(&session, bytes, world_tick, revision.sequence, "slow");
                         }
@@ -425,8 +651,17 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                             // The accepted session is still intact while its candidate is pending.
                             capture_tick(&session, bytes, world_tick, revision.sequence, "stalled");
                         }
-                        if result.as_ref().map_or(true, |r| r.as_ref().is_some_and(|v| v.diagnostic.status == Status::Rejected)) {
-                            capture_tick(&session, bytes, world_tick, revision.sequence, "rejected");
+                        if result.as_ref().map_or(true, |r| {
+                            r.as_ref()
+                                .is_some_and(|v| v.diagnostic.status == Status::Rejected)
+                        }) {
+                            capture_tick(
+                                &session,
+                                bytes,
+                                world_tick,
+                                revision.sequence,
+                                "rejected",
+                            );
                         }
                         if remaining() == 0 {
                             w.u32(2);
@@ -445,39 +680,82 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                         }
                         if let Some(log) = log {
                             use std::io::Write;
-                            let record = format!("tick={world_tick} revision={revision:?} profile={:?} work={:?} status={:?}\n",
-                                continuation.profile, result.work, result.diagnostic.status);
+                            let record = format!(
+                                "tick={world_tick} revision={revision:?} profile={:?} work={:?} status={:?}\n",
+                                continuation.profile, result.work, result.diagnostic.status
+                            );
                             if let Ok(mut file) = log.lock() {
                                 let _ = file.write_all(record.as_bytes());
                             }
                         }
                         let candidate = continuation.into_candidate();
-                        if result.diagnostic.status == Status::Rejected || result.diagnostic.status!=Status::Ready && candidate.pending_events().is_empty() {
-                            w.u32(if result.diagnostic.status==Status::Partial {3} else {2});
+                        if result.diagnostic.status == Status::Rejected
+                            || result.diagnostic.status != Status::Ready
+                                && candidate.pending_events().is_empty()
+                        {
+                            w.u32(if result.diagnostic.status == Status::Partial {
+                                3
+                            } else {
+                                2
+                            });
                             w.string(&result.diagnostic.reason);
                             return Ok(w.0);
                         }
                         if !candidate.pending_events().is_empty() {
-                            capture_tick(&session, bytes, world_tick, revision.sequence, "protection");
+                            capture_tick(
+                                &session,
+                                bytes,
+                                world_tick,
+                                revision.sequence,
+                                "protection",
+                            );
                         }
                         w.u32(1);
                         w.revision(result.revision);
-                        w.f64(result.end-start);
-                        write_work(&mut w,&result);
-                        write_observations(&mut w,candidate.observations(revision).map_err(|d| d.reason)?);
-                        if w.0.len()+16>wire::MAX_BYTES {return Err("Tick observations exceed response limit".into());}
-                        *receipt=Some((bytes.to_vec(),w.0.clone()));
-                        if staged { *prepared = Some((session.revision(), candidate)); } else { *session=candidate; }
+                        w.f64(result.end - start);
+                        write_work(&mut w, &result);
+                        write_observations(
+                            &mut w,
+                            candidate.observations(revision).map_err(|d| d.reason)?,
+                        );
+                        if w.0.len() + 16 > wire::MAX_BYTES {
+                            return Err("Tick observations exceed response limit".into());
+                        }
+                        *receipt = Some((bytes.to_vec(), w.0.clone()));
+                        if staged {
+                            *prepared = Some((session.revision(), candidate));
+                        } else {
+                            *session = candidate;
+                        }
                         return Ok(w.0);
                     }
-                    if !matches!(&command, Command::Snapshot | Command::Read | Command::ReadObservations(_) | Command::AnalyzeAc { .. }) {
-                        if entry.staged.lock().map_err(|_| "Tick candidate quarantined")?.is_some()
-                            || entry.retained.lock().map_err(|_| "Retained candidate quarantined")?.is_some() {
+                    if !matches!(
+                        &command,
+                        Command::Snapshot
+                            | Command::Read
+                            | Command::ReadObservations(_)
+                            | Command::AnalyzeAc { .. }
+                    ) {
+                        if entry
+                            .staged
+                            .lock()
+                            .map_err(|_| "Tick candidate quarantined")?
+                            .is_some()
+                            || entry
+                                .retained
+                                .lock()
+                                .map_err(|_| "Retained candidate quarantined")?
+                                .is_some()
+                        {
                             return Err("Mutation requires a resolved tick".into());
                         }
-                        entry.continuation.lock().map_err(|_| "Tick continuation quarantined")?.take();
+                        entry
+                            .continuation
+                            .lock()
+                            .map_err(|_| "Tick continuation quarantined")?
+                            .take();
                     }
-                    return session_command(command,&entry.cancelled,&mut session);
+                    return session_command(command, &entry.cancelled, &mut session);
                 }
                 _ => unreachable!("handled creation/info"),
             }
@@ -486,26 +764,39 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
     Ok(w.0)
 }
 
-// Each capture contains only the accepted electrical snapshot and one tick request.
-fn capture_tick(session: &CircuitSession, request: &[u8], world_tick: u64, sequence: u64, kind: &str) {
+// replay_tick_file reads a little-endian u64 snapshot length, the accepted snapshot, then the request.
+fn capture_tick(
+    session: &CircuitSession,
+    request: &[u8],
+    world_tick: u64,
+    sequence: u64,
+    kind: &str,
+) {
     use std::io::Write;
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let Some(dir) = DIR.get_or_init(|| std::env::var_os("EM_TICK_CAPTURE_DIR").map(Into::into)) else { return; };
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("EM_TICK_CAPTURE_DIR").map(Into::into))
+    else {
+        return;
+    };
     let id = session.revision().session.0;
-    // An optional marker selects a named experiment before the world-thread switch.
-    // Keep the first request for each event, domain and trigger independently.
+    // The event file arms the switch trigger. Other triggers can also run without it.
     let event = match std::fs::read_to_string(dir.join("event")) {
         Ok(name) => {
             let name = name.trim();
-            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return; }
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return;
+            }
             name.to_owned()
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && kind != "switch" => "default".to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && kind != "switch" => {
+            "default".to_owned()
+        }
         Err(_) => return,
     };
     let group = dir.join(format!("{event}-{:016x}-{:016x}-{kind}", id[0], id[1]));
     let path = group.join(format!("{world_tick}-{sequence}.tick"));
     let save = || -> std::io::Result<()> {
+        // Creating the directory claims the first capture even while the writer is flushing it.
         match std::fs::create_dir(&group) {
             Ok(()) => (),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
@@ -521,51 +812,95 @@ fn capture_tick(session: &CircuitSession, request: &[u8], world_tick: u64, seque
         drop(file);
         std::fs::rename(temporary, &path)
     };
-    if let Err(error) = save() { eprintln!("Tick capture {path:?}: {error}"); }
+    if let Err(error) = save() {
+        eprintln!("Tick capture {path:?}: {error}");
+    }
 }
 
-fn prepare_tick(session: &CircuitSession, revision: em_protocol::contract::Revision,
-    start: f64, offset: f64, seconds: f64, edits: Vec<Command>, cancelled: &AtomicBool, deadline: Option<std::time::Instant>,
+fn prepare_tick(
+    session: &CircuitSession,
+    revision: em_protocol::contract::Revision,
+    start: f64,
+    offset: f64,
+    seconds: f64,
+    edits: Vec<Command>,
+    cancelled: &AtomicBool,
+    deadline: Option<std::time::Instant>,
 ) -> Result<TickContinuation, String> {
-    let mut candidate=session.tick_candidate(start).map_err(|d| d.reason)?;
+    let mut candidate = session.tick_candidate(start).map_err(|d| d.reason)?;
     for mut edit in edits {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err("Tick deadline expired".into());
         }
         match &mut edit {
-            Command::ApplyTopology { accepted_time,.. } | Command::SetParameters { accepted_time,.. } => *accepted_time=start,
+            Command::ApplyTopology { accepted_time, .. }
+            | Command::SetParameters { accepted_time, .. } => *accepted_time = start,
             Command::SetInterval(input) => {
-                input.start=start;
-                input.end=start+seconds;
+                input.start = start;
+                input.end = start + seconds;
                 for value in &mut input.inputs {
-                    if let em_protocol::contract::IntervalValue::Audio { start: audio_start,.. }=&mut value.value {
-                        *audio_start=start-offset;
+                    if let em_protocol::contract::IntervalValue::Audio {
+                        start: audio_start, ..
+                    } = &mut value.value
+                    {
+                        *audio_start = start - offset;
                     }
                 }
             }
             _ => {}
         }
-        session_command(edit,cancelled,&mut candidate)?;
+        session_command(edit, cancelled, &mut candidate)?;
     }
-    let advance=em_protocol::contract::Advance {revision,accepted_start:start,
-        requested_end:start+seconds,max_steps:i32::MAX as u32,budget_nanos:10_000_000};
+    let advance = em_protocol::contract::Advance {
+        revision,
+        accepted_start: start,
+        requested_end: start + seconds,
+        max_steps: i32::MAX as u32,
+        budget_nanos: 10_000_000,
+    };
     Ok(TickContinuation::new(candidate, advance))
 }
 
 /// Reconstruct the same candidate and ordered edits as the JNI tick dispatcher.
 pub fn replay_tick(snapshot: &[u8], request: &[u8]) -> Result<TickContinuation, String> {
     let session = CircuitSession::from_snapshot(snapshot).map_err(|d| d.reason)?;
-    let Command::Tick { base, revision, world_tick, offset, seconds, edits, .. } =
-        wire::decode(request)?.command else { return Err("Expected a tick request".into()); };
-    if base.is_some_and(|r| r != session.revision()) { return Err("Replay base mismatch".into()); }
-    prepare_tick(&session, revision, world_tick as f64 * 0.05 + offset, offset, seconds,
-        edits, &AtomicBool::new(false), None)
+    let Command::Tick {
+        base,
+        revision,
+        world_tick,
+        offset,
+        seconds,
+        edits,
+        ..
+    } = wire::decode(request)?.command
+    else {
+        return Err("Expected a tick request".into());
+    };
+    if base.is_some_and(|r| r != session.revision()) {
+        return Err("Replay base mismatch".into());
+    }
+    prepare_tick(
+        &session,
+        revision,
+        world_tick as f64 * 0.05 + offset,
+        offset,
+        seconds,
+        edits,
+        &AtomicBool::new(false),
+        None,
+    )
 }
 
-fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut CircuitSession) -> Result<Vec<u8>,String> {
-    let mut w=Writer::default();
+fn session_command(
+    command: Command,
+    cancelled_flag: &AtomicBool,
+    session: &mut CircuitSession,
+) -> Result<Vec<u8>, String> {
+    let mut w = Writer::default();
     if let Command::SetInterval(input) = command {
-        if cancelled_flag.load(Ordering::Acquire) { return Err("Cancelled session".into()); }
+        if cancelled_flag.load(Ordering::Acquire) {
+            return Err("Cancelled session".into());
+        }
         session.set_interval(input).map_err(|d| d.reason)?;
         return Ok(w.0);
     }
@@ -605,7 +940,8 @@ fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut 
             session.commit_protection(revision, boundary, ids, destroyed)
         } else {
             session.acknowledge_destruction(revision, time, ids, destroyed)
-        }.map_err(|d| d.reason)?;
+        }
+        .map_err(|d| d.reason)?;
         return Ok(w.0);
     }
     if let Command::ReadObservations(revision) = command {
@@ -639,25 +975,18 @@ fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut 
             .map(|b| {
                 let mut parameters = vec![b.parameter];
                 parameters.extend(b.auxiliary);
-                Element::from_parameters(b.model, &parameters).map(
-                    |element| DcBranch {
-                        additional_ports: b.additional_ports,
-                        id: b.id,
-                        positive: b.positive,
-                        negative: b.negative,
-                        element,
-                    },
-                )
+                Element::from_parameters(b.model, &parameters).map(|element| DcBranch {
+                    additional_ports: b.additional_ports,
+                    id: b.id,
+                    positive: b.positive,
+                    negative: b.negative,
+                    element,
+                })
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|d| d.reason)?;
         if parameter_edit {
-            session.apply_boundary(
-                revision,
-                accepted_time,
-                branches,
-                export_removed_energy,
-            )
+            session.apply_boundary(revision, accepted_time, branches, export_removed_energy)
         } else {
             session.apply_topology_with_disposition(
                 revision,
@@ -681,8 +1010,7 @@ fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut 
         let changes = changes
             .into_iter()
             .map(|(id, model, parameters)| {
-                Element::from_parameters(model, &parameters)
-                    .map(|element| (id, element))
+                Element::from_parameters(model, &parameters).map(|element| (id, element))
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|d| d.reason)?;
@@ -694,9 +1022,7 @@ fn session_command(command: Command, cancelled_flag: &AtomicBool, session: &mut 
     if let Command::AnalyzeAc { hertz, excitations } = command {
         let sources: Vec<_> = excitations
             .into_iter()
-            .map(|(id, [real, imaginary])| {
-                (id, em_core::solver::ac::Phasor { real, imaginary })
-            })
+            .map(|(id, [real, imaginary])| (id, em_core::solver::ac::Phasor { real, imaginary }))
             .collect();
         let result = session.analyze_ac(hertz, &sources).map_err(|d| d.reason)?;
         w.f64(result.hertz);
@@ -828,7 +1154,7 @@ fn write_accepted(w: &mut Writer, result: &em_protocol::contract::Accepted) {
     w.f64(result.start);
     w.f64(result.end);
     w.f64(result.requested_end);
-    write_work(w,result);
+    write_work(w, result);
 }
 
 fn write_work(w: &mut Writer, result: &em_protocol::contract::Accepted) {

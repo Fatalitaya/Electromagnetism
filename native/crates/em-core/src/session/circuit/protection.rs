@@ -3,7 +3,10 @@ use crate::model::element::Element;
 use em_protocol::contract::{Id, ProtectionEvent};
 
 pub(super) fn triggered(kernel: &TransientCircuit, state: &AcceptedState) -> Vec<usize> {
-    let mut indices: Vec<_> = state.operating_point.branches.iter()
+    let mut indices: Vec<_> = state
+        .operating_point
+        .branches
+        .iter()
         .enumerate()
         .filter_map(|(i, p)| kernel.protection_triggered(i, p).then_some(i))
         .collect();
@@ -92,7 +95,13 @@ impl CircuitSession {
         include_damage_targets: bool,
     ) -> Result<(), Diagnostic> {
         if self.event_cached.as_ref()
-            == Some(&(include_damage_targets, revision, accepted_time, ids.clone(), destroyed.clone()))
+            == Some(&(
+                include_damage_targets,
+                revision,
+                accepted_time,
+                ids.clone(),
+                destroyed.clone(),
+            ))
         {
             return Ok(());
         }
@@ -132,16 +141,25 @@ impl CircuitSession {
         let mut original = self.kernel.clone();
         for event in &self.pending_events {
             if event.action != 0 {
-                let &index = original.layout.branch_indices.get(&event.branch)
+                let &index = original
+                    .layout
+                    .branch_indices
+                    .get(&event.branch)
                     .ok_or_else(|| rejected("Missing relay event target"))?;
-                let Element::Relay { ref mut active, .. } = std::sync::Arc::make_mut(&mut original.branches)[index].element
+                let Element::Relay { ref mut active, .. } =
+                    std::sync::Arc::make_mut(&mut original.branches)[index].element
                 else {
                     return Err(rejected("Invalid relay event model"));
                 };
                 *active = event.action == 2;
             }
         }
-        let branches = original.branches.iter().filter(|b| !removed.contains(&b.id)).cloned().collect::<Vec<_>>();
+        let branches = original
+            .branches
+            .iter()
+            .filter(|b| !removed.contains(&b.id))
+            .cloned()
+            .collect::<Vec<_>>();
         // Scope channels on a disconnected component must stop at this boundary.
         if !original.accepted.sampler.channels.is_empty() {
             let layout = crate::topology::Layout::compile(&branches)?;
@@ -160,11 +178,19 @@ impl CircuitSession {
         self.kernel = candidate;
         self.revision = revision;
         self.pending_events.clear();
-        self.cached = None; self.localization = None; self.trial = Default::default();
+        self.cached = None;
+        self.localization = None;
+        self.trial = Default::default();
         self.parameter_cached = None;
         self.topology_cached = None;
         self.subscription_cached = None;
-        self.event_cached = Some((include_damage_targets, revision, accepted_time, ids, destroyed));
+        self.event_cached = Some((
+            include_damage_targets,
+            revision,
+            accepted_time,
+            ids,
+            destroyed,
+        ));
         self.reset_step_after_edit();
         Ok(())
     }

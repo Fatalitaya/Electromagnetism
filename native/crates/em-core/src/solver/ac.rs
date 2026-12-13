@@ -41,7 +41,10 @@ pub fn solve(
     if !hertz.is_finite() || hertz < 0.0 || !omega.is_finite() {
         return Err(rejected("AC frequency must be nonnegative and finite"));
     }
-    if branches.iter().any(|b| !b.element.supports_stationary_ac_bias()) {
+    if branches
+        .iter()
+        .any(|b| !b.element.supports_stationary_ac_bias())
+    {
         return Err(rejected(
             "AC bias requires stationary sources; use a DC source with explicit AC excitation",
         ));

@@ -6,7 +6,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 
-/** Store antenna port settings. The circuit session calculates terminal current and voltage. */
+/** Saved antenna settings use ohms for radiation resistance and farads for coupling capacitance. */
 public final class AntennaDevice extends NativeElectricalDevice {
     public double radiationResistance = 50, couplingCapacitance = 1e-6;
     public AntennaDevice(Level level, BlockPos pos, DevicesSavedData sd, SimulatedDeviceType<?> type) { super(level,pos,sd,type); }

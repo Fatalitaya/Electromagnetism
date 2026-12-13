@@ -6,7 +6,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 
-/** Store radio settings here and keep transient port state in the native session. */
+/** The device factory selects transmit or receive mode. NBT stores the carrier frequency. */
 public final class RadioDevice extends NativeElectricalDevice {
     public boolean transmitter;
     public double carrierHz = 8000;

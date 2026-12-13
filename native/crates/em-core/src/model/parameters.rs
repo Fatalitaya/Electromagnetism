@@ -1,10 +1,15 @@
-//! Encode and validate each model's ordered parameters at the batch boundary.
+//! Model tags and parameter order match Java's NativeWireCodec. The wire decoder uses
+//! the tag to determine how many values to read before the next port or branch.
 use super::element::{Element, rejected};
 use em_protocol::contract::Diagnostic;
 impl Element {
     pub fn parameters(&self) -> (u32, Vec<f64>) {
         match *self {
-            Self::ControlledGain { full_scale, bias, span } => (34, vec![full_scale, bias, span]),
+            Self::ControlledGain {
+                full_scale,
+                bias,
+                span,
+            } => (34, vec![full_scale, bias, span]),
             Self::IdealTransformer { gain } => (36, vec![gain]),
             Self::AntennaPair { siemens, coupling } => (35, vec![siemens, coupling]),
             Self::Broadcast(ref station) => station.parameters(),
@@ -44,9 +49,15 @@ impl Element {
             ),
             // Parameter order is reverse knee (V), reverse slope resistance (Ω), thermal rating
             // (W), then damage enable.
-            Self::Rectifier(m) => (30, vec![
-                m.knee_volts, m.slope_ohms, m.watts, f64::from(u8::from(m.damage)),
-            ]),
+            Self::Rectifier(m) => (
+                30,
+                vec![
+                    m.knee_volts,
+                    m.slope_ohms,
+                    m.watts,
+                    f64::from(u8::from(m.damage)),
+                ],
+            ),
             Self::Regulator(model) => (
                 22,
                 vec![model.target, model.seconds, model.minimum, model.maximum],
@@ -98,11 +109,14 @@ impl Element {
                 model.parameters(),
             ),
             Self::Windings(model) => match model.tap {
-                Some(tap) => (29, vec![
-                    tap.magnetizing_henries,
-                    tap.leakage_henries,
-                    tap.secondary_turns_per_primary_turn,
-                ]),
+                Some(tap) => (
+                    29,
+                    vec![
+                        tap.magnetizing_henries,
+                        tap.leakage_henries,
+                        tap.secondary_turns_per_primary_turn,
+                    ],
+                ),
                 None => (11, model.parameters()),
             },
             Self::Bipolar(model) => (if model.pnp { 8 } else { 7 }, model.parameters()),
@@ -128,12 +142,22 @@ impl Element {
 
     pub fn from_parameters(tag: u32, p: &[f64]) -> Result<Self, Diagnostic> {
         let element = match (tag, p) {
-            (34, &[full_scale, bias, span]) => Self::ControlledGain { full_scale, bias, span },
+            (34, &[full_scale, bias, span]) => Self::ControlledGain {
+                full_scale,
+                bias,
+                span,
+            },
             (36, &[gain]) => Self::IdealTransformer { gain },
             (35, &[siemens, coupling]) => Self::AntennaPair { siemens, coupling },
-            (31..=33, _) => Self::Broadcast(super::broadcast::Station::decode(tag,p)?),
-            (30, &[knee_volts, slope_ohms, watts, damage]) if damage == 0.0 || damage == 1.0 =>
-                Self::Rectifier(super::rectifier::Rectifier { knee_volts, slope_ohms, watts, damage: damage == 1.0 }),
+            (31..=33, _) => Self::Broadcast(super::broadcast::Station::decode(tag, p)?),
+            (30, &[knee_volts, slope_ohms, watts, damage]) if damage == 0.0 || damage == 1.0 => {
+                Self::Rectifier(super::rectifier::Rectifier {
+                    knee_volts,
+                    slope_ohms,
+                    watts,
+                    damage: damage == 1.0,
+                })
+            }
             (29, &[magnetizing, leakage, gain]) => Self::Windings(
                 super::windings::Windings::tapped(magnetizing, leakage, gain)?,
             ),
@@ -162,6 +186,8 @@ impl Element {
                 phase: *phase,
                 ratio: *ratio,
             },
+            // Tags 26 and 33 reuse this layout after their carrier or station fields.
+            // Start and sample period (s), peak voltage (V), resistance (Ω), then 800 samples.
             (24, values) if values.len() == 804 => {
                 let mut samples = [0.0; 800];
                 samples.copy_from_slice(&values[4..]);

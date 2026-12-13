@@ -1,5 +1,7 @@
+[CmdletBinding(DefaultParameterSetName='Script')]
 param(
-    [Parameter(Mandatory=$true)][string]$Script,
+    [Parameter(Mandatory=$true,ParameterSetName='Scene')][ValidateSet('devices','machines','radio','track','motor-control','rail-contacts','train','timing','audit','runtime')][string]$Scene,
+    [Parameter(Mandatory=$true,ParameterSetName='Script',Position=0)][string]$Script,
     [ValidateSet('layout','benchmark','observe','setup','connect','secure','wired','wireless','forward','reverse','amplify','bias-off','rc-long','rc-normal','rx-off','rx-on','mute','open','close','drain','discharge','charge','start','start-three-phase','stop','input-low','input-high','input-normal','load-light','load-heavy','load-normal','wiper-low','wiper-high','meter-reset','signal-low','signal-high','core-down','core-up','core-unity','transformer-unity','transformer-rated','verify-machines','verify-connected','verify-open','verify-partial')][string]$Action = 'observe',
     [ValidateSet('components','loads','bench','simurail-coupler','simurail-bogey','simurail-studs','loconautics-bogey')][string]$Fixture = 'components',
     [ValidateCount(3,3)][int[]]$Origin,
@@ -14,11 +16,45 @@ param(
     [guid]$AuditId
 )
 $ErrorActionPreference = 'Stop'
-if (-not [System.IO.Path]::IsPathRooted($Script) -and -not (Test-Path -LiteralPath $Script)) {
-    $Script = Join-Path $PSScriptRoot $Script
+$sceneFiles = @{
+    'devices' = 'cee-electrical.js'
+    'machines' = 'cee-electrical.js'
+    'radio' = 'cee-electrical.js'
+    'track' = 'cee-rail.js'
+    'motor-control' = 'cee-rail.js'
+    'rail-contacts' = 'cee-rail.js'
+    'train' = 'cee-rail.js'
+    'timing' = 'cee-diagnostics.js'
+    'audit' = 'cee-diagnostics.js'
+    'runtime' = 'cee-diagnostics.js'
+}
+if ($Script -and !(Test-Path -LiteralPath $Script -PathType Leaf)) {
+    $oldNames = @{
+        'cee-devices-scene.js' = 'devices'
+        'cee-machines-scene.js' = 'machines'
+        'cee-radio-stations.js' = 'radio'
+        'cee-three-phase-track.js' = 'track'
+        'cee-three-phase-control.js' = 'motor-control'
+        'cee-rail-contacts.js' = 'rail-contacts'
+        'cee-train-fallback.js' = 'train'
+        'cee-three-phase-timing.js' = 'timing'
+        'cee-solve-audit.js' = 'audit'
+        'cee-synchronous-runtime-inspect.js' = 'runtime'
+    }
+    $leaf = [IO.Path]::GetFileName($Script)
+    if ($Script -eq $leaf -or [IO.Path]::GetFullPath($Script) -eq (Join-Path $PSScriptRoot $leaf)) {
+        $Scene = $oldNames[$leaf]
+    }
+    if (!$Scene -and ![IO.Path]::IsPathRooted($Script)) { $Script = Join-Path $PSScriptRoot $Script }
+}
+if ($Scene) {
+    $Script = Join-Path $PSScriptRoot $sceneFiles[$Scene]
 }
 $code = [string](Get-Content -Raw -Encoding UTF8 -LiteralPath $Script)
-if ($Script -like '*cee-solve-audit.js') {
+if ($Scene) {
+    $code = 'var ceeScene = ' + ($Scene.ToLowerInvariant() | ConvertTo-Json -Compress) + ";`n" + $code
+}
+if ($Scene -eq 'audit' -or $Script -like '*cee-solve-audit.js') {
     $owner = if ($AuditId) { $AuditId.ToString() | ConvertTo-Json -Compress } else { 'null' }
     $code = "var ceeAuditId = $owner;`n" + $code
 }
@@ -34,6 +70,8 @@ foreach ($name in 'ContactOrigin','ReturnOrigin') {
 }
 if ($PSBoundParameters.ContainsKey('TrainId')) {
     $code = 'var ceeTrainId = ' + ($TrainId.ToString() | ConvertTo-Json -Compress) + ";`n" + $code
+} elseif ($Scene -eq 'train') {
+    $code = "var ceeTrainId = undefined;`n" + $code
 }
 $code = 'var ceeDrive = ' + ($Drive | ConvertTo-Json -Compress) + ";`n" + $code
 if ($PSBoundParameters.ContainsKey('Origin')) {
@@ -46,7 +84,7 @@ $code = 'var ceeSceneAction = ' + ($Action | ConvertTo-Json -Compress) + ";`n" +
 $request = @{jsonrpc='2.0';id=1;method='tools/call';params=@{name='eval_js';arguments=@{side='server';code=$code;timeout_ms=1000*$TimeoutSeconds}}}
 $response = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/mcp" -Method Post -ContentType 'application/json' -Body ($request | ConvertTo-Json -Depth 12) -TimeoutSec ($TimeoutSeconds + 10)
 if ($TranscriptPath) {
-    @{time=[DateTime]::UtcNow.ToString('o');script=$Script;action=$Action;fixture=$Fixture;code=$code;response=$response} | ConvertTo-Json -Depth 20 -Compress | Add-Content -Encoding UTF8 -LiteralPath $TranscriptPath
+    @{time=[DateTime]::UtcNow.ToString('o');script=$Script;scene=$Scene;action=$Action;fixture=$Fixture;code=$code;response=$response} | ConvertTo-Json -Depth 20 -Compress | Add-Content -Encoding UTF8 -LiteralPath $TranscriptPath
 }
 $response | ConvertTo-Json -Depth 20
 if ($response.error) { throw "AutoJS RPC failed: $($response.error.message)" }
