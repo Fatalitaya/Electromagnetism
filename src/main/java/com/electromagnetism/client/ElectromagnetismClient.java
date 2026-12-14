@@ -9,7 +9,7 @@ public class ElectromagnetismClient {
         // com.electromagnetism.content.instruments.AudioNetworking.clientOutput=RadioPlayback::receive;
         ModPartialModels.register();
         ClientHooks.openSignalGenerator = be -> net.minecraft.client.Minecraft.getInstance().setScreen(new SignalGeneratorScreen(be));
-        ClientHooks.openOscilloscope = be -> net.minecraft.client.Minecraft.getInstance().setScreen(new OscilloscopeScreen(be));
+        // ClientHooks.openOscilloscope = be -> net.minecraft.client.Minecraft.getInstance().setScreen(new OscilloscopeScreen(be));
         ClientHooks.bellAudio = BellSoundHandler::tickAudio;
     }
 }

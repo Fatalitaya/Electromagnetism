@@ -40,6 +40,9 @@ impl MeterCounter {
 /// Use the backward Euler ledger's endpoint quadrature. Peaks are maxima among accepted samples.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BranchMoments {
+    // Trial-local sequence of junction regions visited by port stages.
+    // Never included in wire observations or snapshot fields.
+    pub(crate) commutations: u64,
     /// Optional benchmark receiver lock-in (clock, cosine integral, sine integral).
     pub pilot_quadrature: Option<[f64; 3]>,
     pub torque_seconds: f64,
@@ -100,6 +103,7 @@ impl BranchMoments {
             }
         }
         Ok(Self {
+            commutations: 0,
             pilot_quadrature: None,
             torque_seconds: 0.0,
             voltage_seconds: v[0],
@@ -174,13 +178,15 @@ impl BranchMoments {
         physical_seconds: f64,
         work: Option<(f64, f64)>,
     ) -> Result<(), Diagnostic> {
-        self.integrate_signal(
+        self.integrate_sample(
             [before.voltage, before.current],
             [after.voltage, after.current],
             h,
             physical_seconds,
-        )?;
-        self.integrate_work(after, h, work)
+            after.observed_watts,
+            after.dissipated_watts,
+            work,
+        )
     }
 
     pub(crate) fn integrate_constant(
@@ -190,16 +196,27 @@ impl BranchMoments {
         seconds: f64,
     ) -> Result<(), Diagnostic> {
         let signal = signal.map(f64::from);
-        self.integrate_signal(signal, signal, seconds, seconds)?;
-        self.integrate_work(point, seconds, None)
+        self.integrate_sample(
+            signal,
+            signal,
+            seconds,
+            seconds,
+            point.observed_watts,
+            point.dissipated_watts,
+            None,
+        )
     }
 
-    fn integrate_signal(
+    /// Time advances by the stage spacing, whereas moments and work use quadrature weights.
+    pub(crate) fn integrate_sample(
         &mut self,
         [old_voltage, old_current]: [f64; 2],
         [voltage, current]: [f64; 2],
         h: f64,
         physical_seconds: f64,
+        observed_watts: f64,
+        dissipated_watts: f64,
+        work: Option<(f64, f64)>,
     ) -> Result<(), Diagnostic> {
         if let Some([time, cosine, sine]) = &mut self.pilot_quadrature {
             let start = *time;
@@ -220,32 +237,23 @@ impl BranchMoments {
         self.current_squared_seconds += h * current * current;
         self.peak_voltage = self.peak_voltage.max(old_voltage.abs()).max(voltage.abs());
         self.peak_current = self.peak_current.max(old_current.abs()).max(current.abs());
+        let (absorbed, returned) =
+            work.unwrap_or_else(|| (h * observed_watts.max(0.0), h * (-observed_watts).max(0.0)));
+        self.record_work(absorbed, returned, h * dissipated_watts);
+        if self.fields().iter().any(|v| !v.is_finite()) || !self.torque_seconds.is_finite() {
+            return Err(rejected("Non-finite observation candidate"));
+        }
         Ok(())
     }
 
-    fn integrate_work(
-        &mut self,
-        after: &BranchOperatingPoint,
-        h: f64,
-        work: Option<(f64, f64)>,
-    ) -> Result<(), Diagnostic> {
-        let (absorbed, returned) = work.unwrap_or_else(|| {
-            (
-                h * after.observed_watts.max(0.0),
-                h * (-after.observed_watts).max(0.0),
-            )
-        });
-        let dissipated = h * after.dissipated_watts;
+    /// Directional work and heat in joules, including analytically integrated windows.
+    pub(crate) fn record_work(&mut self, absorbed: f64, returned: f64, dissipated: f64) {
         self.absorbed_joules += absorbed;
         self.returned_joules += returned;
         self.dissipated_joules += dissipated;
         self.total_absorbed_joules += absorbed;
         self.total_returned_joules += returned;
         self.total_dissipated_joules += dissipated;
-        if self.fields().iter().any(|v| !v.is_finite()) {
-            return Err(rejected("Non-finite observation candidate"));
-        }
-        Ok(())
     }
 }
 
@@ -290,6 +298,9 @@ impl Measurements {
                 next[1] += old[1];
                 next[2] += old[2];
             }
+            // record_cycle_step has consumed the staged sequence. Keep only
+            // physical readings in accepted and restored state.
+            next.commutations = 0;
             next.torque_seconds += old.torque_seconds;
             next.voltage_seconds += old.voltage_seconds;
             next.current_seconds += old.current_seconds;
@@ -375,6 +386,16 @@ pub struct EnergyLedger {
 }
 
 impl EnergyLedger {
+    /// Use the same ordering as branch work. Energy returned by a source enters the circuit.
+    pub(crate) fn record_external_work(&mut self, absorbed_joules: f64, returned_joules: f64) {
+        self.source_absorbed_joules += absorbed_joules;
+        self.source_supplied_joules += returned_joules;
+    }
+
+    pub(crate) fn integrate_external_power(&mut self, watts: f64, seconds: f64) {
+        self.record_external_work(seconds * watts.max(0.0), seconds * (-watts).max(0.0));
+    }
+
     pub fn balance_residual_joules(&self) -> f64 {
         self.source_supplied_joules - self.source_absorbed_joules + self.parameter_work_joules
             - (self.stored_joules - self.initial_stored_joules)

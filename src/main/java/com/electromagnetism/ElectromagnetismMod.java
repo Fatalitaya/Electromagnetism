@@ -37,9 +37,6 @@ public class ElectromagnetismMod {
         // net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent event)->com.electromagnetism.content.instruments.AudioNetworking.clear());
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
                 com.electromagnetism.integration.cee.world.NativeDiagnosticsCommands::register);
-        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
-            (net.neoforged.neoforge.event.entity.player.PlayerEvent.PlayerLoggedOutEvent event) ->
-                com.electromagnetism.content.instruments.ScopeNetworking.forget(event.getEntity().getUUID()));
         ModItems.register();
         ModBlocks.register();
         ModPartialModels.register();

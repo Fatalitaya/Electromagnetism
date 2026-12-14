@@ -60,6 +60,8 @@ pub enum Element {
     Relay {
         coil_ohms: f64,
         closed_ohms: f64,
+        /// Zero requests an ideal break. Positive values retain the finite leakage
+        /// law used by saved relays until the next world parameter transaction.
         open_ohms: f64,
         pickup_volts: f64,
         dropout_volts: f64,
@@ -169,7 +171,81 @@ pub(crate) fn meter_residual(ohms: f64, values: &[f64]) -> [f64; 5] {
     ]
 }
 
+/// Conduction and its small-signal derivatives for a three-terminal
+/// device. Columns are the main, common and control node potentials.
+/// Linear terminal charges are stamped separately by the integrator.
+pub(crate) struct Transport {
+    pub main_amps: f64,
+    pub control_amps: f64,
+    pub main_siemens: [f64; 3],
+    pub control_siemens: [f64; 3],
+}
+
+impl Transport {
+    pub(crate) fn loss(&self, main_volts: f64, control_volts: f64) -> f64 {
+        main_volts * self.main_amps + control_volts * self.control_amps
+    }
+
+    pub(crate) fn jacobian(&self) -> Vec<f64> {
+        let mut jac = super::zero_jacobian(25);
+        jac[2] = 1.;
+        jac[7] = -1.;
+        jac[9] = -1.;
+        jac[12] = 1.;
+        jac[19] = 1.;
+        jac[24] = 1.;
+        for (i, col) in [0, 1, 3].into_iter().enumerate() {
+            jac[10 + col] = -self.main_siemens[i];
+            jac[20 + col] = -self.control_siemens[i];
+        }
+        jac
+    }
+}
+
 impl Element {
+    /// Only called on validated models and local values in model order.
+    pub(crate) fn transport(&self, values: &[f64]) -> Result<Transport, Diagnostic> {
+        if let Self::Mosfet(model) = self {
+            return Ok(model.transport(values));
+        }
+        if let Self::Bipolar(model) = self {
+            return Ok(model.transport(values));
+        }
+        if let Self::BatteryContact {
+            ohms,
+            full_volts,
+            taper_volts,
+        } = *self
+        {
+            let u = values[0] - values[1];
+            let cell = values[1] - values[3];
+            let slope_magnitude = super::catalog::coefficients!(
+                [ohms, taper_volts],
+                (1.0 / taper_volts) / ohms,
+                2,
+                f64
+            );
+            let (fraction, slope) = if u >= 0.0 {
+                ((full_volts - cell) / taper_volts, -slope_magnitude)
+            } else {
+                (cell / taper_volts, slope_magnitude)
+            };
+            let conductance = fraction.clamp(0.0, 1.0) / ohms;
+            let dg = if fraction > 0.0 && fraction < 1.0 {
+                slope
+            } else {
+                0.0
+            };
+            return Ok(Transport {
+                main_amps: u * conductance,
+                control_amps: 0.,
+                main_siemens: [conductance, u * dg - conductance, -u * dg],
+                control_siemens: [0.; 3],
+            });
+        }
+        Err(rejected("Unsupported controlled transport model"))
+    }
+
     /// Voltage-controlled electrical row with an independent downstream heat balance.
     pub(crate) fn junction_current(&self, volts: f64) -> Option<(f64, f64)> {
         match self {
@@ -458,24 +534,28 @@ impl Element {
             _ => None,
         }
     }
-    pub fn relay_transition(&self, coil_voltage: f64) -> Option<bool> {
-        if let Self::Relay {
+    pub(crate) fn relay_margin(&self, coil_voltage: f64) -> Option<f64> {
+        let Self::Relay {
             pickup_volts,
             dropout_volts,
             active,
             ..
         } = *self
-        {
-            if !active && coil_voltage.abs() >= pickup_volts {
-                Some(true)
-            } else if active && coil_voltage.abs() <= dropout_volts {
-                Some(false)
-            } else {
-                None
-            }
+        else {
+            return None;
+        };
+        Some(if active {
+            dropout_volts - coil_voltage.abs()
         } else {
-            None
-        }
+            coil_voltage.abs() - pickup_volts
+        })
+    }
+
+    pub fn relay_transition(&self, coil_voltage: f64) -> Option<bool> {
+        let Self::Relay { active, .. } = *self else {
+            return None;
+        };
+        (self.relay_margin(coil_voltage)? >= 0.).then_some(!active)
     }
     pub fn source_clock(&self) -> Option<(f64, f64)> {
         match *self {
@@ -492,6 +572,25 @@ impl Element {
             _ => None,
         }
     }
+    /// Signed shaft torque in N m. At stall the electrical power vanishes,
+    /// but a winding carrying current can still exert torque.
+    pub(crate) fn shaft_torque(&self, clock_radians: f64, amps: f64, field_amps: f64) -> f64 {
+        match *self {
+            Self::ShaftBoundary {
+                newton_metres_per_ampere,
+                ..
+            } => newton_metres_per_ampere * amps,
+            Self::AcShaft { k, phase, .. } => {
+                k * super::catalog::sin_cos(clock_radians + phase).0 * amps
+            }
+            Self::FieldShaft { k, .. } => k * field_amps * amps,
+            Self::FieldAcShaft { k, phase, .. } => {
+                k * super::catalog::sin_cos(clock_radians + phase).0 * field_amps * amps
+            }
+            _ => 0.0,
+        }
+    }
+
     pub fn source_voltage(&self, clock: f64) -> Option<f64> {
         match *self {
             Self::SineVoltageSource { offset, peak, .. } => {
@@ -579,6 +678,16 @@ impl Element {
         }
     }
     pub fn electrical_edges(&self) -> Vec<(usize, usize)> {
+        if let Self::Relay {
+            active,
+            inverted,
+            open_ohms: 0.0,
+            ..
+        } = *self
+            && active == inverted
+        {
+            return vec![(0, 1)];
+        }
         if matches!(self, Self::ControlledGain { .. }) {
             return vec![(0, 1), (2, 3), (4, 5)];
         }
@@ -745,7 +854,7 @@ impl Element {
             .all(|v| v.is_finite())
                 && coil_ohms > 0.0
                 && closed_ohms > 0.0
-                && open_ohms > closed_ohms
+                && (open_ohms == 0.0 || open_ohms > closed_ohms)
                 && dropout_volts >= 0.0
                 && pickup_volts > dropout_volts =>
             {
@@ -1046,12 +1155,20 @@ impl DeviceModel for Element {
             jac[14] = 1.0;
             jac[15] = -1.0;
             jac[16] = -coil_ohms;
-            jac[31] = 1.0;
-            jac[32] = -resistance;
-            jac[33] = -1.0;
             let mut units = vec![ResidualUnit::Ampere; 7];
             units[2] = ResidualUnit::Volt;
-            units[4] = ResidualUnit::Volt;
+            let contact = if resistance == 0.0 {
+                // The open contact constrains current only. Each disconnected
+                // island gets its own voltage reference in electrical_edges.
+                jac[32] = 1.0;
+                values[4]
+            } else {
+                jac[31] = 1.0;
+                jac[32] = -resistance;
+                jac[33] = -1.0;
+                units[4] = ResidualUnit::Volt;
+                values[3] - values[5] - resistance * values[4]
+            };
             return Ok(Evaluation {
                 residual_units: units,
                 residual: vec![
@@ -1059,7 +1176,7 @@ impl DeviceModel for Element {
                     -values[2] - values[4] - values[6],
                     values[0] - values[1] - coil_ohms * values[2],
                     values[4],
-                    values[3] - values[5] - resistance * values[4],
+                    contact,
                     values[6],
                     values[4] + values[6],
                 ],
@@ -1131,55 +1248,22 @@ impl DeviceModel for Element {
                 dissipated_watts: loss,
             });
         }
-        if let Self::BatteryContact {
-            ohms,
-            full_volts,
-            taper_volts,
-        } = *self
-        {
-            let u = values[0] - values[1];
-            let cell = values[1] - values[3];
-            let slope_magnitude = super::catalog::coefficients!(
-                [ohms, taper_volts],
-                (1.0 / taper_volts) / ohms,
-                2,
-                f64
-            );
-            let (fraction, slope) = if u >= 0.0 {
-                ((full_volts - cell) / taper_volts, -slope_magnitude)
-            } else {
-                (cell / taper_volts, slope_magnitude)
-            };
-            let conductance = fraction.clamp(0.0, 1.0) / ohms;
-            let dg = if fraction > 0.0 && fraction < 1.0 {
-                slope
-            } else {
-                0.0
-            };
-            let mut jac = super::zero_jacobian(25);
-            jac[2] = 1.0;
-            jac[7] = -1.0;
-            jac[9] = -1.0;
-            jac[10] = -conductance;
-            jac[11] = conductance - u * dg;
-            jac[12] = 1.0;
-            jac[13] = u * dg;
-            jac[19] = 1.0;
-            jac[24] = 1.0;
+        if matches!(self, Self::BatteryContact { .. }) {
+            let transport = self.transport(values)?;
             return Ok(Evaluation {
                 residual_units: vec![ResidualUnit::Ampere; 5],
                 residual: vec![
                     values[2],
                     -values[2] - values[4],
-                    values[2] - u * conductance,
+                    values[2] - transport.main_amps,
                     values[4],
                     values[4],
                 ],
                 charge: vec![0.0; 5],
                 charge_jacobian: super::zero_jacobian(25),
-                residual_jacobian: jac,
+                residual_jacobian: transport.jacobian(),
                 stored_joules: 0.0,
-                dissipated_watts: u * u * conductance,
+                dissipated_watts: transport.loss(values[0] - values[1], values[3] - values[1]),
             });
         }
         if let Self::Meter { ohms } = *self {

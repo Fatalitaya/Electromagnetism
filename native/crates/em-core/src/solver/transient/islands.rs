@@ -231,58 +231,31 @@ impl Plans {
                         .collect(),
                 )
             };
-            let independent_trajectory = branches.iter().all(|b| {
-                matches!(
-                    b.element,
-                    Element::Resistor { .. }
-                        | Element::DcVoltageSource { .. }
-                        | Element::Capacitor { .. }
-                        | Element::Inductor { .. }
-                        | Element::Windings(_)
-                        | Element::SineVoltageSource { .. }
-                        | Element::Diode { .. }
-                )
-            });
-            // The gameplay scheduler can stop and replay each unit to
-            // the first thermal or surge boundary. Keep the original joint
-            // stages for the reference and for dependent mechanical inputs.
-            independent_game_units &= independent_trajectory
-                || branches.iter().all(|b| {
-                    matches!(
-                        b.element,
-                        Element::Resistor { .. }
-                            | Element::DcVoltageSource { .. }
-                            | Element::Meter { .. }
-                            | Element::ThermalResistor(_)
-                            | Element::TappedWire(_)
-                            | Element::Rectifier(_)
-                            | Element::Insulation(_)
-                            | Element::Inductor { .. }
-                            | Element::Capacitor { .. }
-                            | Element::SineVoltageSource { .. }
-                            | Element::Windings(_)
-                            | Element::IdealTransformer { .. }
-                            | Element::Diode { .. }
-                            | Element::Mixer { .. }
-                            | Element::ControlledGain { .. }
-                            | Element::AntennaPair { .. }
-                    )
-                });
+            let capabilities = if single {
+                circuit.region_plan()
+            } else {
+                &super::RegionPlan::compile(&branches)
+            };
+            let independent_trajectory = capabilities.independent;
+            independent_game_units &= capabilities.independent_game;
             joint_trajectory |= !independent_trajectory;
             if single && !independent_trajectory {
                 break;
             }
-            let reused = prior
+            let structural = prior
                 .get(&branches[0].id)
                 .copied()
-                .filter(|old| old.branches.as_slice() == branches.as_slice());
-            let layout = if let Some(old) = reused {
+                .filter(|old| TransientCircuit::same_layout(&old.branches, &branches));
+            let layout = if let Some(old) = structural {
                 old.layout.clone()
             } else if single {
                 circuit.layout.clone()
             } else {
                 Arc::new(Layout::compile_island(&branches, independent_trajectory)?)
             };
+            // Analytic responses retain bias and history coefficients. Only
+            // the symbolic layout and matrix-keyed caches survive source edits.
+            let reused = structural.filter(|old| old.branches == branches);
             let rc = if let Some(old) = reused {
                 old.rc.clone()
             } else {

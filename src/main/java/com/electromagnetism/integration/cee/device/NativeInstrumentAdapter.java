@@ -28,7 +28,6 @@ final class NativeInstrumentAdapter implements NativeDeviceAdapter {
         // var captureTime=context.captureTime();
         var descriptors=context.descriptors();
         var branches=context.branches();
-        var waveforms=context.waveforms();
         var ports=context.ports();
         UUID main=branchId(device,"main");
         var p0=new PortId(id,0);var p1=new PortId(id,1);var internal=new PortId(id,2);
@@ -57,11 +56,7 @@ final class NativeInstrumentAdapter implements NativeDeviceAdapter {
             descriptors.add(new DeviceInput(id, "ports", terminals, Map.of()));
             return true;
         }
-        if(device instanceof com.electromagnetism.content.instruments.OscilloscopeDevice) {
-            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
-            branches.add(new Branch(main,p0,p1,"resistor",Map.of("resistanceOhms",1e6)));
-            waveforms.add(new WaveformChannel(branchId(device,"scope"),p0,p1));
-        } else         if(device instanceof com.electromagnetism.content.instruments.SignalGeneratorDevice) {
+        if(device instanceof com.electromagnetism.content.instruments.SignalGeneratorDevice) {
             if(!(infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.content.instruments.SignalGeneratorBlockEntity generator))throw new IllegalStateException("Missing signal generator settings at "+device.pos);
             var settings=generator.settings();
             boolean ac=settings.enabled() && settings.wave()!=com.electromagnetism.core.signal.SignalGenerator.Wave.DC;
@@ -86,24 +81,25 @@ final class NativeInstrumentAdapter implements NativeDeviceAdapter {
                 } else branches.add(new Branch(branchId(device,"generator/dc"),output,input,"dc_voltage_source",Map.of("voltageVolts",settings.enabled()?settings.offset()+settings.amplitude():0.0)));
             }
             branches.add(new Branch(main,p0,declared.get(2),"resistor",Map.of("resistanceOhms",50.0)));
-            waveforms.add(new WaveformChannel(branchId(device,"scope"),p0,p1));
         } else         if(device instanceof com.george_vi.electroenergetics.content.energy_meter.EnergyMeterDevice
                 || device instanceof com.george_vi.electroenergetics.content.energy_meter.TriPolarEnergyMeterDevice) {
             var meter=(NativeEnergyMeter)device;
             if(!meter.electromagnetism$counterProblem().isEmpty())throw new IllegalArgumentException(meter.electromagnetism$counterProblem());
             boolean three=device instanceof com.george_vi.electroenergetics.content.energy_meter.TriPolarEnergyMeterDevice;
             boolean closed=three?((com.george_vi.electroenergetics.content.energy_meter.TriPolarEnergyMeterDevice)device).isClosed:((com.george_vi.electroenergetics.content.energy_meter.EnergyMeterDevice)device).isClosed;
-            var terminals=java.util.stream.IntStream.range(0,three?6:4).mapToObj(n->new PortId(id,n)).toList();
+            // Keep each counter and its accumulated work attached to a private free end when open.
+            int exposed = three ? 6 : 4;
+            var terminals=java.util.stream.IntStream.range(0,exposed + (three ? 3 : 2)).mapToObj(n->new PortId(id,n)).toList();
             descriptors.add(new DeviceInput(id,"ports",terminals,Map.of()));
-            for(int n=0;n<terminals.size();n++)ports.put(new InWorldNode(n,device.pos),terminals.get(n));
-            double contact=closed?0.001:1e12;
+            for(int n=0;n<exposed;n++)ports.put(new InWorldNode(n,device.pos),terminals.get(n));
+            double contact = 0.001;
             main=meterBranchId(device,0);
-            branches.add(new Branch(main,p0,p1,"wattmeter_contact",Map.of("resistanceOhms",contact),List.of(terminals.get(three?3:2))));
-            branches.add(new Branch(branchId(device,"return_contact"),p1,terminals.get(three?4:3),"resistor",Map.of("resistanceOhms",contact)));
+            branches.add(new Branch(main,p0,p1,"wattmeter_contact",Map.of("resistanceOhms",contact),List.of(terminals.get(closed ? exposed / 2 : exposed))));
+            branches.add(new Branch(branchId(device,"return_contact"),p1,terminals.get(closed ? exposed / 2 + 1 : exposed + 1),"resistor",Map.of("resistanceOhms",contact)));
             branches.add(new Branch(branchId(device,"voltage_sense/0"),p0,p1,"resistor",Map.of("resistanceOhms",9999.0)));
             if(three) {
                 var second=meterBranchId(device,1);devicesByBranch.put(second,device);
-                branches.add(new Branch(second,terminals.get(2),p1,"wattmeter_contact",Map.of("resistanceOhms",contact),List.of(terminals.get(5))));
+                branches.add(new Branch(second,terminals.get(2),p1,"wattmeter_contact",Map.of("resistanceOhms",contact),List.of(terminals.get(closed ? 5 : exposed + 2))));
                 branches.add(new Branch(branchId(device,"voltage_sense/1"),terminals.get(2),p1,"resistor",Map.of("resistanceOhms",9999.0)));
             }
         } else         if(device instanceof com.george_vi.electroenergetics.content.synchroscope.SynchroscopeDevice) {

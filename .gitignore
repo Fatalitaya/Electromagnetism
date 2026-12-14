@@ -23,4 +23,7 @@ run
 /native/target/
 logs/
 **.log
-docs/
+docs/*
+!docs/server-performance.md
+!docs/device-models.md
+!docs/periodic-reuse.md

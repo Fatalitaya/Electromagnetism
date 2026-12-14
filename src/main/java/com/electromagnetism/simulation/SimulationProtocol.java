@@ -10,6 +10,7 @@ import java.util.UUID;
 
 /** Immutable transaction types use SI units. NativeWireCodec defines the JNI byte layout. */
 public final class SimulationProtocol {
+    public static final int MAX_REPARTITION_DOMAINS = 256;
     public static final int MAX_BRANCHES = 4096;
     public static final int MAX_WAVEFORM_SAMPLES = 32 * 1024;
     private SimulationProtocol() {}
@@ -110,7 +111,7 @@ public final class SimulationProtocol {
     }
     public record Repartition(List<Revision> sources,List<Partition> targets) {
         public Repartition {sources=List.copyOf(sources);targets=List.copyOf(targets);
-            if(sources.isEmpty() || sources.size()>64 || targets.isEmpty() || targets.size()>64)throw new IllegalArgumentException("Invalid repartition size");}
+            if(sources.isEmpty() || sources.size()>MAX_REPARTITION_DOMAINS || targets.isEmpty() || targets.size()>MAX_REPARTITION_DOMAINS)throw new IllegalArgumentException("Invalid repartition size");}
     }
     public record Partition(Revision revision,List<UUID> branches) {
         public Partition {Objects.requireNonNull(revision);branches=List.copyOf(branches);}

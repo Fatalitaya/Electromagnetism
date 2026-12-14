@@ -108,8 +108,8 @@ final class RetainedDeviceCircuits {
             if (pins.stream().anyMatch(pin -> !input.ports().contains(new PortId(id,pin)))) continue;
             var outputs = new HashSet<UUID>();
             frame.recipients().branches().forEach((branch,owner) -> { if (owner.equals(id)) outputs.add(branch); });
-            var waves = frame.waveforms().stream().filter(w -> !w.voltmeter() && w.positive().device().equals(id)).toList();
-            parts.put(id,new Part(input,List.copyOf(members),pins,waves,Set.copyOf(outputs),
+            // No retained device emits scope channels. Live meters are bound separately each tick.
+            parts.put(id,new Part(input,List.copyOf(members),pins,List.of(),Set.copyOf(outputs),
                     frame.recipients().damageGroups().getOrDefault(id,List.of())));
         }
     }

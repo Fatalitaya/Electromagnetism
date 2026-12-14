@@ -21,6 +21,10 @@ use std::{
     },
 };
 
+// Allow three 128-domain dimensions and one additional set of staging
+// handles while a world is being restored.
+const MAX_LIVE_SESSIONS: usize = 512;
+
 struct Entry {
     identity: Id,
     session: Mutex<CircuitSession>,
@@ -145,7 +149,7 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
                     return Err("Repartition source changed ownership".into());
                 }
             }
-            if registry.entries.len() - sources.len() + request.targets.len() > 64 {
+            if registry.entries.len() - sources.len() + request.targets.len() > MAX_LIVE_SESSIONS {
                 return Err("Live session limit exceeded".into());
             }
             for (revision, _) in &request.targets {
@@ -297,7 +301,7 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
             }
             .map_err(|d| d.reason)?;
             let mut registry = registry().lock().map_err(|_| "Registry quarantined")?;
-            if registry.entries.len() >= 64 {
+            if registry.entries.len() >= MAX_LIVE_SESSIONS {
                 return Err("Live session limit exceeded".into());
             }
             if registry

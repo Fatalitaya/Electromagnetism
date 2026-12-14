@@ -359,6 +359,38 @@ fn correction_norm(layout: &Coordinates, x: &[f64], correction: &[f64]) -> f64 {
     )
 }
 
+/// A time step initially copies the previous endpoint. Even a sub-tolerance
+/// capacitor current (or inductor voltage) cannot persist at frozen storage:
+/// the source would do work every tick without a change of charge or flux.
+/// Apply the first Newton correction only if it can change that branch.
+pub(super) fn storage_correction_needed(
+    branches: &[DcBranch],
+    layout: &Coordinates,
+    x: &[f64],
+    correction: &[f64],
+) -> bool {
+    use crate::model::element::Element;
+    branches.iter().zip(&layout.mappings).any(|(branch, map)| {
+        if !matches!(
+            branch.element,
+            Element::Capacitor { .. } | Element::Inductor { .. }
+        ) || map.len() < 3
+        {
+            return false;
+        }
+        let read = |i: usize| map[i].map_or(0.0, |r| x[r]);
+        let updated = |i: usize| map[i].map_or(0.0, |r| x[r] + correction[r]);
+        let volts = read(0) - read(1);
+        let amps = read(2);
+        let evolving = match branch.element {
+            Element::Capacitor { .. } => amps != 0.0,
+            Element::Inductor { .. } => volts != 0.0,
+            _ => unreachable!(),
+        };
+        evolving && (amps != updated(2) || volts != updated(0) - updated(1))
+    })
+}
+
 /// Topology fixes the unknown layout. Reused numerical Jacobians must pass convergence checks on
 /// the original equations.
 pub(crate) fn solve_compiled(
@@ -374,6 +406,47 @@ pub(crate) fn solve_compiled(
         initial,
         layout,
         &[],
+        None,
+        |branch, values| evaluate(branch, values).map_err(Into::into),
+    ))
+    .map_err(Into::into)
+}
+
+/// Prescribed internal states are exact boundary data. Starting them at zero
+/// can accept a small temperature residual while losing significant heat.
+pub(super) fn solve_boundary(
+    branches: &[DcBranch],
+    time: f64,
+    storage: &crate::state::InitialConditions,
+    layout: &Layout,
+    voltage_rows: &[InitialVoltageRow],
+    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, Diagnostic> + Sync,
+) -> Result<DcOperatingPoint, Diagnostic> {
+    use crate::state::InitialStorage;
+    let mut x = vec![0.0; layout.size];
+    for (i, branch) in branches.iter().enumerate() {
+        let Some(initial) = storage.get(&branch.id) else {
+            continue;
+        };
+        let (local, value) = if let Some((body, row)) = branch.element.thermal_node() {
+            (row, body.initial_rise(initial)?)
+        } else if let Some(row) = branch.element.detector_row()
+            && let InitialStorage::DetectorVoltageSquared(value) = initial
+        {
+            (row, *value)
+        } else {
+            continue;
+        };
+        let row = layout.mappings[i][local]
+            .ok_or_else(|| rejected("Missing internal state coordinate at circuit boundary"))?;
+        x[row] = value;
+    }
+    super::cooperative::complete(solve_coordinates(
+        branches,
+        time,
+        x,
+        layout,
+        voltage_rows,
         None,
         |branch, values| evaluate(branch, values).map_err(Into::into),
     ))
@@ -420,6 +493,27 @@ pub(super) async fn solve_compiled_async(
             }
         }
     }
+    solve_coordinates(
+        branches,
+        time,
+        x,
+        layout,
+        initial_voltage_rows,
+        step,
+        evaluate,
+    )
+    .await
+}
+
+async fn solve_coordinates(
+    branches: &[DcBranch],
+    time: f64,
+    x: Vec<f64>,
+    layout: &Layout,
+    initial_voltage_rows: &[InitialVoltageRow],
+    step: Option<(&StepPlan, f64)>,
+    evaluate: impl Fn(&DcBranch, &[f64]) -> Result<Evaluation, super::SolveError> + Sync,
+) -> Result<DcOperatingPoint, super::SolveError> {
     if initial_voltage_rows.is_empty()
         && let Some(ports) = &layout.series
     {
@@ -886,7 +980,7 @@ async fn iterate(
         let mut cached: Option<(Matrix, super::sparse::PreparedMatrix)> = None;
         let mut reuse_count = 0;
         assemble(&x, &mut system, direct, None).await?;
-        for _ in 0..ITERATIONS {
+        for iteration in 0..ITERATIONS {
             if full_coordinates {
                 super::replay_profile::full_newton_iteration();
             }
@@ -969,7 +1063,13 @@ async fn iterate(
                 }
                 _ => increment,
             };
-            if residual_norm <= 1.0 && resolved_increment <= 1.0 {
+            if residual_norm <= 1.0
+                && resolved_increment <= 1.0
+                && !(iteration == 0
+                    && step.is_some()
+                    && increment <= 1.0
+                    && storage_correction_needed(branches, layout, &x, &correction))
+            {
                 // Recover cold thermal states from the original equation. The resistor temperature row
                 // is affine; tapped conductors and air gaps require scalar Newton steps.
                 let mut reconstructed = false;

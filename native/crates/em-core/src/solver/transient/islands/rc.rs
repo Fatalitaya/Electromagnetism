@@ -209,8 +209,7 @@ impl Response {
             };
             state.energy.dissipated_joules += heat;
             if matches!(model, Element::DcVoltageSource { .. }) {
-                state.energy.source_absorbed_joules += absorbed;
-                state.energy.source_supplied_joules += returned;
+                state.energy.record_external_work(absorbed, returned);
             }
             let m = &mut state.measurements.branches[i];
             m.periodicity.integrate(before.0, p.voltage, seconds)?;
@@ -220,12 +219,7 @@ impl Response {
             m.current_squared_seconds += seconds * (current * current + variance * di * di);
             m.peak_voltage = m.peak_voltage.max(before.0.abs()).max(p.voltage.abs());
             m.peak_current = m.peak_current.max(before.1.abs()).max(p.current.abs());
-            m.absorbed_joules += absorbed;
-            m.returned_joules += returned;
-            m.dissipated_joules += heat;
-            m.total_absorbed_joules += absorbed;
-            m.total_returned_joules += returned;
-            m.total_dissipated_joules += heat;
+            m.record_work(absorbed, returned, heat);
             if !net.is_finite() || !m.fields().iter().all(|v| v.is_finite()) {
                 return Err(rejected("Non-finite first-order observation").into());
             }

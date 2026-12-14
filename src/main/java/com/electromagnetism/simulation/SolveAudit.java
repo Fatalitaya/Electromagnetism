@@ -19,6 +19,39 @@ public final class SolveAudit {
             this(domain, outcome, reason, solveNanos, cancellationNanos, -1);
         }
     }
+    /** Cumulative worker time can overlap across domains. Capture-to-delivery is measured separately. */
+    public record Timings(int attempts, long queueNanos, long solveNanos, long nativeNanos,
+                          int continuations, long continuationNanos, long protectionNanos, long deliveryNanos) {
+        static final Timings EMPTY = new Timings(0, 0, 0, 0, 0, 0, 0, 0);
+    }
+
+    private int attempts, continuations;
+    private long queueNanos, solveNanos, nativeNanos, continuationNanos;
+    long protectionNanos, deliveryNanos;
+
+    void measured(SolveScheduler.LiveRequest request) {
+        // Count a timed-out attempt once at isolation, even if its worker exits in a later tick.
+        long exited = request.exited;
+        long started = request.started;
+        long nativeEnd = request.nativeEnded;
+        long nativeStart = request.nativeStarted;
+        long end = exited == 0 ? System.nanoTime() : exited;
+        long start = started == 0 ? end : started;
+        attempts++;
+        queueNanos += start - request.submitted;
+        solveNanos += Math.max(0, end - start);
+        if (nativeStart != 0) nativeNanos += (nativeEnd == 0 ? end : nativeEnd) - nativeStart;
+        if (request.continuation) {
+            continuations++;
+            continuationNanos += end - request.submitted;
+        }
+    }
+
+    Timings timings() {
+        return new Timings(attempts, queueNanos, solveNanos, nativeNanos,
+                continuations, continuationNanos, protectionNanos, deliveryNanos);
+    }
+
     final List<Event> events = new ArrayList<>();
     long waitNanos;
     long captureStartedNanos;
@@ -41,5 +74,7 @@ public final class SolveAudit {
         captureStartedNanos = startedNanos;
         events.clear();
         waitNanos = 0;
+        attempts = continuations = 0;
+        queueNanos = solveNanos = nativeNanos = continuationNanos = protectionNanos = deliveryNanos = 0;
     }
 }

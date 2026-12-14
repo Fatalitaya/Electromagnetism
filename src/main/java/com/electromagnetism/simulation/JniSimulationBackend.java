@@ -123,7 +123,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                 for(var revision:request.sources())w.longInteger(session(revision.session()).handle).revision(revision);
                 w.integer(request.targets().size());
                 for(var target:request.targets()){w.revision(target.revision()).integer(target.branches().size());target.branches().forEach(w::uuid);}
-                var response=exchange(w);int count=response.count(64);
+                var response=exchange(w);int count=response.count(MAX_REPARTITION_DOMAINS);
                 if(count!=request.targets().size())throw rejected("Repartition destination count mismatch");
                 var next=new ArrayList<Session>();
                 for(var target:request.targets()){var s=new Session(response.longInteger(),target.revision());s.time=clock;next.add(s);}

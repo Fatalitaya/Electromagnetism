@@ -334,16 +334,10 @@ impl Response {
             } else {
                 0.0
             };
-            m.absorbed_joules += absorbed;
-            m.total_absorbed_joules += absorbed;
-            m.returned_joules += returned;
-            m.total_returned_joules += returned;
-            m.dissipated_joules += heat;
-            m.total_dissipated_joules += heat;
+            m.record_work(absorbed, returned, heat);
             state.energy.dissipated_joules += heat;
             if matches!(model, Element::DcVoltageSource { .. }) {
-                state.energy.source_absorbed_joules += absorbed;
-                state.energy.source_supplied_joules += returned;
+                state.energy.record_external_work(absorbed, returned);
             }
             p.local_values[0] = window.end(positive);
             p.local_values[1] = window.end(negative);

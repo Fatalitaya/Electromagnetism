@@ -23,6 +23,7 @@ mod cycle;
 mod port_window;
 mod regions;
 pub(crate) use port_window::PortCache;
+pub(crate) use regions::{RegionPlan, TrialPurpose};
 mod harmonic;
 mod radau;
 pub mod ringing;
@@ -36,6 +37,16 @@ mod linear_storage;
 pub(crate) mod magnetic;
 pub(crate) mod stage_ports;
 type Phases = std::collections::HashMap<em_protocol::contract::Id, f64>;
+
+#[derive(Clone, Copy)]
+enum BoundaryEdit {
+    Circuit {
+        allow_parameter_work: bool,
+        export_removed_energy: bool,
+    },
+    ExternalCharge(em_protocol::contract::Id, f64),
+    Protection,
+}
 
 /// Owned by one candidate trajectory. Intermediate collocation stages update
 /// the same ledgers without copying branch histories or the waveform filters.
@@ -370,19 +381,15 @@ impl TransientCircuit {
                     })?;
                 Ok(e)
             };
-            if !voltage_rows.is_empty() {
-                super::cooperative::complete(super::newton::solve_compiled_async(
+            if !voltage_rows.is_empty() || branches.iter().any(|b| b.element.is_nonlinear()) {
+                super::newton::solve_boundary(
                     &branches,
                     time,
-                    None,
+                    initial,
                     &layout,
                     &voltage_rows,
-                    None,
-                    |branch, values| evaluate(branch, values).map_err(Into::into),
-                ))
-                .map_err(Diagnostic::from)
-            } else if branches.iter().any(|b| b.element.is_nonlinear()) {
-                super::newton::solve_compiled(&branches, time, None, &layout, evaluate)
+                    evaluate,
+                )
             } else {
                 dc::solve_compiled(&branches, time, &layout, |b| {
                     evaluate(b, &vec![0.0; b.element.unknown_count()])
@@ -449,25 +456,11 @@ impl TransientCircuit {
         point: &dc::BranchOperatingPoint,
     ) -> Option<f64> {
         let element = &self.branches[i].element;
-        if let Element::Relay {
-            pickup_volts,
-            dropout_volts,
-            active,
-            ..
-        } = element
-        {
-            return Some(if *active {
-                dropout_volts - point.voltage.abs()
-            } else {
-                point.voltage.abs() - pickup_volts
-            });
+        if let Some(margin) = element.relay_margin(point.voltage) {
+            return Some(margin);
         }
-        let (model, row) = element.thermal_node()?;
-        let thermal = model.ambient_kelvin + point.local_values[row] - model.trip_kelvin?;
-        Some(match element.surge_margin(point.voltage, point.current) {
-            Some(surge) => thermal.max(surge * (model.trip_kelvin? - model.ambient_kelvin)),
-            None => thermal,
-        })
+        let (_, row) = element.thermal_node()?;
+        element.thermal_protection_margin(point.local_values[row], point.voltage, point.current)
     }
 
     pub fn accepted(&self) -> &AcceptedState {
@@ -510,6 +503,27 @@ impl TransientCircuit {
         }
     }
 
+    /// Symbolic layout depends on terminal bindings, sparsity and state rows.
+    /// Numeric plans have separate keys and must never inherit this weaker check.
+    fn same_layout(previous: &[DcBranch], branches: &[DcBranch]) -> bool {
+        branches.len() == previous.len()
+            && branches.iter().zip(previous.iter()).all(|(next, old)| {
+                next.id == old.id
+                    && next.ports().eq(old.ports())
+                    && std::mem::discriminant(&next.element) == std::mem::discriminant(&old.element)
+                    && next.element.unknown_count() == old.element.unknown_count()
+                    && next.element.shunt_conductance().is_some()
+                        == old.element.shunt_conductance().is_some()
+                    && (!crate::topology::passive::enabled()
+                        || matches!(next.element, Element::DcVoltageSource { volts: 0.0 })
+                            == matches!(old.element, Element::DcVoltageSource { volts: 0.0 }))
+                    && next.element.fixed_resistance_thermal_row()
+                        == old.element.fixed_resistance_thermal_row()
+                    && next.element.internal_state() == old.element.internal_state()
+                    && next.element.electrical_edges() == old.element.electrical_edges()
+            })
+    }
+
     /// Preserve charge and flux in a parameter candidate and book the resulting energy change as
     /// external boundary work.
     pub(crate) fn with_parameters(
@@ -550,14 +564,10 @@ impl TransientCircuit {
         self.rebuild_boundary(branches, true, false)
     }
 
-    /// Migrate dynamic state by branch identity. Removing nonzero storage requires an explicit
-    /// export disposition.
-    pub(crate) fn with_topology(
-        &self,
-        branches: Vec<DcBranch>,
-        export_removed_energy: bool,
-    ) -> Result<Self, Diagnostic> {
-        self.rebuild_boundary(branches, false, export_removed_energy)
+    /// Only an acknowledged protection boundary may switch retained relay contacts,
+    /// dissipate destroyed storage and drop disconnected scope channels.
+    pub(crate) fn with_protection(&self, branches: Vec<DcBranch>) -> Result<Self, Diagnostic> {
+        self.rebuild(branches, BoundaryEdit::Protection)
     }
 
     pub(crate) fn rebuild_boundary(
@@ -566,7 +576,13 @@ impl TransientCircuit {
         allow_parameter_work: bool,
         export_removed_energy: bool,
     ) -> Result<Self, Diagnostic> {
-        self.rebuild_with_charge(branches, allow_parameter_work, export_removed_energy, None)
+        self.rebuild(
+            branches,
+            BoundaryEdit::Circuit {
+                allow_parameter_work,
+                export_removed_energy,
+            },
+        )
     }
 
     pub(crate) fn exchange_capacitor_energy(
@@ -597,11 +613,9 @@ impl TransientCircuit {
             return Err(rejected("External energy buffer bounds exceeded"));
         }
         let charge = (2.0 * farads * next).sqrt();
-        let mut candidate = self.rebuild_with_charge(
+        let mut candidate = self.rebuild(
             self.branches.as_ref().clone(),
-            true,
-            false,
-            Some((id, charge)),
+            BoundaryEdit::ExternalCharge(id, charge),
         )?;
         candidate.accepted.energy.parameter_work_joules =
             self.accepted.energy.parameter_work_joules;
@@ -616,15 +630,19 @@ impl TransientCircuit {
         Ok(candidate)
     }
 
-    fn rebuild_with_charge(
-        &self,
-        mut branches: Vec<DcBranch>,
-        allow_parameter_work: bool,
-        export_removed_energy: bool,
-        override_charge: Option<(em_protocol::contract::Id, f64)>,
-    ) -> Result<Self, Diagnostic> {
+    fn rebuild(&self, mut branches: Vec<DcBranch>, edit: BoundaryEdit) -> Result<Self, Diagnostic> {
+        let protection = matches!(edit, BoundaryEdit::Protection);
+        let (allow_parameter_work, export_removed_energy, override_charge) = match edit {
+            BoundaryEdit::Circuit {
+                allow_parameter_work,
+                export_removed_energy,
+            } => (allow_parameter_work, export_removed_energy, None),
+            BoundaryEdit::ExternalCharge(id, charge) => (true, false, Some((id, charge))),
+            BoundaryEdit::Protection => (false, true, None),
+        };
         for branch in &mut branches {
-            if let Element::Relay { ref mut active, .. } = branch.element
+            if !protection
+                && let Element::Relay { ref mut active, .. } = branch.element
                 && let Some(old) = self
                     .layout
                     .branch_indices
@@ -640,26 +658,7 @@ impl TransientCircuit {
         for branch in &branches {
             branch.element.validate()?;
         }
-        let can_reuse_layout = branches.len() == self.branches.len()
-            && branches
-                .iter()
-                .zip(self.branches.iter())
-                .all(|(next, old)| {
-                    next.id == old.id
-                        && next.ports().eq(old.ports())
-                        && std::mem::discriminant(&next.element)
-                            == std::mem::discriminant(&old.element)
-                        && next.element.unknown_count() == old.element.unknown_count()
-                        && next.element.shunt_conductance().is_some()
-                            == old.element.shunt_conductance().is_some()
-                        && (!crate::topology::passive::enabled()
-                            || matches!(next.element, Element::DcVoltageSource { volts: 0.0 })
-                                == matches!(old.element, Element::DcVoltageSource { volts: 0.0 }))
-                        && next.element.fixed_resistance_thermal_row()
-                            == old.element.fixed_resistance_thermal_row()
-                        && next.element.internal_state() == old.element.internal_state()
-                        && next.element.electrical_edges() == old.element.electrical_edges()
-                });
+        let can_reuse_layout = Self::same_layout(&self.branches, &branches);
         let layout = if can_reuse_layout {
             self.layout.clone()
         } else {
@@ -787,15 +786,19 @@ impl TransientCircuit {
             || (expected_storage - next).abs()
                 > 1e-12 + 1e-9 * expected_storage.abs().max(next.abs())
         {
-            return Err(rejected(
-                "Circuit edit failed charge/flux storage consistency",
-            ));
+            return Err(rejected(&format!(
+                "Circuit edit failed charge/flux storage consistency: expected={expected_storage:e} J, actual={next:e} J, removed={removed:e} J"
+            )));
         }
         candidate.opening_pulses.clone_from(&self.opening_pulses);
         candidate.opening_pulses.extend(cuts.pulses);
         candidate.accepted.energy = self.accepted.energy;
         candidate.accepted.energy.stored_joules = next;
-        candidate.accepted.energy.removed_joules += removed;
+        if protection {
+            candidate.accepted.energy.dissipated_joules += removed;
+        } else {
+            candidate.accepted.energy.removed_joules += removed;
+        }
         candidate.accepted.energy.dissipated_joules += opening_loss_joules;
         if allow_parameter_work && changed_storage_parameter {
             candidate.accepted.energy.parameter_work_joules +=
@@ -852,19 +855,14 @@ impl TransientCircuit {
             .accepted
             .measurements
             .reset_window(self.accepted.time_seconds);
-        candidate.validate_probes(
-            &self
-                .accepted
-                .sampler
-                .channels
-                .iter()
-                .filter(|s| !s.channel.voltmeter())
-                .map(|s| s.channel.clone())
-                .collect::<Vec<_>>(),
-        )?;
         let mut sampler = self.accepted.sampler.clone();
+        if !protection {
+            for s in sampler.channels.iter().filter(|s| !s.channel.voltmeter()) {
+                candidate.validate_probes(std::slice::from_ref(&s.channel))?;
+            }
+        }
         sampler.channels.retain(|s| {
-            !s.channel.voltmeter()
+            (!protection && !s.channel.voltmeter())
                 || candidate
                     .validate_probes(std::slice::from_ref(&s.channel))
                     .is_ok()
@@ -1057,15 +1055,27 @@ impl TransientCircuit {
         if !self.constant_electrical() {
             return None;
         }
-        self.branches
+        self.layout
+            .region
+            .protection_branches
             .iter()
-            .zip(&seed.operating_point.branches)
-            .filter_map(|(b, p)| {
+            .filter_map(|&i| {
+                let b = &self.branches[i];
+                let p = &seed.operating_point.branches[i];
                 let (m, row) = b.element.thermal_node()?;
                 let rise = m.trip_kelvin? - m.ambient_kelvin - p.local_values[row];
                 let cooling = m.conductance_watts_per_kelvin;
                 let net = fixed_heating_watts(&b.element, p) - cooling * p.local_values[row];
-                if rise <= 0.0 || net <= cooling * rise {
+                // Positive net heating decreases monotonically towards zero.
+                // Skip the logarithm only if even its initial slope falls short.
+                if rise <= 0.0
+                    || net <= cooling * rise
+                    || product_over(
+                        net,
+                        end - seed.time_seconds,
+                        m.heat_capacity_joules_per_kelvin,
+                    ) < rise * (1.0 - 1e-12)
+                {
                     return None;
                 }
                 let fraction = cooling * rise / net;
@@ -1164,82 +1174,6 @@ impl TransientCircuit {
         }
     }
 
-    /// Start the full step and both half steps at the same accepted point. Return the refined
-    /// ledger for the caller to commit or discard.
-    pub(crate) async fn refined_trial(
-        self,
-        end: f64,
-        accuracy: Accuracy,
-        world_tick: bool,
-        policy: &mut GameStepPolicy,
-        unit_policies: &mut Vec<GameStepPolicy>,
-    ) -> Result<Trial, super::SolveError> {
-        accuracy.validate()?;
-        super::progress::refinement(0);
-        if world_tick && accuracy.gameplay() && (self.electrically_idle() || self.dc_equilibrium())
-        {
-            return self.constant_trial(end, true).await;
-        }
-        if world_tick && accuracy.gameplay() && self.cycle_ready() {
-            if self.whole_cycle_bins(end) {
-                return self.cycle_trial(end, accuracy).await;
-            }
-        }
-        if world_tick && accuracy.gameplay() && !self.constant_electrical() {
-            self.prepare_game_units().await?;
-            if self.multirate_ready() {
-                return self.multirate_window(end, accuracy, unit_policies).await;
-            }
-        }
-        if world_tick
-            && accuracy.gameplay()
-            && let Some(frequency) = self.envelope_frequency()
-            && (end - self.accepted.time_seconds) * frequency >= 4.0
-        {
-            return self.envelope_window(end, frequency, accuracy, policy).await;
-        }
-        if self.sampled_broadcast() {
-            return self.broadcast_window(end, accuracy).await;
-        }
-        if self.has_radio() {
-            return self.refine_local(end, accuracy, false, world_tick).await;
-        }
-        if self.constant_electrical() {
-            return self
-                .constant_trial(end, world_tick && accuracy.gameplay())
-                .await;
-        }
-        if !self.accepted.sampler.channels.is_empty() {
-            self.prepare_sampled_relaxation().await?;
-            if self.exact_relaxation_plan() {
-                return self
-                    .island_or_coupled_trial(end, accuracy, world_tick)
-                    .await;
-            }
-        }
-        if let Some(trial) = self.harmonic_trial(end, accuracy, world_tick).await? {
-            return Ok(trial);
-        }
-        let start = self.accepted.time_seconds;
-        // Keep the tick's integration policy after protection rebuilds the circuit. At large
-        // absolute times, account for clock resolution when enforcing the minimum step.
-        let clock_spacing = start.next_up() - start;
-        if (world_tick || self.game_interval)
-            && (accuracy.gameplay()
-                || radau::reference_replay()
-                || accuracy.minimum_step <= 4.0 * clock_spacing)
-            && end <= (start + accuracy.minimum_step).max(start.next_up())
-        {
-            return self.refine_step_floor(end, accuracy).await;
-        }
-        if self.accepted.sampler.channels.is_empty() {
-            return self
-                .island_or_coupled_trial(end, accuracy, world_tick)
-                .await;
-        }
-        self.refine_local(end, accuracy, true, world_tick).await
-    }
-
     async fn constant_trial(self, end: f64, gameplay: bool) -> Result<Trial, super::SolveError> {
         let seconds = end - self.accepted.time_seconds;
         if !seconds.is_finite() || seconds <= 0.0 {
@@ -1285,50 +1219,10 @@ impl TransientCircuit {
                 .await?;
         }
         candidate.energy.stored_joules = 0.0;
-        for ((model, point), moments) in self
-            .branches
-            .iter()
-            .zip(&mut std::sync::Arc::make_mut(&mut candidate.operating_point).branches)
-            .zip(&mut candidate.measurements.branches)
-        {
-            super::cooperative::checkpoint().await;
-            // Fixed electrical coefficients give constant Joule input and a monotone
-            // temperature trajectory. The session localizes a crossed threshold on this curve.
-            let endpoint_cooling = if let Some((m, row)) = model.element.thermal_node() {
-                let g = m.conductance_watts_per_kelvin;
-                let capacity = m.heat_capacity_joules_per_kelvin;
-                let initial = point.local_values[row];
-                let power = fixed_heating_watts(&model.element, point);
-                let x = product_over(g, seconds, capacity);
-                let change = -(-x).exp_m1();
-                let mean_change = if x < 1e-4 {
-                    x * (0.5 - x * (1.0 / 6.0 - x / 24.0))
-                } else {
-                    1.0 - change / x
-                };
-                let phi = if x == 0.0 { 1.0 } else { change / x };
-                let heating = if x <= 1.0 {
-                    product_over(power, seconds, capacity) * phi
-                } else {
-                    (power / g) * change
-                };
-                let final_rise = initial * (-x).exp() + heating;
-                point.local_values[row] = final_rise;
-                point.stored_joules = capacity * final_rise;
-                let initial_cooling = if x <= 1.0 {
-                    g * (initial * phi)
-                } else {
-                    product_over(capacity, initial, seconds) * change
-                };
-                point.dissipated_watts = initial_cooling + power * mean_change;
-                let endpoint = g * final_rise;
-                if !endpoint.is_finite() || !final_rise.is_finite() {
-                    return Err(rejected("Non-finite analytic thermal endpoint").into());
-                }
-                Some(endpoint)
-            } else {
-                None
-            };
+        let mut account = |model: &DcBranch,
+                           point: &dc::BranchOperatingPoint,
+                           moments: &mut crate::observation::BranchMoments|
+         -> Result<(), Diagnostic> {
             candidate.energy.stored_joules += point.stored_joules;
             // Only the constant signal used for metering may be compact. Keep
             // the algebraic endpoint, dissipated heat and signed work in f64.
@@ -1341,13 +1235,68 @@ impl TransientCircuit {
                 moments.integrate(point, point, seconds)?;
             }
             candidate.energy.dissipated_joules += seconds * point.dissipated_watts;
-            if let Some(watts) = endpoint_cooling {
-                point.dissipated_watts = watts;
-            }
             if matches!(model.element, Element::DcVoltageSource { .. }) {
-                candidate.energy.source_supplied_joules +=
-                    seconds * (-point.absorbed_watts).max(0.0);
-                candidate.energy.source_absorbed_joules += seconds * point.absorbed_watts.max(0.0);
+                candidate
+                    .energy
+                    .integrate_external_power(point.absorbed_watts, seconds);
+            }
+            Ok(())
+        };
+        // Keep immutable DC voltages and branch vectors shared with the accepted
+        // state. Meter quadrature and signed energy still belong to this trial.
+        if self.layout.region.protection_branches.is_empty() {
+            for ((model, point), moments) in self
+                .branches
+                .iter()
+                .zip(&candidate.operating_point.branches)
+                .zip(&mut candidate.measurements.branches)
+            {
+                super::cooperative::checkpoint().await;
+                account(model, point, moments)?;
+            }
+        } else {
+            for ((model, point), moments) in self
+                .branches
+                .iter()
+                .zip(&mut std::sync::Arc::make_mut(&mut candidate.operating_point).branches)
+                .zip(&mut candidate.measurements.branches)
+            {
+                super::cooperative::checkpoint().await;
+                // Fixed electrical coefficients give constant Joule input and a monotone
+                // temperature trajectory. The session localizes a crossed threshold on this curve.
+                let endpoint_cooling = if let Some((m, row)) = model.element.thermal_node() {
+                    let g = m.conductance_watts_per_kelvin;
+                    let capacity = m.heat_capacity_joules_per_kelvin;
+                    let initial = point.local_values[row];
+                    let power = fixed_heating_watts(&model.element, point);
+                    let x = product_over(g, seconds, capacity);
+                    let response = crate::model::thermal::ThermalResponse::at(x);
+                    let heating = if x <= 1.0 {
+                        product_over(power, seconds, capacity) * response.mean_decay
+                    } else {
+                        (power / g) * response.change
+                    };
+                    let final_rise = initial * response.decay + heating;
+                    point.local_values[row] = final_rise;
+                    point.stored_joules = capacity * final_rise;
+                    let initial_cooling = if x <= 1.0 {
+                        g * (initial * response.mean_decay)
+                    } else {
+                        product_over(capacity, initial, seconds) * response.change
+                    };
+                    point.dissipated_watts = initial_cooling + power * response.mean_change;
+                    let endpoint = g * final_rise;
+                    if !endpoint.is_finite() || !final_rise.is_finite() {
+                        return Err(rejected("Non-finite analytic thermal endpoint").into());
+                    }
+                    Some(endpoint)
+                } else {
+                    None
+                };
+                account(model, point, moments)?;
+                if let Some(watts) = endpoint_cooling {
+                    point.dissipated_watts = watts;
+                }
             }
         }
         if !candidate.energy.is_finite() {
@@ -1588,6 +1537,8 @@ impl TransientCircuit {
         };
         let mut previous = None;
         let mut bracket = Vec::new();
+        let mut unresolved = Vec::new();
+        let paired_window = collocation && radau::reference_replay();
         let mut retries = 0;
         let mut left = 0.0;
         let mut step = duration;
@@ -1604,9 +1555,21 @@ impl TransientCircuit {
                 break;
             }
             let seed = previous.as_ref().unwrap_or(&self.accepted);
+            // At sub-clock resolution subtracting two accumulated moments
+            // loses the entire increment. Compare fresh integrals and merge
+            // only the accepted pair into the physical window.
+            let mut local;
+            let prefix = &seed.measurements;
+            let seed = if left > 0. && collocation {
+                local = seed.clone();
+                local.measurements.reset_window(seed.time_seconds);
+                &local
+            } else {
+                seed
+            };
             let pair = async {
                 let last_sample = if right == duration { sample } else { None };
-                let (coarse, (half, fine)) = super::cooperative::trajectories(
+                let (mut coarse, (half, mut fine)) = super::cooperative::trajectories(
                     true,
                     self.floor_substep(
                         seed,
@@ -1632,13 +1595,32 @@ impl TransientCircuit {
                     },
                 )
                 .await?;
+                // The reference reads moments over a physical window, not over
+                // each local offset that rounds to the same world timestamp.
+                // Compare both accumulated quadratures from the same origin.
+                // State, charge, flux and ledger checks still use the local seed.
+                // Both trajectories start at the same accepted fine prefix.
+                // Carrying a discarded coarse prefix would reintroduce its
+                // old error on every retry, even as the next step tends to zero.
+                if paired_window && left > 0. {
+                    coarse.measurements.prepend_window(prefix)?;
+                    fine.measurements.prepend_window(prefix)?;
+                }
+                let observed_seconds = if paired_window { right } else { right - left };
                 let error = self
-                    .refinement_error(seed, &coarse, &fine, accuracy, collocation, right - left)
+                    .refinement_error(
+                        seed,
+                        &coarse,
+                        &fine,
+                        accuracy,
+                        collocation,
+                        observed_seconds,
+                    )
                     .await?;
                 Ok::<_, super::SolveError>((half, fine, error))
             }
             .await;
-            let (half, fine, error) = match pair {
+            let (mut half, mut fine, error) = match pair {
                 Ok(pair) => pair,
                 Err(e) if e.retryable() => {
                     super::progress::rejected_step(
@@ -1672,29 +1654,36 @@ impl TransientCircuit {
                 continue;
             }
             retries = 0;
+            if left > 0. && collocation {
+                half.measurements.prepend_window(prefix)?;
+                if !paired_window {
+                    fine.measurements.prepend_window(prefix)?;
+                }
+            }
+            let seed = previous.as_ref().unwrap_or(&self.accepted);
             for (before, after, offset) in [(seed, &half, middle), (&half, &fine, right)] {
                 if !bracket.is_empty() {
                     break;
                 }
-                if let Some((i, _)) = after
-                    .operating_point
-                    .branches
+                let mut triggered = self
+                    .layout
+                    .region
+                    .protection_branches
                     .iter()
-                    .enumerate()
-                    .find(|(i, p)| self.protection_triggered(*i, p))
+                    .copied()
+                    .filter(|&i| self.protection_triggered(i, &after.operating_point.branches[i]));
+                if !unresolved.is_empty()
+                    || after.time_seconds <= before.time_seconds
+                    || (offset < duration && after.time_seconds >= end)
                 {
-                    if after.time_seconds <= before.time_seconds
-                        || (sample.is_some() && offset < duration && after.time_seconds >= end)
-                    {
-                        let reason = format!(
-                            "Cannot order protection boundary for {:?} at {} s",
-                            self.branches[i].id, after.time_seconds
-                        );
-                        return Err(super::permanent(&super::progress::accuracy_failure(
-                            &reason,
-                            &self.branches,
-                        )));
+                    // Never publish a partial state under a rounded timestamp.
+                    // Every affected branch must still trip at the actual endpoint.
+                    for i in triggered {
+                        if !unresolved.contains(&i) {
+                            unresolved.push(i);
+                        }
                     }
+                } else if triggered.next().is_some() {
                     if before.time_seconds > origin {
                         bracket.push(before.clone());
                     }
@@ -1705,6 +1694,18 @@ impl TransientCircuit {
             }
             peak_error = peak_error.max(error);
             if right == duration {
+                for i in unresolved {
+                    if !self.protection_triggered(i, &fine.operating_point.branches[i]) {
+                        let reason = format!(
+                            "Cannot verify sub-clock protection boundary for {:?} at {end} s",
+                            self.branches[i].id
+                        );
+                        return Err(super::permanent(&super::progress::accuracy_failure(
+                            &reason,
+                            &self.branches,
+                        )));
+                    }
+                }
                 return Ok(Trial {
                     end: fine,
                     intermediate: bracket,
@@ -1759,12 +1760,8 @@ impl TransientCircuit {
             )
             .await?;
         if crossing {
-            if stage_time <= seed.time_seconds || stage_time >= end {
-                return Err(super::permanent(&super::progress::accuracy_failure(
-                    "Cannot order interior Radau protection boundary",
-                    &self.branches,
-                )));
-            }
+            // A stage can round onto the endpoint on an absolute world
+            // clock. An endpoint that also trips is still a valid upper bound.
             if !result
                 .operating_point
                 .branches
@@ -3016,24 +3013,14 @@ impl TransientCircuit {
                 Element::DcVoltageSource { .. }
                 | Element::SineVoltageSource { .. }
                 | Element::ShaftBoundary { .. }
-                | Element::AcShaft { .. } => {
-                    // Account for shaft work with the electrical port's sign convention. Lifetime
-                    // branch measurements retain the source of the work.
-                    energy.source_supplied_joules +=
-                        quadrature_seconds * (-after.absorbed_watts).max(0.0);
-                    energy.source_absorbed_joules +=
-                        quadrature_seconds * after.absorbed_watts.max(0.0);
-                }
-                Element::FieldShaft { .. } | Element::FieldAcShaft { .. } => {
-                    energy.source_supplied_joules +=
-                        quadrature_seconds * (-after.absorbed_watts).max(0.0);
-                    energy.source_absorbed_joules +=
-                        quadrature_seconds * after.absorbed_watts.max(0.0);
+                | Element::AcShaft { .. }
+                | Element::FieldShaft { .. }
+                | Element::FieldAcShaft { .. } => {
+                    energy.integrate_external_power(after.absorbed_watts, quadrature_seconds);
                 }
                 Element::Impulse { .. } | Element::Audio(_) | Element::Broadcast(_) => {
                     let external = after.absorbed_watts - after.dissipated_watts;
-                    energy.source_supplied_joules += quadrature_seconds * (-external).max(0.0);
-                    energy.source_absorbed_joules += quadrature_seconds * external.max(0.0);
+                    energy.integrate_external_power(external, quadrature_seconds);
                 }
                 Element::Capacitor { farads }
                 | Element::Diode {
@@ -3056,23 +3043,17 @@ impl TransientCircuit {
             }
             let moments = &mut totals.measurements.branches[index];
             moments.integrate_stage(before, after, quadrature_seconds, physical_seconds, None)?;
-            let torque = match branch.element {
-                Element::ShaftBoundary {
-                    newton_metres_per_ampere: k,
-                    ..
-                } => k * after.current,
-                Element::AcShaft { k, phase, .. } => {
-                    k * crate::model::catalog::sin_cos(source_phases[&branch.clock_id()] + phase).0
-                        * after.current
-                }
-                Element::FieldShaft { k, .. } => k * after.local_values[4] * after.current,
-                Element::FieldAcShaft { k, phase, .. } => {
-                    k * crate::model::catalog::sin_cos(source_phases[&branch.clock_id()] + phase).0
-                        * after.local_values[4]
-                        * after.current
+            let phase = match branch.element {
+                Element::AcShaft { .. } | Element::FieldAcShaft { .. } => {
+                    source_phases[&branch.clock_id()]
                 }
                 _ => 0.0,
             };
+            let torque = branch.element.shaft_torque(
+                phase,
+                after.current,
+                after.local_values.get(4).copied().unwrap_or(0.0),
+            );
             moments.torque_seconds += torque * quadrature_seconds;
             if !moments.torque_seconds.is_finite() {
                 return Err(rejected("Non-finite accepted shaft torque integral").into());

@@ -95,4 +95,5 @@ pub(crate) fn permanent(reason: &str) -> SolveError {
     SolveError::Permanent(crate::model::element::rejected(reason))
 }
 
-mod coefficients;
+pub(crate) mod coefficients;
+pub use coefficients::{CacheStats, cache_stats};

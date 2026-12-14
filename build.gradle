@@ -62,7 +62,13 @@ neoForge {
     }
 }
 
-sourceSets.main.resources { srcDir 'src/generated/resources' }
+// Keep the disabled scope implementation and resources available for restoration.
+sourceSets.main.java.exclude 'com/electromagnetism/content/instruments/Oscilloscope*.java',
+        'com/electromagnetism/client/OscilloscopeScreen.java'
+sourceSets.main.resources {
+    srcDir 'src/generated/resources'
+    exclude '**/oscilloscope.json'
+}
 // Radio gameplay is parked outside main. Keep its block IDs for existing worlds.
 // sourceSets.main.java.srcDir 'src/radio/java'
 // sourceSets.main.resources.srcDir 'src/radio/resources'

@@ -149,11 +149,10 @@ impl TransientCircuit {
             };
             suggested = (step * growth).max(accuracy.minimum_step);
             let crossed = |p: &AcceptedState| {
-                p.operating_point
-                    .branches
+                self.region_plan()
+                    .protection_branches
                     .iter()
-                    .enumerate()
-                    .any(|(i, b)| self.protection_triggered(i, b))
+                    .any(|&i| self.protection_triggered(i, &p.operating_point.branches[i]))
             };
             let mut point = trial
                 .intermediate

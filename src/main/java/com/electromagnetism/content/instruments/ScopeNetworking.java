@@ -84,6 +84,7 @@ public final class ScopeNetworking {
             if(packet.action()<0 || packet.action()>9 || !level.isLoaded(packet.pos()) || player.distanceToSqr(packet.pos().getCenter())>64 || player.isSpectator()) return;
             if(level.getBlockEntity(packet.pos()) instanceof SignalGeneratorBlockEntity be) be.adjust(packet.action());
         }));
+        /* Oscilloscope subscriptions and delivery disabled.
         registrar.playToServer(Request.TYPE,Request.CODEC,(request,context)->context.enqueueWork(()-> {
             if(!(context.player() instanceof ServerPlayer player)) return;
             var level=player.serverLevel();
@@ -102,6 +103,7 @@ public final class ScopeNetworking {
             var level=context.player().level();
             if(level.isLoaded(frame.pos()) && level.getBlockEntity(frame.pos()) instanceof InstrumentBlockEntity be) be.receive(frame.epoch(),frame.samples());
         }));
+        */
     }
     public static void request(BlockPos pos) { PacketDistributor.sendToServer(new Request(pos)); }
     public static void unsubscribe(BlockPos pos) { PacketDistributor.sendToServer(new Request(pos,false)); }

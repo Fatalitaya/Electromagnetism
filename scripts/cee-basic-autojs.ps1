@@ -1,6 +1,6 @@
 [CmdletBinding(DefaultParameterSetName='Script')]
 param(
-    [Parameter(Mandatory=$true,ParameterSetName='Scene')][ValidateSet('devices','machines','track','motor-control','rail-contacts','train','timing','audit','runtime')][string]$Scene,
+    [Parameter(Mandatory=$true,ParameterSetName='Scene')][ValidateSet('devices','machines','track','motor-control','rail-contacts','train','timing','audit','runtime','mixed-grids')][string]$Scene,
     [Parameter(Mandatory=$true,ParameterSetName='Script',Position=0)][string]$Script,
     [ValidateSet('layout','benchmark','observe','setup','connect','secure','wired','wireless','forward','reverse','amplify','bias-off','rc-long','rc-normal','rx-off','rx-on','mute','open','close','drain','discharge','charge','start','start-three-phase','stop','input-low','input-high','input-normal','load-light','load-heavy','load-normal','wiper-low','wiper-high','meter-reset','signal-low','signal-high','core-down','core-up','core-unity','transformer-unity','transformer-rated','verify-machines','verify-connected','verify-open','verify-partial')][string]$Action = 'observe',
     [ValidateSet('components','semiconductors','loads','bench','simurail-coupler','simurail-bogey','simurail-studs','loconautics-bogey')][string]$Fixture = 'components',
@@ -13,7 +13,9 @@ param(
     [ValidateCount(3,3)][int[]]$ContactOrigin,
     [ValidateCount(3,3)][int[]]$ReturnOrigin,
     [guid]$TrainId,
-    [guid]$AuditId
+    [guid]$AuditId,
+    [ValidateSet(32,64,128)][int]$GridCount = 64,
+    [ValidateSet(0,32,64)][int]$ExistingGrids = 0
 )
 $ErrorActionPreference = 'Stop'
 $sceneFiles = @{
@@ -27,6 +29,7 @@ $sceneFiles = @{
     'timing' = 'cee-diagnostics.js'
     'audit' = 'cee-diagnostics.js'
     'runtime' = 'cee-diagnostics.js'
+    'mixed-grids' = 'cee-diagnostics.js'
 }
 if ($Script -and !(Test-Path -LiteralPath $Script -PathType Leaf)) {
     $oldNames = @{
@@ -53,6 +56,10 @@ if ($Scene) {
 $code = [string](Get-Content -Raw -Encoding UTF8 -LiteralPath $Script)
 if ($Scene) {
     $code = 'var ceeScene = ' + ($Scene.ToLowerInvariant() | ConvertTo-Json -Compress) + ";`n" + $code
+}
+if ($Scene -eq 'mixed-grids') {
+    if ($ExistingGrids -ge $GridCount) { throw 'ExistingGrids must be less than GridCount' }
+    $code = "var ceeGridCount = $GridCount, ceeExistingGrids = $ExistingGrids;`n" + $code
 }
 if ($Scene -eq 'audit' -or $Script -like '*cee-solve-audit.js') {
     $owner = if ($AuditId) { $AuditId.ToString() | ConvertTo-Json -Compress } else { 'null' }

@@ -4,7 +4,9 @@ use crate::{
     model::element::{Element, rejected},
     solver::{
         SolveError, cooperative,
-        transient::{Accuracy, GameStepPolicy, TransientCircuit, Trial, reduced_step},
+        transient::{
+            Accuracy, GameStepPolicy, TransientCircuit, Trial, TrialPurpose, reduced_step,
+        },
     },
     state::AcceptedState,
 };
@@ -49,11 +51,14 @@ impl ProtectionBracket {
         high: &AcceptedState,
     ) -> Option<f64> {
         let thermal = circuit.first_thermal_crossing(low, high.time_seconds);
-        high.operating_point
-            .branches
+        circuit
+            .layout
+            .region
+            .protection_branches
             .iter()
-            .enumerate()
-            .filter_map(|(i, point)| {
+            .copied()
+            .filter_map(|i| {
+                let point = &high.operating_point.branches[i];
                 if thermal.is_some() && circuit.branches[i].element.thermal_node().is_some() {
                     return None;
                 }
@@ -131,14 +136,6 @@ type TrialFuture = Pin<
     >,
 >;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TrialPurpose {
-    Advance,
-    Ringing,
-    ProtectionProbe,
-    ProtectionValidation,
-}
-
 #[derive(Default)]
 struct TrialCursor {
     carrier_declined: bool,
@@ -164,6 +161,7 @@ impl TrialCursor {
         end: f64,
         accuracy: Option<Accuracy>,
         purpose: TrialPurpose,
+        use_ports: bool,
         world_tick: bool,
         started: Instant,
         budget: Option<Duration>,
@@ -177,11 +175,6 @@ impl TrialCursor {
         {
             crate::solver::replay_profile::begin_trial();
             let trial = kernel.trial_seed(seed);
-            let use_ports = world_tick
-                && purpose == TrialPurpose::Advance
-                && !self.port_declined
-                && accuracy.is_some_and(Accuracy::gameplay)
-                && trial.port_window_ready();
             let mut policy = self.policy;
             let mut unit_policies = std::mem::take(&mut self.unit_policies);
             self.pending = Some((
@@ -189,37 +182,17 @@ impl TrialCursor {
                 end,
                 purpose,
                 Box::pin(async move {
-                    let result = match accuracy {
-                        Some(accuracy) if use_ports => {
-                            trial
-                                .region_window(end, accuracy, &mut policy, &mut unit_policies)
-                                .await
-                        }
-                        Some(accuracy) if purpose == TrialPurpose::Ringing => {
-                            trial.ringing_macro(end, accuracy).await
-                        }
-                        _ if purpose == TrialPurpose::ProtectionProbe => {
-                            trial.protection_probe(end).await
-                        }
-                        Some(accuracy) if policy.backward_euler() => {
-                            trial.backward_euler_trial(end, accuracy, true).await
-                        }
-                        Some(accuracy) => {
-                            trial
-                                .refined_trial(
-                                    end,
-                                    accuracy,
-                                    world_tick,
-                                    &mut policy,
-                                    &mut unit_policies,
-                                )
-                                .await
-                        }
-                        None => trial
-                            .trial_async(end)
-                            .await
-                            .map(|state| Trial::single(state, 0.0)),
-                    };
+                    let result = trial
+                        .execute_trial(
+                            end,
+                            accuracy,
+                            purpose,
+                            use_ports,
+                            world_tick,
+                            &mut policy,
+                            &mut unit_policies,
+                        )
+                        .await;
                     (result, policy, unit_policies)
                 }),
             ));
@@ -1456,82 +1429,20 @@ impl CircuitSession {
                 };
                 break;
             }
-            if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
-                let ports = !cursor.port_declined && advancing.port_window_ready();
-                advancing.prepare_cycle_history(ports);
-            }
-            let exact_interval = !cursor.policy.backward_euler()
-                && allow_exact_interval
-                && self.accuracy.is_some()
-                && (advancing.constant_electrical()
-                    || advancing.exact_relaxation_plan()
-                    || advancing.sampled_broadcast()
-                    || world_tick
-                        && self.accuracy.is_some_and(Accuracy::gameplay)
-                        && ((!cursor.port_declined && advancing.port_window_ready())
-                            || advancing.electrically_idle()
-                            || advancing.dc_equilibrium()
-                            || advancing.multirate_ready()
-                            || advancing.cycle_ready())
-                    || world_tick
-                        && self.accuracy.is_some_and(Accuracy::gameplay)
-                        && advancing.envelope_frequency().is_some_and(|hz| {
-                            (request.requested_end - advancing.accepted().time_seconds) * hz >= 4.0
-                        }));
-            let h = if advancing.has_radio() && !exact_interval {
-                self.suggested_step
-                    .min(self.max_step_seconds)
-                    .min(1.0 / 16000.0)
-                    .min(advancing.source_step_limit())
-            } else if exact_interval {
-                f64::INFINITY
-            } else if !cursor.policy.backward_euler()
-                && allow_exact_interval
-                && self.accuracy.is_some_and(Accuracy::gameplay)
-                && advancing.harmonic_ready()
-                && (world_tick || advancing.accepted().sampler.channels.is_empty())
-            {
-                self.max_step_seconds.min(0.05)
-            } else {
-                self.suggested_step
-                    .min(self.max_step_seconds)
-                    .min(advancing.source_step_limit())
-                    // Adaptive trials compare all four filter stages. Fixed-step sessions must
-                    // also resolve the input between output samples.
-                    .min(if self.accuracy.is_some() {
-                        f64::INFINITY
-                    } else {
-                        advancing.accepted().sampler.step_limit()
-                    })
-            };
-            advancing
-                .accepted
-                .sampler
-                .align_boundary(request.requested_end);
-            let dense_samples = !cursor.policy.backward_euler()
-                && world_tick
-                && self.accuracy.is_some_and(Accuracy::gameplay)
-                && advancing.supports_game_stage()
-                && h > self.accuracy.unwrap().minimum_step
-                && !advancing.has_radio();
-            let boundary = if exact_interval || dense_samples {
-                request.requested_end
-            } else if advancing.has_radio() {
-                request
-                    .requested_end
-                    .min(advancing.accepted().sampler.next_time())
-                    .min(advancing.next_audio_boundary())
-            } else {
-                request
-                    .requested_end
-                    .min(advancing.accepted().sampler.next_time())
-            };
-            let boundary =
-                if exact_interval && !cursor.port_declined && advancing.port_window_ready() {
-                    boundary
-                } else {
-                    advancing.cycle_boundary(boundary)
-                };
+            let plan = advancing.execution_plan(
+                request.requested_end,
+                self.accuracy,
+                world_tick,
+                allow_exact_interval,
+                cursor.policy.backward_euler(),
+                cursor.port_declined,
+                self.localization.is_some(),
+                self.suggested_step,
+                self.max_step_seconds,
+            );
+            let exact_interval = plan.exact_interval;
+            let h = plan.step;
+            let boundary = plan.boundary;
             let anchor = advancing.accepted().time_seconds;
             let restart_end = cursor.restart_end.take();
             let mut end = restart_end.unwrap_or(anchor + h).min(boundary);
@@ -1588,7 +1499,7 @@ impl CircuitSession {
             let saved = self.localization.take().filter(|bracket| {
                 bracket.anchor == anchor && bracket.high.time_seconds <= request.requested_end
             });
-            let (candidate, bracket) = if let Some(saved) = saved {
+            let (mut candidate, bracket) = if let Some(saved) = saved {
                 // Resume localization using the previously solved upper candidate.
                 work.attempted_steps = work.attempted_steps.saturating_add(1);
                 (None, Some(saved))
@@ -1625,6 +1536,7 @@ impl CircuitSession {
                     end,
                     self.accuracy,
                     purpose,
+                    plan.ports,
                     world_tick,
                     start,
                     budget,
@@ -1635,10 +1547,8 @@ impl CircuitSession {
                 if let Some(timer) = fallback_start {
                     crate::solver::transient::ringing::fallback_time(anchor, timer.elapsed());
                 }
-                if world_tick
+                if plan.ports
                     && purpose == TrialPurpose::Advance
-                    && !cursor.port_declined
-                    && advancing.port_window_ready()
                     && let Poll::Ready(Err(err)) = &trial
                     && err.retryable()
                 {
@@ -1720,10 +1630,8 @@ impl CircuitSession {
                 }
                 if let Some(accuracy) = self.accuracy {
                     if trial.end.time_seconds < end
-                        && !cursor.port_declined
-                        && advancing.port_window_ready()
-                        && world_tick
-                        && accuracy.gameplay()
+                        && plan.ports
+                        && purpose == TrialPurpose::Advance
                     {
                         cursor.port_declined = true;
                         if cursor.port_resumes < 2 {
@@ -1790,7 +1698,10 @@ impl CircuitSession {
                     }
                 }
             };
-            if let Some(mut crossing) = bracket {
+            'localize: {
+                let Some(mut crossing) = bracket else {
+                    break 'localize;
+                };
                 loop {
                     let high = crossing.high.time_seconds;
                     // The allowed event-time error is local to this window. A large
@@ -1812,11 +1723,31 @@ impl CircuitSession {
                         std::env::var("EM_PROTECTION_SEARCH").as_deref() == Ok("bisection")
                     });
                     let seed_time = seed.time_seconds;
-                    let probe = !reference
+                    let estimate_allowed = !reference
                         && !committing
                         && self.accuracy.is_some()
                         && !crossing.bisect
                         && crossing.validation_time.is_none();
+                    // With constant electrical power the probe and validation
+                    // integrate the same analytic heat balance. Validate the
+                    // farther side of the predicted crossing directly. Only
+                    // accepted trial states can narrow the verified bracket.
+                    let analytic = if estimate_allowed
+                        && !crate::solver::transient::reference_replay()
+                        && high - crossing.low > 4.0 * tolerance
+                    {
+                        advancing.first_thermal_crossing(seed, high).and_then(|t| {
+                            let time = if t - crossing.low > high - t {
+                                t - 0.25 * tolerance
+                            } else {
+                                t + 0.25 * tolerance
+                            };
+                            (time > crossing.low && time < high).then_some(time)
+                        })
+                    } else {
+                        None
+                    };
+                    let probe = estimate_allowed && analytic.is_none();
                     let interior = |t: f64| {
                         if high - crossing.low <= 4.0 * tolerance {
                             midpoint
@@ -1826,6 +1757,8 @@ impl CircuitSession {
                     };
                     let middle = if committing {
                         high
+                    } else if let Some(time) = analytic {
+                        time
                     } else if probe {
                         interior(
                             crossing
@@ -1863,6 +1796,7 @@ impl CircuitSession {
                         middle,
                         self.accuracy,
                         purpose,
+                        false,
                         world_tick,
                         start,
                         budget,
@@ -1966,7 +1900,7 @@ impl CircuitSession {
                                 break;
                             }
                         }
-                        Ok(Err(_)) if committing => {
+                        Ok(Err(prefix)) if committing => {
                             // If the refined trajectory disagrees with the stored upper point,
                             // reintegrate a shorter window from accepted state.
                             work.rejected_steps = work.rejected_steps.saturating_add(1);
@@ -1978,11 +1912,13 @@ impl CircuitSession {
                                 allow_exact_interval = false;
                                 continue 'advance;
                             }
-                            diagnostic = Diagnostic {
-                                status: Status::Rejected,
-                                reason: "Cannot verify protection crossing at minimum step".into(),
-                            };
-                            break 'advance;
+                            // No shorter representable trial exists. The validated
+                            // prefix satisfies the error bound and contains no trip.
+                            // Resume the search from it, discarding the stale upper
+                            // estimate without inventing a protection event.
+                            candidate = Some(prefix);
+                            self.suggested_step = minimum.max(middle.next_up() - middle);
+                            break 'localize;
                         }
                         Ok(Err(prefix)) => {
                             crossing.low = prefix.time_seconds;
@@ -1998,7 +1934,7 @@ impl CircuitSession {
                 }
                 if cancelled.load(Ordering::Acquire) {
                     diagnostic = cooperative_pause(cancelled, "Protection localization suspended");
-                    break;
+                    break 'advance;
                 }
                 let ProtectionBracket {
                     mut high, triggers, ..
@@ -2021,7 +1957,7 @@ impl CircuitSession {
                         status: Status::Rejected,
                         reason: "Protection event identity exhausted".into(),
                     };
-                    break;
+                    break 'advance;
                 }
                 if let Err(error) = high
                     .measurements
@@ -2029,7 +1965,7 @@ impl CircuitSession {
                 {
                     diagnostic = error;
                     work.rejected_steps = work.rejected_steps.saturating_add(1);
-                    break;
+                    break 'advance;
                 }
                 work.accepted_steps = work.accepted_steps.saturating_add(1);
                 high.integration_budget = Default::default();
@@ -2043,7 +1979,7 @@ impl CircuitSession {
                     status: Status::Partial,
                     reason: "Protection threshold reached; world acknowledgement required".into(),
                 };
-                break;
+                break 'advance;
             }
             let mut candidate = candidate.expect("uninterrupted candidate");
             if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {

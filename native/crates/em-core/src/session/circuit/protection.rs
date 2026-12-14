@@ -3,15 +3,16 @@ use crate::model::element::Element;
 use em_protocol::contract::{Id, ProtectionEvent};
 
 pub(super) fn triggered(kernel: &TransientCircuit, state: &AcceptedState) -> Vec<usize> {
-    let mut indices: Vec<_> = state
-        .operating_point
-        .branches
+    // Structural candidates are already sorted by stable branch identity.
+    // Ratings and relay state belong to the current transaction.
+    kernel
+        .layout
+        .region
+        .protection_branches
         .iter()
-        .enumerate()
-        .filter_map(|(i, p)| kernel.protection_triggered(i, p).then_some(i))
-        .collect();
-    indices.sort_by_key(|&i| kernel.branches[i].id.0);
-    indices
+        .copied()
+        .filter(|&i| kernel.protection_triggered(i, &state.operating_point.branches[i]))
+        .collect()
 }
 
 impl CircuitSession {
@@ -94,19 +95,20 @@ impl CircuitSession {
         destroyed: Vec<Id>,
         include_damage_targets: bool,
     ) -> Result<(), Diagnostic> {
-        if self.event_cached.as_ref()
-            == Some(&(
-                include_damage_targets,
-                revision,
-                accepted_time,
-                ids.clone(),
-                destroyed.clone(),
-            ))
+        if let Some((damage, rev, time, events, targets)) = &self.event_cached
+            && *damage == include_damage_targets
+            && *rev == revision
+            && *time == accepted_time
+            && *events == ids
+            && *targets == destroyed
         {
             return Ok(());
         }
         if self.pending_events.is_empty()
-            || ids != self.pending_events.iter().map(|e| e.id).collect::<Vec<_>>()
+            || !ids
+                .iter()
+                .copied()
+                .eq(self.pending_events.iter().map(|e| e.id))
             || revision.session != self.revision.session
             || Some(revision.topology) != self.revision.topology.checked_add(1)
             || revision.parameters != self.revision.parameters
@@ -130,51 +132,23 @@ impl CircuitSession {
             }
             removed.insert(*id);
         }
-        let released = self
-            .accepted()
-            .operating_point
-            .branches
-            .iter()
-            .filter(|b| removed.contains(&b.id))
-            .map(|b| b.stored_joules)
-            .sum::<f64>();
-        let mut original = self.kernel.clone();
+        let mut branches = self.kernel.branches.as_ref().clone();
         for event in &self.pending_events {
             if event.action != 0 {
-                let &index = original
+                let &index = self
+                    .kernel
                     .layout
                     .branch_indices
                     .get(&event.branch)
                     .ok_or_else(|| rejected("Missing relay event target"))?;
-                let Element::Relay { ref mut active, .. } =
-                    std::sync::Arc::make_mut(&mut original.branches)[index].element
-                else {
+                let Element::Relay { ref mut active, .. } = branches[index].element else {
                     return Err(rejected("Invalid relay event model"));
                 };
                 *active = event.action == 2;
             }
         }
-        let branches = original
-            .branches
-            .iter()
-            .filter(|b| !removed.contains(&b.id))
-            .cloned()
-            .collect::<Vec<_>>();
-        // Scope channels on a disconnected component must stop at this boundary.
-        if !original.accepted.sampler.channels.is_empty() {
-            let layout = crate::topology::Layout::compile(&branches)?;
-            original.accepted.sampler.channels.retain(|channel| {
-                let a = layout.components.get(&channel.channel.positive);
-                let b = layout.components.get(&channel.channel.negative);
-                a.is_some() && a == b
-            });
-        }
-        let mut candidate = original.with_topology(branches, true)?;
-        candidate.accepted.energy.removed_joules = self.accepted().energy.removed_joules;
-        candidate.accepted.energy.dissipated_joules += released;
-        if !candidate.accepted.energy.is_finite() {
-            return Err(rejected("Non-finite protection energy boundary"));
-        }
+        branches.retain(|b| !removed.contains(&b.id));
+        let candidate = self.kernel.with_protection(branches)?;
         self.kernel = candidate;
         self.revision = revision;
         self.pending_events.clear();

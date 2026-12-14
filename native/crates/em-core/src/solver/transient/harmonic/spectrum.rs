@@ -134,18 +134,16 @@ impl Spectrum {
             m.voltage_squared_seconds += (v.product(&v).integral(0.0, span) / omega).max(0.0);
             m.current_squared_seconds +=
                 (current.product(&current).integral(0.0, span) / omega).max(0.0);
-            m.absorbed_joules += absorbed;
-            m.total_absorbed_joules += absorbed;
-            m.returned_joules += returned;
-            m.total_returned_joules += returned;
-            if matches!(b.element, Element::Resistor { .. }) {
-                m.dissipated_joules += absorbed;
-                m.total_dissipated_joules += absorbed;
-                candidate.energy.dissipated_joules += absorbed;
+            let loss = if matches!(b.element, Element::Resistor { .. }) {
+                absorbed
             } else if matches!(b.element, Element::SineVoltageSource { .. }) {
-                candidate.energy.source_absorbed_joules += absorbed;
-                candidate.energy.source_supplied_joules += returned;
-            }
+                candidate.energy.record_external_work(absorbed, returned);
+                0.0
+            } else {
+                0.0
+            };
+            m.record_work(absorbed, returned, loss);
+            candidate.energy.dissipated_joules += loss;
             let slices = (span * self.highest as f64 * 32.0 / TAU).ceil().max(1.0) as usize;
             let mut prev = v.at(0.0);
             for j in 1..=slices {

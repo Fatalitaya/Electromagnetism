@@ -475,12 +475,7 @@ impl Response {
                 .max(0.);
             m.peak_voltage = m.peak_voltage.max(v.window_peak(&window));
             m.peak_current = m.peak_current.max(current.window_peak(&window));
-            m.absorbed_joules += absorbed;
-            m.returned_joules += returned;
-            m.dissipated_joules += loss;
-            m.total_absorbed_joules += absorbed;
-            m.total_returned_joules += returned;
-            m.total_dissipated_joules += loss;
+            m.record_work(absorbed, returned, loss);
             let voltage_at = |&(cos, sin): &(f64, f64)| v.real * cos - v.imaginary * sin;
             let mut previous = voltage_at(&grid[0]);
             for endpoint in &grid[1..] {
@@ -502,8 +497,7 @@ impl Response {
                     | Element::AcShaft { .. }
                     | Element::SineVoltageSource { .. }
             ) {
-                candidate.energy.source_supplied_joules += returned;
-                candidate.energy.source_absorbed_joules += absorbed;
+                candidate.energy.record_external_work(absorbed, returned);
             }
             if !m.torque_seconds.is_finite() || m.fields().iter().any(|v| !v.is_finite()) {
                 return Ok(None);

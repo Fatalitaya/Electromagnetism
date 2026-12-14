@@ -1,6 +1,166 @@
 var ceeMotorTiming;
 var ceeSolveAudit;
+var ceeGridWindow;
 (function () {
+    // Use -Scene mixed-grids -GridCount 64 -Origin -120,-59,8 on a loaded empty site.
+    // Observe, setup, observe, connect on a later tick, observe, start, then observe after
+    // 100 server ticks. To extend the same site use -ExistingGrids 64 -GridCount 128.
+    function mixedGridsScene() {
+        function type(name) { return Java.loadClass(name); }
+        var action = ceeSceneAction, n = ceeGridCount, first = ceeExistingGrids;
+        var origin = typeof ceeSceneOrigin === 'undefined' ? [-120,-59,8] : ceeSceneOrigin;
+        var server = type('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer();
+        var level = server.overworld();
+        var data = type('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level);
+        var bus = type('net.neoforged.neoforge.common.NeoForge').EVENT_BUS;
+        var Pos = type('net.minecraft.core.BlockPos'), Id = type('net.minecraft.resources.ResourceLocation');
+        var blocks = type('net.minecraft.core.registries.BuiltInRegistries').BLOCK;
+        var battery = blocks.get(Id.parse('electroenergetics:creative_battery'));
+        var resistor = blocks.get(Id.parse('electroenergetics:creative_resistor'));
+        var floor = blocks.get(Id.parse('minecraft:smooth_stone')).defaultBlockState();
+        var Stack = type('net.minecraft.world.item.ItemStack');
+        var Scroll = type('com.simibubi.create.foundation.blockEntity.behaviour.scrollValue.ScrollValueBehaviour');
+        var Node = type('com.george_vi.electroenergetics.foundation.nodes.InWorldNode');
+        var Wire = type('com.george_vi.electroenergetics.simulation.infrastructure.WireData');
+        var Types = type('com.george_vi.electroenergetics.CEEWireTypes');
+        var ids = type('com.electromagnetism.integration.cee.BranchIds');
+        var progress = data.ticker.electromagnetism$nativeProgress();
+        var result = {tick:Number(level.getGameTime()), grids:n, origin:origin, measured:0, sessions:0,
+            status:String(data.ticker.electromagnetism$nativeStatus())};
+        if (progress.isPresent()) {
+            result.domains = progress.get().domains().size();
+            result.captureToDeliveryMs = progress.get().captureToDeliveryNanos()/1e6;
+        }
+        if (action === 'stop') {
+            if (ceeGridWindow && ceeGridWindow.report.active) {
+                bus.unregister(ceeGridWindow.listener);
+                ceeGridWindow.report.active = false;
+            }
+            return JSON.stringify(result);
+        }
+        if (['setup','connect','observe','start'].indexOf(action) < 0) throw new Error('Unknown mixed-grid action');
+        if (action !== 'observe' && ceeGridWindow && ceeGridWindow.report.active) throw new Error('Sampling in progress');
+
+        function place(pos, block, ac) {
+            level.setBlockAndUpdate(pos.below(), floor);
+            level.setBlockAndUpdate(pos.south(), floor);
+            var state = block.defaultBlockState();
+            if (ac) {
+                var prop = block.getStateDefinition().getProperty('ac');
+                state = state.setValue(prop, prop.getValue('true').get());
+            }
+            level.setBlockAndUpdate(pos, state);
+            block.setPlacedBy(level, pos, state, null, new Stack(block.asItem()));
+        }
+        function requireEmpty(pos) {
+            if (!level.isLoaded(pos) || level.isOutsideBuildHeight(pos) || !level.isEmptyBlock(pos))
+                throw new Error('Unavailable grid site ' + pos);
+        }
+        var rows = [], sessions = {};
+        for (var i = 0; i < n; i++) {
+            var a = new Pos(origin[0]+(i%8)*9, origin[1], origin[2]+Math.floor(i/8)*4), b = a.east(4);
+            if (!level.isLoaded(a) || !level.isLoaded(b)) throw new Error('Unloaded grid ' + i);
+            var source = data.deviceSD.getDevice(a), load = data.deviceSD.getDevice(b);
+            var matches = source && load && level.getBlockState(a).is(battery) && level.getBlockState(b).is(resistor);
+            if (matches) {
+                var branch = ids.branchId(load,'main'), domain = data.ticker.electromagnetism$solvingDomain(branch);
+                var reading = data.ticker.electromagnetism$reading(branch);
+                if (domain.isPresent() && reading.isPresent() &&
+                        Math.abs(reading.get().windowEnd()-result.tick*0.05) <= 0.051) {
+                    sessions[String(domain.get())] = true;
+                    result.measured++;
+                }
+            }
+            if (action === 'observe') continue;
+            if (action === 'setup' && i >= first) {
+                [a,a.below(),a.south(),b,b.below(),b.south()].forEach(requireEmpty);
+            } else if (!matches) throw new Error('Grid fixture mismatch at ' + a);
+            if (action === 'start') {
+                if (Number(source.voltage) !== (i%4===0?0:12) || Number(source.acFrequency) !== (i%4===2?20:0) ||
+                        Number(load.properties.resistance) !== (i%4===3?240:120))
+                    throw new Error('Grid settings changed at ' + a);
+                for (var k = 0; k < 2; k++) {
+                    var from = new Node(k,a), to = new Node(k,b), wires = data.getConnections(from);
+                    if (wires.size() !== 1 || data.getConnections(to).size() !== 1)
+                        throw new Error('Expected one lead per terminal at ' + a);
+                    var wire = wires.iterator().next();
+                    if (!(wire.node1().equals(from) ? wire.node2() : wire.node1()).equals(to))
+                        throw new Error('Unexpected grid wiring at ' + a);
+                }
+                continue;
+            }
+            if (i < first) continue;
+            var row = {a:a, b:b, ac:i%4===2, volts:i%4===0?0:12, ohms:i%4===3?240:120, leads:[]};
+            if (action === 'connect') {
+                for (var pin = 0; pin < 2; pin++) {
+                    var p = new Node(pin,a), q = new Node(pin,b);
+                    if (!data.hasNode(p) || !data.hasNode(q) || !data.getConnections(p).isEmpty() || !data.getConnections(q).isEmpty())
+                        throw new Error('Unavailable or already wired grid terminal ' + p);
+                    row.leads.push([p,q]);
+                }
+            }
+            rows.push(row);
+        }
+        result.sessions = Object.keys(sessions).length;
+        // Validate all sites and endpoints before changing any of them.
+        if (action === 'setup' || action === 'connect') {
+            rows.forEach(function(row) {
+                if (action === 'setup') {
+                    place(row.a,battery,row.ac);
+                    place(row.b,resistor,false);
+                    var be = level.getBlockEntity(row.a), device = data.deviceSD.getDevice(row.a);
+                    be.getBehaviour(Scroll.TYPE).setValue(row.volts*1000);
+                    device.voltage = row.volts;
+                    device.acFrequency = row.ac ? 20 : 0;
+                    device.phaseOffset = 0;
+                    level.getBlockEntity(row.b).setResistance(row.ohms);
+                } else row.leads.forEach(function(lead) {
+                    data.connect(lead[0],lead[1],Wire.ofLength(Types.STANDARD.get(),5));
+                });
+            });
+            data.deviceSD.setDirty();
+            data.setDirty();
+            ceeGridWindow = null;
+        }
+        if (action === 'start') {
+            if (result.sessions !== n) throw new Error('Wait for a fresh reading in each independent grid');
+            var Consumer = type('java.util.function.Consumer');
+            var spark = type('me.lucko.spark.api.SparkProvider').get().tps();
+            var five = type('me.lucko.spark.api.statistic.StatisticWindow$TicksPerSecond').SECONDS_5;
+            var cpu = type('java.lang.ProcessHandle').current();
+            var started = Number(cpu.info().totalCpuDuration().get().toMillis());
+            var times = [], window = {active:true, ticks:0, over5ms:0, invalidTicks:0, grids:n, origin:origin};
+            var listener = new Consumer({accept:function() {
+                if (!window.active) return;
+                try {
+                    var sample = data.ticker.electromagnetism$nativeProgress().get();
+                    var ms = Number(sample.captureToDeliveryNanos())/1e6;
+                    times.push(ms);
+                    if (ms > 5) window.over5ms++;
+                    if (sample.domains().size() !== result.domains || String(sample.diagnostic().status()) !== 'READY')
+                        window.invalidTicks++;
+                    if (++window.ticks < 100) return;
+                    times.sort(function(a,b) { return a-b; });
+                    window.p99Ms = times[98];
+                    window.meanMs = times.reduce(function(a,b) { return a+b; },0)/100;
+                    window.sparkTps5s = Number(spark.poll(five));
+                    window.processCpuMs = Number(cpu.info().totalCpuDuration().get().toMillis())-started;
+                    window.passed = window.invalidTicks === 0 && window.p99Ms <= 5;
+                } catch (e) {
+                    window.error = String(e);
+                    window.passed = false;
+                }
+                window.active = false;
+                bus.unregister(listener);
+            }});
+            bus.addListener(type('net.neoforged.bus.api.EventPriority').LOWEST,
+                type('net.neoforged.neoforge.event.tick.ServerTickEvent$Post'),listener);
+            ceeGridWindow = {listener:listener, report:window};
+        }
+        if (ceeGridWindow && ceeGridWindow.report.grids === n && ceeGridWindow.report.origin.join(',') === origin.join(','))
+            result.window = ceeGridWindow.report;
+        return JSON.stringify(result);
+    }
     // Run start after the load is connected. Observe returns complete 120 s windows
     // after 30 s of warm-up. Stop removes the listener. Times are milliseconds.
     function timingScene() {
@@ -106,7 +266,9 @@ var ceeSolveAudit;
             updates:0, steady:0, steadyOver5ms:0, updatesOver20ms:0, peakUpdateMs:0, peakSteadyMs:0, multiDomainTicks:0,
             delivered:0, discarded:0, failed:0, timeouts:0, timeoutExits:0, pendingTimeouts:0, isolated:0, backoff:0, skipReasons:{}, byDomain:{},
             waitMs:0, peakWaitMs:0, peakCancellationMs:0, deliveryOver20ms:0, peakCaptureToDeliveryMs:0, deliveredOver20ms:0, peakDeliveredMs:0,
-            peakCaptureMs:0, peakDomainQueueMs:0, peakDomainNativeMs:0, peakDomainDeliveryMs:0};
+            peakCaptureMs:0, peakDomainQueueMs:0, peakDomainNativeMs:0, peakDomainDeliveryMs:0,
+            attempts:0, continuations:0, queueMs:0, solveMs:0, nativeMs:0, continuationMs:0,
+            protectionMs:0, deliveryMs:0};
         // Pair the longest Post-to-Post interval with the electrical timings from that tick.
         // The gap before Pre includes idle time and work outside these event hooks.
         var clock = Java.loadClass('java.lang.System');
@@ -144,6 +306,16 @@ var ceeSolveAudit;
                     report.waitMs += wait;
                     report.peakWaitMs = Math.max(report.peakWaitMs, wait);
                     report.peakCaptureMs = Math.max(report.peakCaptureMs, current.captureNanos()/1e6);
+                    // Worker totals overlap across domains. Wall time is measured above.
+                    var totals = current.timings();
+                    report.attempts += Number(totals.attempts());
+                    report.continuations += Number(totals.continuations());
+                    report.queueMs += totals.queueNanos()/1e6;
+                    report.solveMs += totals.solveNanos()/1e6;
+                    report.nativeMs += totals.nativeNanos()/1e6;
+                    report.continuationMs += totals.continuationNanos()/1e6;
+                    report.protectionMs += totals.protectionNanos()/1e6;
+                    report.deliveryMs += totals.deliveryNanos()/1e6;
                     current.domains().forEach(function (domain) {
                         if (domain.tick() !== current.tick()) return;
                         report.peakDomainQueueMs = Math.max(report.peakDomainQueueMs, domain.queueNanos()/1e6);
@@ -261,6 +433,7 @@ var ceeSolveAudit;
     }
 
     switch (ceeScene) {
+        case 'mixed-grids': return mixedGridsScene();
         case 'timing': return timingScene();
         case 'audit': return auditScene();
         case 'runtime': return runtimeScene();

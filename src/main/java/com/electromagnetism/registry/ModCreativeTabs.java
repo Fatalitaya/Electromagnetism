@@ -25,7 +25,7 @@ public class ModCreativeTabs {
                         // output.accept(ModBlocks.ANTENNA.asStack());
                         // output.accept(ModBlocks.YAGI_ANTENNA.asStack());
                         output.accept(ModItems.DUAL_LEAD_VOLTMETER.asStack());
-                        output.accept(ModBlocks.OSCILLOSCOPE.asStack());
+                        // output.accept(ModBlocks.OSCILLOSCOPE.asStack());
                         output.accept(ModBlocks.SIGNAL_GENERATOR.asStack());
                         // output.accept(ModBlocks.RADIO_TRANSMITTER.asStack());
                         // output.accept(ModBlocks.RADIO_RECEIVER.asStack());

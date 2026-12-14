@@ -264,8 +264,17 @@ final class NativeWireCodec {
 
     // Parameter names define wire order. Keep tags and counts aligned with em_protocol::wire
     // and the value order with Element::from_parameters.
-    record Model(int tag, String... parameters) {}
-    static Model model(String name) {
+    private record Model(int tag, List<String> parameters, Set<String> names) {
+        Model(int tag, String... parameters) {
+            this(tag, List.of(parameters), Set.of(parameters));
+        }
+    }
+    // Only the finite set of supported wire models can enter this cache.
+    private static final Map<String, Model> MODELS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static Model model(String name) {
+        return MODELS.computeIfAbsent(name, NativeWireCodec::layout);
+    }
+    private static Model layout(String name) {
         return switch (name) {
             case "resistor" -> new Model(1, "resistanceOhms");
             case "field_ac_shaft" -> new Model(28,"newtonMetresPerAmpereSquared","radiansPerSecond","polePairs","phaseRadians");
@@ -274,7 +283,7 @@ final class NativeWireCodec {
             case "broadcast_receiver" -> new Model(32,"frequencyHz","xBlocks","yBlocks","zBlocks");
             case "broadcast_transmitter" -> {
                 var fields = new ArrayList<>(List.of("frequencyHz","xBlocks","yBlocks","zBlocks"));
-                fields.addAll(Arrays.asList(audioModel().parameters()));
+                fields.addAll(audioModel().parameters());
                 yield new Model(33,fields.toArray(String[]::new));
             }
             case "radio_transmitter" -> radioModel();
@@ -314,7 +323,7 @@ final class NativeWireCodec {
     }
 
     private static Model radioModel(){
-        var names=new ArrayList<String>(List.of("frequencyHz","phaseRadians"));names.addAll(Arrays.asList(audioModel().parameters()));return new Model(26,names.toArray(String[]::new));
+        var names=new ArrayList<String>(List.of("frequencyHz","phaseRadians"));names.addAll(audioModel().parameters());return new Model(26,names.toArray(String[]::new));
     }
     private static Model audioModel() {
         return new Model(24,"sampleSeconds","peakVolts","resistanceOhms");
@@ -332,7 +341,7 @@ final class NativeWireCodec {
     private static int portCount(String name) { int tag=model(name).tag(); return tag==34?6:(tag==36 || tag==35 || tag==11 || tag==29 || tag==17 || tag==19 || tag==25 || tag==26 || tag==27 || tag==28)?4:(tag>=7 && tag<=10 || tag==14 || tag==16 || tag==22)?3:2; }
     static double[] parameters(String name, Map<String, Double> values) {
         Model model = model(name);
-        if (!values.keySet().equals(Set.of(model.parameters()))) throw rejected("Unexpected/missing SI parameters for " + name);
+        if (!values.keySet().equals(model.names())) throw rejected("Unexpected/missing SI parameters for " + name);
         if(name.equals("shaft_boundary") || name.equals("ac_shaft")) {
             double k=values.get("newtonMetresPerAmpere"),omega=values.get("radiansPerSecond");
             if(!Double.isFinite(k) || k<0 || k>1e6 || !Double.isFinite(omega) || Math.abs(omega)>1e6)
@@ -343,7 +352,9 @@ final class NativeWireCodec {
                     throw rejected("Invalid AC shaft phase or pole pairs");
             }
         }
-        return Arrays.stream(model.parameters()).mapToDouble(values::get).toArray();
+        var ordered = new double[model.parameters().size()];
+        for (int i = 0; i < ordered.length; i++) ordered[i] = values.get(model.parameters().get(i));
+        return ordered;
     }
 
     static UUID deviceBranchId(DeviceId id) {

@@ -82,7 +82,7 @@ def check_energy_balance(values):
         raise ValueError(f"window energy imbalance {residual:g} J with {energy_scale:g} J exchanged")
 
 
-def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.001, window_relative=.001, game=False):
+def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.001, window_relative=.001, game=False, server=False):
     if reference.keys() != actual.keys():
         key = min(reference.keys() ^ actual.keys())
         return math.inf, f"{key} missing from {'actual' if key in reference else 'reference'}"
@@ -96,7 +96,12 @@ def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.0
         if expected is None or value is None:
             return math.inf, f"{key} reference={expected} actual={value}"
         floor, relative = LIMITS[key[-1]]
-        if (game_steady or game) and key[0] == "reading":
+        if server and key[0] == "reading":
+            if key[-1] == "temperature_K":
+                floor, relative = .5, 0
+            elif key[-1] in ("mean_V", "rms_V", "end_V", "mean_A", "rms_A", "end_A", "power_W", "torque_Nm"):
+                floor, relative = max(floor, .01 * abs(expected)), 0
+        elif (game_steady or game) and key[0] == "reading":
             if key[-1] == "temperature_K":
                 floor, relative = .1, 0
             elif key[-1] in ("mean_V", "rms_V", "end_V", "mean_A", "rms_A", "end_A", "power_W"):
@@ -189,12 +194,19 @@ def check(args, label, options, env):
             shafts = {} if args.game else None
             actual = replay(args.binary, options, settings, args.timeout, shafts)
             check_energy_balance(actual)
+            server, reason = difference(reference, actual, False, False, server=True)
+            events = [key for key in reference if key[0] == "event" and key[-1] == "time"]
+            actual_events = [key for key in actual if key[0] == "event" and key[-1] == "time"]
+            location = (max((abs(reference[k] - actual[k]) for k in events), default=0.)
+                        if events == actual_events else math.inf)
+            print(f"{name} server {'PASS' if server <= 1 else 'FAIL'} tolerance_multiple={server:.6g} "
+                  f"events={len(events)} max_event_error_s={location:.9g} {reason}", flush=True)
             ratio, detail = difference(reference, actual, args.game_steady, args.zero_floors,
                                        args.endpoint_relative, args.window_relative, args.game is not None)
             if shafts is not None and math.isfinite(ratio):
                 ratio, detail = max((ratio, detail), shaft_error(reference, actual, shafts, args.torque_per_base_stress))
             print(f"{name} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
-            passed &= ratio <= 1
+            passed &= ratio <= 1 and server <= 1
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             print(f"{name} ERROR {error}", file=sys.stderr, flush=True)
             passed = False
@@ -221,7 +233,9 @@ def main():
                         help="check both intervals of the 560.1 s plant snapshot, including protection acknowledgement")
     parser.add_argument("--choke-predict", action=argparse.BooleanOptionalAction,
                         help="override pre-Newton choke step prediction for candidate runs")
-    parser.add_argument("--max-level", type=int, default=6, help="last reference refinement level")
+    # Some motor and rail captures first stabilize at level six. Allow
+    # subsequent refinements to independently confirm that observation.
+    parser.add_argument("--max-level", type=int, default=8, help="last reference refinement level")
     parser.add_argument("--timeout", type=float, default=300, help="maximum seconds per replay")
     parser.add_argument("--game-steady", action="store_true",
                         help="use 0.1%% relative V/A/RMS/power and 0.1 K on explicitly selected steady captures")

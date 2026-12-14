@@ -366,7 +366,7 @@ impl SeriesPorts {
             size: kept.len(),
             node_count: kept.partition_point(|&r| r < nodes),
             mappings,
-            assembly,
+            assembly: assembly.into(),
             current_inputs: sensors.iter().map(Option::is_some).collect(),
             unknown_units: kept.iter().map(|&r| units[r]).collect(),
         };

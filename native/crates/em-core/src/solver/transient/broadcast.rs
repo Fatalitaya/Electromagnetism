@@ -542,8 +542,7 @@ impl TransientCircuit {
                     }
                     _ => unreachable!(),
                 };
-                state.energy.source_supplied_joules += h * (-external).max(0.0);
-                state.energy.source_absorbed_joules += h * external.max(0.0);
+                state.energy.integrate_external_power(external, h);
                 state.energy.dissipated_joules += h * p.dissipated_watts;
                 state.energy.stored_joules += p.stored_joules;
                 let work = match b.element {

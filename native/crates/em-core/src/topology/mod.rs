@@ -173,6 +173,7 @@ impl ObservationPlan {
 
 pub(crate) struct Layout {
     pub clock_branches: Vec<usize>,
+    pub(crate) region: crate::solver::transient::RegionPlan,
     pub(crate) game_observations: ObservationPlan,
     pub(crate) chokes: chokes::Chokes,
     pub(crate) rectifier_stages: crate::solver::transient::stage_ports::Cache,
@@ -217,7 +218,7 @@ pub(crate) struct Coordinates {
     pub symbolic: crate::solver::sparse::Symbolic,
     pub node_count: usize,
     pub mappings: Vec<Vec<Option<usize>>>,
-    pub(crate) assembly: Vec<Vec<EquationRow>>,
+    pub(crate) assembly: std::sync::Arc<Vec<Vec<EquationRow>>>,
     current_inputs: Vec<bool>,
     pub size: usize,
     pub unknown_units: Vec<crate::model::UnknownUnit>,
@@ -504,18 +505,43 @@ impl Layout {
         }
         // The local sparsity pattern covers initialization constraints and derivatives that vanish
         // at the current parameters.
-        let assembly = compile_assembly(branches, &mappings, &[]);
-        let mut pattern = crate::solver::sparse::Matrix::new(size)?;
-        for device in &assembly {
-            for row in device {
-                for d in &row.derivatives {
-                    pattern.add(row.global, d.column, 1.0)?;
+        use crate::solver::coefficients::{Cache, Key};
+        struct Structure {
+            assembly: std::sync::Arc<Vec<Vec<EquationRow>>>,
+            ordering: crate::solver::sparse::Symbolic,
+        }
+        static STRUCTURES: Cache<Structure> = Cache::new();
+        let mut key = Key::topology(branches, &mappings, node_count, size, false);
+        key.bias(if passive::enabled() { 1. } else { 0. });
+        let ordering = InitializationProfile::timer();
+        let structure = if let Some(shared) = STRUCTURES.get(&key) {
+            shared
+        } else {
+            let assembly = compile_assembly(branches, &mappings, &[]);
+            let mut pattern = crate::solver::sparse::Matrix::new(size)?;
+            let mut bytes = size * 256 + assembly.capacity() * size_of::<Vec<EquationRow>>();
+            for device in &assembly {
+                bytes += device.capacity() * size_of::<EquationRow>();
+                for row in device {
+                    bytes += row.derivatives.capacity() * size_of::<Derivative>();
+                    for d in &row.derivatives {
+                        pattern.add(row.global, d.column, 1.0)?;
+                    }
                 }
             }
-        }
-        let ordering = InitializationProfile::timer();
-        let mut symbolic = pattern.analyze()?;
-        symbolic.plan_series(node_count, &mappings, branches);
+            let mut symbolic = pattern.analyze()?;
+            symbolic.plan_series(node_count, &mappings, branches);
+            STRUCTURES.publish_sized(
+                key,
+                Structure {
+                    assembly: assembly.into(),
+                    ordering: symbolic,
+                },
+                bytes,
+            )
+        };
+        let symbolic = structure.ordering.fresh();
+        let assembly = structure.assembly.clone();
         if let (Some(started), Some(ordering)) = (started, ordering) {
             InitializationProfile::report_layout(started, ordering, size);
         }
@@ -527,6 +553,7 @@ impl Layout {
                 None
             },
             winding_rows: Default::default(),
+            region: crate::solver::transient::RegionPlan::compile(branches),
             game_observations: ObservationPlan::compile(branches),
             chokes: chokes::Chokes::compile(branches),
             fixed_stage: Default::default(),

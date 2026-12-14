@@ -654,9 +654,9 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
             stored_joules: r.f64()?,
             action: r.u32()?,
         };
-        let index = branches
-            .iter()
-            .position(|b| b.id == event.branch)
+        let &index = layout
+            .branch_indices
+            .get(&event.branch)
             .ok_or("Missing pending protection target")?;
         let point = &operating_point.branches[index];
         let valid_action = match &branches[index].element {
@@ -664,12 +664,13 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
                 let (thermal, row) = model.thermal_node().unwrap();
                 event.action == 0
                     && event.temperature_kelvin == thermal.ambient_kelvin + point.local_values[row]
-                    && thermal.trip_kelvin.is_some_and(|trip| {
-                        event.temperature_kelvin >= trip
-                            || model
-                                .surge_margin(point.voltage, point.current)
-                                .is_some_and(|margin| margin >= 0.0)
-                    })
+                    && model
+                        .thermal_protection_margin(
+                            point.local_values[row],
+                            point.voltage,
+                            point.current,
+                        )
+                        .is_some_and(|margin| margin >= 0.0)
             }
             model @ Element::Relay { .. } => {
                 event.temperature_kelvin == 0.0
@@ -744,7 +745,8 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
         layout,
         accepted,
     };
-    if !pending_shaft_inputs.is_empty() {
+    let restore_shaft_boundary = !pending_shaft_inputs.is_empty();
+    if restore_shaft_boundary {
         let inputs = interval
             .as_ref()
             .filter(|v| v.start == time_seconds && pending_events.is_empty())
@@ -772,11 +774,6 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
         if !pending_shaft_inputs.is_empty() {
             return Err("Missing matching saved shaft input".into());
         }
-        let right = kernel
-            .rebuild_boundary(kernel.branches.as_ref().clone(), false, false)
-            .map_err(|d| d.reason)?;
-        kernel.accepted.operating_point = right.accepted.operating_point;
-        kernel.accepted.energy = right.accepted.energy;
     }
     // Legacy CEE junctions own both ordered device ports. Player capacitors
     // have distinct device identities even when the net connects them in parallel.
@@ -830,6 +827,8 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
             replacements.insert(branch.id, clamp);
         }
     }
+    // Reconcile all legacy constraints at one physical boundary. The junction
+    // law itself changed, even for a device with no legacy shunt capacitor.
     if !junctions.is_empty() || !replacements.is_empty() {
         let retained = kernel
             .branches
@@ -848,6 +847,13 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
             .rebuild_boundary(retained, true, true)
             .map_err(|d| d.reason)?;
         kernel.game_interval = game;
+        kernel.solve_budget.reconciled_at = Some(kernel.accepted.time_seconds);
+    } else if restore_shaft_boundary {
+        let right = kernel
+            .rebuild_boundary(kernel.branches.as_ref().clone(), false, false)
+            .map_err(|d| d.reason)?;
+        kernel.accepted.operating_point = right.accepted.operating_point;
+        kernel.accepted.energy = right.accepted.energy;
     }
     kernel
         .validate_probes(

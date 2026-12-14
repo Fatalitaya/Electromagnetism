@@ -42,6 +42,13 @@ public abstract class NativeDevicePersistenceMixin {
     }
 
     @Inject(method = "load(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/nbt/CompoundTag;Lnet/minecraft/core/HolderLookup$Provider;)Lcom/george_vi/electroenergetics/devices/device/DevicesSavedData;",
+            at = @At("HEAD"))
+    private static void electromagnetism$filterScopes(ServerLevel level, CompoundTag tag,
+            HolderLookup.Provider provider, CallbackInfoReturnable<DevicesSavedData> cir) {
+        com.electromagnetism.integration.cee.world.RetiredScopes.filter(level, tag);
+    }
+
+    @Inject(method = "load(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/nbt/CompoundTag;Lnet/minecraft/core/HolderLookup$Provider;)Lcom/george_vi/electroenergetics/devices/device/DevicesSavedData;",
             at = @At("RETURN"))
     private static void electromagnetism$restoreIdentities(ServerLevel level, CompoundTag tag,
             HolderLookup.Provider provider, CallbackInfoReturnable<DevicesSavedData> cir) {

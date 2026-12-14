@@ -354,15 +354,6 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         var mechanicalReadings=new HashMap<UUID,Reading>();observations.readings().stream().filter(r -> r.source()==ReadingSource.BRANCH).forEach(r->mechanicalReadings.put(r.branch(),r));
         mechanicalReadings.entrySet().removeIf(e->e.getValue().torqueNewtonMetres().isPresent() && !SimulationCoordinator.currentMechanicalBranch(live,historical,e.getKey()));
         trains.apply(infrastructure,mechanicalReadings,observations.accepted());
-        for(var waveform:observations.waveforms()) {
-            for(var device:devicesByBranch.values()) {
-                if((device instanceof com.electromagnetism.content.instruments.OscilloscopeDevice || device instanceof com.electromagnetism.content.instruments.SignalGeneratorDevice /*|| device instanceof com.electromagnetism.content.instruments.RadioDevice*/)
-                        && ((CeeDeviceIdentity)device).electromagnetism$nativeIdentity().equals(waveform.positive().device())
-                        && infrastructure.level.getBlockEntity(device.pos) instanceof CeeWaveformConsumer consumer) {
-                    consumer.electromagnetism$publishWaveform(waveform);break;
-                }
-            }
-        }
         for (var event : observations.events()) {
             var key = new EventKey(observations.accepted().revision().session(),event.id());
             var receipt = confirmedEvents.get(key);

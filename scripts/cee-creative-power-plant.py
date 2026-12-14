@@ -86,15 +86,14 @@ var ceeWiringSamples, ceeLiftedWires;
     part('d3','diode',11,5,2); part('d4','diode',13,5,2);
     part('choke',em+'power_choke',15,2,2);
     part('capacitor','capacitor',17,2,2);
-    part('scope',em+'oscilloscope',17,5,2);
     part('meter','energy_meter',19,2,4);
     part('ammeter','ammeter',21,2,2);
     part('fuse','fuse',23,2,2);
     net('secondary A','transformer.2 d1.1 d3.0');
     net('secondary B','transformer.3 d2.1 d4.0');
     net('rectified positive','d1.0 d2.0 choke.0');
-    net('filtered positive','choke.1 capacitor.0 scope.0 meter.0');
-    net('rectified return','d3.1 d4.1 capacitor.1 scope.1 meter.1');
+    net('filtered positive','choke.1 capacitor.0 meter.0');
+    net('rectified return','d3.1 d4.1 capacitor.1 meter.1');
     net('meter output','meter.2 ammeter.0');
     net('fused feeder','ammeter.1 fuse.0');
 

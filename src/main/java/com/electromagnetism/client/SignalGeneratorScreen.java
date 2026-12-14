@@ -22,8 +22,6 @@ public class SignalGeneratorScreen extends Screen {
                 PacketDistributor.sendToServer(new ScopeNetworking.GeneratorControl(instrument.getBlockPos(),action)))
                 .bounds(width/2-150+(i%2)*152,height/2-30+(i/2)*24,148,20).build());
         }
-        addRenderableWidget(Button.builder(Component.translatable("electromagnetism.generator.observe"),b->minecraft.setScreen(new OscilloscopeScreen(instrument)))
-                .bounds(width/2-150,height/2+96,300,20).build());
     }
     @Override public void tick() {
         if(instrument.isRemoved() || minecraft.player==null || minecraft.player.distanceToSqr(instrument.getBlockPos().getCenter())>64) onClose();

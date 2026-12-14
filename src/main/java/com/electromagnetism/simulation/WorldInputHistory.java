@@ -16,6 +16,74 @@ final class WorldInputHistory {
     String pause="";
     Observations awaitingEffects;
 
+    SimulationCoordinator.Frame restoreBoundary(Snapshot snapshot, byte[] inputHistory, boolean tickBoundary,
+                                                boolean worldRestore, boolean blockingWorld, WorldEffectDelivery delivery) {
+        target = snapshot.acceptedTime();
+        if (inputHistory == null) return null;
+        SimulationCoordinator.Frame installed;
+        if (tickBoundary) {
+            var boundary = AcceptedWorldBoundary.decode(inputHistory, snapshot.revision(), target);
+            installed = boundary.installed();
+            awaitingEffects = boundary.awaitingEffects();
+            delivery.restore(boundary);
+        } else if (worldRestore) {
+            installed = restoreAcceptedPrefix(inputHistory);
+        } else {
+            installed = restore(inputHistory, snapshot.acceptedTime(), true, blockingWorld);
+        }
+        if (worldRestore && installed == null && snapshot.acceptedTime() > 0)
+            throw new IllegalArgumentException("Input history omits an installed boundary");
+        if (awaitingEffects != null && (installed == null
+                || !awaitingEffects.accepted().revision().equals(snapshot.revision())
+                || awaitingEffects.accepted().end() != snapshot.acceptedTime()))
+            throw new IllegalArgumentException("Pending effects revision differs from native checkpoint");
+        return installed;
+    }
+
+    double nextTarget() {
+        var head = entries.getFirst();
+        // Retain every captured input boundary. Identical passive inputs may advance together,
+        // while audio, probes and mechanical recipients keep tick-sized windows.
+        double target=head.end();
+        if(head.frame().waveforms().isEmpty() && head.frame().branches().stream().noneMatch(b->
+                Set.of("audio_source","broadcast_transmitter","radio_transmitter","carrier_mixer","shaft_boundary","ac_shaft","field_shaft","field_ac_shaft").contains(b.model()))) {
+            int count=0;
+            for(var entry:entries) {
+                if(++count>4 || !entry.frame().equals(head.frame()))break;
+                target=entry.end();
+            }
+        }
+        return target;
+    }
+
+    void resumeMissing(SimulationCoordinator.Frame live, boolean pending) {
+        if (!live.blockers().isEmpty()) {
+            throw new IllegalStateException(
+                    "Resolve unsupported world inputs before resuming"
+            );
+        }
+
+        if (pending) {
+            throw new IllegalStateException(
+                    "Complete the in-flight native task before resuming"
+            );
+        }
+
+        if (awaitingEffects != null) {
+            throw new IllegalStateException(
+                    "Resolve retained world effects before resuming missing inputs"
+            );
+        }
+
+        if (missingStart < 0 || missingEnd < missingStart) {
+            throw new IllegalStateException(
+                    "No recoverable missing-input interval"
+            );
+        }
+
+        resume();
+    }
+
     boolean append(SimulationCoordinator.Frame frame) {
         if(!pause.isEmpty() && missingStart<0)missingStart=target;
         return append(frame,target+0.05);

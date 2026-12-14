@@ -241,18 +241,14 @@ impl Plan {
                 return Err(rejected("Non-finite directional winding work").into());
             }
             let correction = correction.max(-absorbed.min(returned));
-            m.absorbed_joules += correction;
-            m.returned_joules += correction;
-            m.total_absorbed_joules += correction;
-            m.total_returned_joules += correction;
+            m.record_work(correction, correction, 0.0);
             if matches!(
                 c.branches[i].element,
                 Element::SineVoltageSource { .. }
                     | Element::FieldShaft { .. }
                     | Element::AcShaft { .. }
             ) {
-                next.energy.source_supplied_joules += correction;
-                next.energy.source_absorbed_joules += correction;
+                next.energy.record_external_work(correction, correction);
             }
         }
         Ok(())

@@ -281,6 +281,26 @@ mod refactor;
 pub(super) mod row_update;
 mod small;
 
+impl Symbolic {
+    // A new layout owns its mutable numeric workspaces. Only copy the
+    // elimination schedule, never a previous circuit's trial factors.
+    pub(crate) fn fresh(&self) -> Self {
+        Self {
+            newton_factors: Default::default(),
+            pivots: self.pivots.clone(),
+            contacts: self.contacts.clone(),
+            dynamic_cut: self.dynamic_cut.clone(),
+            affine_stages: Default::default(),
+            stage_reductions: Default::default(),
+            matrices: Default::default(),
+            order: self.order.clone(),
+            inverse: self.inverse.clone(),
+            blocks: self.blocks.clone(),
+            work: self.work,
+        }
+    }
+}
+
 pub(crate) struct Symbolic {
     newton_factors: std::sync::Mutex<Option<refactor::Factors>>,
     pivots: Vec<(usize, usize)>,
@@ -1040,6 +1060,44 @@ impl Matrix {
         Ok(())
     }
 
+    #[inline]
+    fn residual_ok(
+        product: f64,
+        magnitude: f64,
+        coefficient_norm: f64,
+        block_norm: f64,
+        rhs: f64,
+        entries: usize,
+    ) -> bool {
+        let scale = rhs.abs() + magnitude;
+        let residual = (product - rhs).abs();
+        // When the relative bound already passes, a row norm below
+        // 1/(64 eps) also guarantees finite roundoff for any finite block
+        // norm. Avoid subnormal arithmetic on this common path.
+        if scale.is_finite()
+            && block_norm.is_finite()
+            && coefficient_norm <= 1.0 / (64.0 * f64::EPSILON)
+            && (residual == 0.0 || residual <= 1e-10 * scale)
+        {
+            return true;
+        }
+        // Zero solution components need a normwise roundoff allowance. Newton subsequently
+        // verifies residuals in physical units.
+        // At subnormal magnitudes a representable solution coordinate has
+        // fixed absolute spacing. Its rounding error is amplified by the
+        // row norm even when eps * ||x|| underflows to zero. The products
+        // and final subtraction can each round by a subnormal unit too.
+        // A row is bounded by MAX_ENTRIES, so its subnormal units fit
+        // directly in the significand without a subnormal multiply.
+        let units = f64::from_bits((entries + 1) as u64);
+        let coordinate_roundoff = (64.0 * f64::EPSILON * block_norm).max(f64::from_bits(64));
+        let roundoff = coordinate_roundoff * coefficient_norm + units;
+        !(!scale.is_finite()
+            || !residual.is_finite()
+            || !roundoff.is_finite()
+            || residual > 1e-10 * scale.max(f64::MIN_POSITIVE) + roundoff)
+    }
+
     async fn check_solution(
         &self,
         x: &[f64],
@@ -1059,35 +1117,16 @@ impl Matrix {
                 magnitude += term.abs();
                 coefficient_norm += value.abs();
             }
-            let scale = rhs[row].abs() + magnitude;
-            let residual = (product - rhs[row]).abs();
-            // When the relative bound already passes, a row norm below
-            // 1/(64 eps) also guarantees finite roundoff for any finite block
-            // norm. Avoid subnormal arithmetic on this common path.
-            if scale.is_finite()
-                && block_norm[row].is_finite()
-                && coefficient_norm <= 1.0 / (64.0 * f64::EPSILON)
-                && (residual == 0.0 || residual <= 1e-10 * scale)
-            {
-                continue;
-            }
-            // Zero solution components need a normwise roundoff allowance. Newton subsequently
-            // verifies residuals in physical units.
-            // At subnormal magnitudes a representable solution coordinate has
-            // fixed absolute spacing. Its rounding error is amplified by the
-            // row norm even when eps * ||x|| underflows to zero. The products
-            // and final subtraction can each round by a subnormal unit too.
-            // A row is bounded by MAX_ENTRIES, so its subnormal units fit
-            // directly in the significand without a subnormal multiply.
-            let units = f64::from_bits((values.0.len() + 1) as u64);
-            let coordinate_roundoff =
-                (64.0 * f64::EPSILON * block_norm[row]).max(f64::from_bits(64));
-            let roundoff = coordinate_roundoff * coefficient_norm + units;
-            if !scale.is_finite()
-                || !residual.is_finite()
-                || !roundoff.is_finite()
-                || residual > 1e-10 * scale.max(f64::MIN_POSITIVE) + roundoff
-            {
+            if !Self::residual_ok(
+                product,
+                magnitude,
+                coefficient_norm,
+                block_norm[row],
+                rhs[row],
+                values.0.len(),
+            ) {
+                let scale = rhs[row].abs() + magnitude;
+                let residual = (product - rhs[row]).abs();
                 return Err(rejected(&format!(
                     "Linear backward residual exceeded tolerance: row={row}, residual={residual:e}, scale={scale:e}"
                 )).into());
@@ -1477,8 +1516,7 @@ impl PreparedMatrix {
         let mut columns = Vec::with_capacity(rows.len());
         let mut rhs = vec![0.; n];
         let mut panel = vec![[0.; LANES]; n];
-        let mut norm = vec![0.; n];
-        let mut solution = vec![0.; n];
+        let mut norms = vec![[0_f64; LANES]; n];
         for chunk in rows.chunks(LANES) {
             super::cooperative::checkpoint().await;
             let Some(factors) = self.factors.get().filter(|_| self.reduction.is_none()) else {
@@ -1523,31 +1561,53 @@ impl PreparedMatrix {
                     }
                 }
             }
-            for (lane, &target) in chunk.iter().enumerate() {
-                super::progress::linear_solve();
-                for block in &symbolic.blocks {
-                    let mut maximum = 0_f64;
-                    for &row in block {
-                        let x = panel[row][lane];
-                        solution[row] = x;
-                        maximum = maximum.max(x.abs());
-                    }
-                    for &row in block {
-                        norm[row] = maximum;
+            // Validate the panel while it is still in elimination order.
+            // All columns share the row traversal and coefficient norm.
+            for block in &symbolic.blocks {
+                let mut maximum = [0_f64; LANES];
+                for &row in block {
+                    for (m, x) in maximum.iter_mut().zip(panel[row]) {
+                        *m = m.max(x.abs());
                     }
                 }
-                let pivot = symbolic.inverse[target];
-                rhs[pivot] = 1.;
-                let valid = self
-                    .matrix
-                    .check_solution(&solution, &norm, &rhs)
-                    .await
-                    .is_ok();
-                rhs[pivot] = 0.;
-                if valid {
+                for &row in block {
+                    norms[row] = maximum;
+                }
+            }
+            let mut valid = [true; LANES];
+            for (row, values) in self.matrix.rows.iter().enumerate() {
+                if row % 32 == 0 || values.0.len() > 128 {
+                    super::cooperative::checkpoint().await;
+                }
+                let mut product = [0.; LANES];
+                let mut magnitude = [0.; LANES];
+                let mut coefficient_norm = 0.;
+                for &(col, a) in &values.0 {
+                    coefficient_norm += a.abs();
+                    let x = &panel[col];
+                    for lane in 0..LANES {
+                        let term = a * x[lane];
+                        product[lane] += term;
+                        magnitude[lane] += term.abs();
+                    }
+                }
+                for (lane, &target) in chunk.iter().enumerate() {
+                    valid[lane] &= Matrix::residual_ok(
+                        product[lane],
+                        magnitude[lane],
+                        coefficient_norm,
+                        norms[row][lane],
+                        f64::from(symbolic.inverse[target] == row),
+                        values.0.len(),
+                    );
+                }
+            }
+            for (lane, &target) in chunk.iter().enumerate() {
+                super::progress::linear_solve();
+                if valid[lane] {
                     let mut column = vec![0.; n];
                     for (j, &r) in symbolic.order.iter().enumerate() {
-                        column[r] = solution[j];
+                        column[r] = panel[j][lane];
                     }
                     columns.push(column);
                 } else {

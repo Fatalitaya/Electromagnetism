@@ -16,6 +16,42 @@ impl Rectifier {
     pub(crate) const FORWARD_THERMAL_VOLTS: f64 = 0.05;
     pub(crate) const FORWARD_SATURATION_AMPERES: f64 = 1e-9;
 
+    const FORWARD_VOLTS: f64 = 0.7;
+    const DETECTOR_POINTS: [(f64, f64); 4] = [
+        (0.1, 6.389056099e-9),
+        (0.3, 4.024287935e-7),
+        (0.5, 2.202546579e-5),
+        (Self::FORWARD_VOLTS, 0.001202603284),
+    ];
+
+    fn weak_signal(self) -> bool {
+        self.knee_volts == 120.0
+    }
+
+    pub(crate) fn boundaries(self) -> [(&'static str, f64); 3] {
+        [
+            ("polarity", 0.0),
+            ("forward", Self::FORWARD_VOLTS),
+            ("breakdown", -self.breakdown()),
+        ]
+    }
+
+    /// Main conducting direction. Weak-signal secants inside the blocking
+    /// interval still use their own slopes when evaluating the junction.
+    pub(crate) fn conduction(self, volts: f64) -> i8 {
+        if volts <= -self.breakdown() {
+            -1
+        } else if volts >= Self::FORWARD_VOLTS {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn leakage_only(self, highest_blocked_volts: f64) -> bool {
+        !self.weak_signal() || highest_blocked_volts < 0.
+    }
+
     const BREAKDOWN_WIDTH_VOLTS: f64 = 0.04;
 
     pub(crate) const OFF_SIEMENS: f64 = 2e-8;
@@ -26,14 +62,11 @@ impl Rectifier {
 
     /// A bit per affine region, for cycle qualification across commutations.
     pub(crate) fn region(self, volts: f64) -> u8 {
-        if volts <= -self.breakdown() {
-            1
-        } else if volts >= 0.7 {
-            64
-        } else if volts < 0.0 || self.knee_volts != 120.0 {
-            2
-        } else {
-            4 << [0.1, 0.3, 0.5].partition_point(|&v| v <= volts)
+        match self.conduction(volts) {
+            -1 => 1,
+            1 => 64,
+            _ if self.leakage_only(volts) => 2,
+            _ => 4 << Self::DETECTOR_POINTS.partition_point(|&(v, _)| v <= volts),
         }
     }
 
@@ -90,15 +123,9 @@ impl Rectifier {
         // detection on the ordinary part and calibrate the last slope at In.
         let rated = self.forward_amperes;
         let mut start = (0.0, 0.0);
-        let low = [
-            (0.1, 6.389056099e-9),
-            (0.3, 4.024287935e-7),
-            (0.5, 2.202546579e-5),
-            (0.7, 0.001202603284),
-        ];
-        let power = [(0.7, 0.7 * Self::OFF_SIEMENS)];
-        let points = if self.knee_volts == 120.0 {
-            &low[..]
+        let power = [(Self::FORWARD_VOLTS, Self::FORWARD_VOLTS * Self::OFF_SIEMENS)];
+        let points = if self.weak_signal() {
+            &Self::DETECTOR_POINTS[..]
         } else {
             &power[..]
         };
@@ -175,6 +202,14 @@ pub struct Insulation {
 }
 
 impl Insulation {
+    pub(crate) fn conduction(self, volts: f64) -> i8 {
+        if volts.abs() <= self.withstand_volts {
+            0
+        } else {
+            volts.signum() as i8
+        }
+    }
+
     pub(crate) fn characteristic(self, volts: f64) -> (f64, f64) {
         let excess = volts.abs() - self.withstand_volts;
         if excess <= 0.0 {

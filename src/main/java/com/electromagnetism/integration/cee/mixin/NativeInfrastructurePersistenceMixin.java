@@ -49,6 +49,7 @@ public abstract class NativeInfrastructurePersistenceMixin {
         var sd=cir.getReturnValue();wireIdentities(sd,tag,true);
         if(tag.contains("ElectromagnetismCircuit",Tag.TAG_COMPOUND))
             ((CeeSimulationAccess)sd.ticker).electromagnetism$restoreNative(tag.getCompound("ElectromagnetismCircuit"));
+        com.electromagnetism.integration.cee.world.RetiredScopes.detach(sd);
     }
     @Inject(method="setConnectionData(Lcom/george_vi/electroenergetics/foundation/nodes/InWorldNodeConnection;Lcom/george_vi/electroenergetics/simulation/infrastructure/WireData;)V",at=@At("HEAD"))
     private void electromagnetism$editWire(InWorldNodeConnection connection,com.george_vi.electroenergetics.simulation.infrastructure.WireData data,org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {

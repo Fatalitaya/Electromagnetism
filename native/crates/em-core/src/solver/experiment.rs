@@ -92,7 +92,17 @@ pub(crate) static ACTIVE_PORTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PORT_RETRY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FULL_RETRY: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) static CYCLE_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CYCLE_MISSES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CYCLE_RETRIES: AtomicU64 = AtomicU64::new(0);
+
 pub fn report() {
+    eprintln!(
+        "cycle_hits={} cycle_misses={} cycle_retries={}",
+        CYCLE_HITS.load(Relaxed),
+        CYCLE_MISSES.load(Relaxed),
+        CYCLE_RETRIES.load(Relaxed)
+    );
     eprintln!(
         "active_port_hits={} port_retries={} full_retries={}",
         ACTIVE_PORTS.load(Relaxed),

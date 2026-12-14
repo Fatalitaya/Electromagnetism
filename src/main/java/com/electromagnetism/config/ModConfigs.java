@@ -69,10 +69,6 @@ public class ModConfigs {
         public final ConfigFloat nativeWireTripKelvin=f(673.15f,294,3000,"nativeWireTripKelvin","Wire trip temperature in kelvin; ambient 293.15 K.");
         public final ConfigFloat nativeResistorHeatCapacityJoulesPerKelvin=f(100,0.001f,100000,"nativeResistorHeatCapacityJoulesPerKelvin","Resistor heat capacity in J/K.");
         public final ConfigFloat nativeResistorTripKelvin=f(673.15f,294,3000,"nativeResistorTripKelvin","Resistor trip temperature in kelvin.");
-        public final ConfigEnum<com.electromagnetism.core.model.AnalysisMode> analysisMode = e(
-                com.electromagnetism.core.model.AnalysisMode.AUTO, "analysisMode",
-                "AUTO selects validated spectral/envelope states; TRANSIENT uses adaptive time integration.",
-                "Unsupported spectral devices stay on the audited transient adapter with diagnostics.");
         /** Increasing the radius increases the number of blocks visited per scan. */
         public final ConfigInt growthLampRadius = i(2, 1, 8, "growthLampRadius",
                 "Radius of the area affected by the growth lamp");

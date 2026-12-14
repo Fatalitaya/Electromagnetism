@@ -12,10 +12,25 @@ pub(super) enum SolvePath {
     Magnetic,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum OperatingMode {
+    Idle,
+    Dc,
+    Ac,
+    Periodic,
+    #[default]
+    Dynamic,
+    FaultLocation,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SolveBudget {
+    pub(super) mode: OperatingMode,
     pub(crate) accepted_steps: u32,
     pub(super) boundary_until: f64,
+    // Only the first trial after reconciliation can see the fast relaxation
+    // caused by retiring legacy junction charge or replacing a clamp.
+    pub(crate) reconciled_at: Option<f64>,
     pub(super) update_at: Option<f64>,
     pub(super) path: SolvePath,
 }
@@ -1917,8 +1932,8 @@ impl TransientCircuit {
                 &self.layout,
             )
             .await?;
-        // Both parts of the continuous junction law meet with the same current and
-        // conductance. Only the comparison replay needs the old interpolation rule.
+        // The piecewise law is continuous in current. Comparison replays
+        // can additionally interpolate its principal conduction boundaries.
         let interpolate = interpolate_smooth_crossings();
         let trace = super::super::progress::tracing_trial_limits();
         let mut earliest: Option<f64> = None;
@@ -1933,11 +1948,7 @@ impl TransientCircuit {
                 let old = self.accepted.operating_point.branches[i].voltage;
                 let stage = a.branches[i].voltage;
                 let last = b.branches[i].voltage;
-                for (kind, boundary) in [
-                    ("polarity", 0.0),
-                    ("forward", 0.7),
-                    ("breakdown", -model.breakdown()),
-                ] {
+                for (kind, boundary) in model.boundaries() {
                     for (left, right, v0, v1) in [
                         (0.0, rule.node(), old, stage),
                         (rule.node(), 1.0, stage, last),
@@ -2015,8 +2026,7 @@ impl TransientCircuit {
                 // Both directions change by the same exchange. Preserve net
                 // work and the residual of the coupled storage equations.
                 let adjustment = returned - (m.returned_joules - prefix.returned_joules);
-                new.source_absorbed_joules += adjustment;
-                new.source_supplied_joules += adjustment;
+                new.record_external_work(adjustment, adjustment);
             }
             m.absorbed_joules = prefix.absorbed_joules + absorbed;
             m.returned_joules = prefix.returned_joules + returned;
@@ -2047,8 +2057,7 @@ impl TransientCircuit {
                     let da = absorbed - (m.absorbed_joules - seed.absorbed_joules);
                     let dr = returned - (m.returned_joules - seed.returned_joules);
                     source_adjustment += dr - da;
-                    new.source_supplied_joules += dr;
-                    new.source_absorbed_joules += da;
+                    new.record_external_work(da, dr);
                     if omega != 0.0 {
                         m.torque_seconds = seed.torque_seconds + (absorbed - returned) / omega;
                     }

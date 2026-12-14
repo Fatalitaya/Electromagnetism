@@ -2,18 +2,21 @@
 //! are measured between phase boundaries on the transient trajectory.
 use super::*;
 use crate::observation::BranchMoments;
+use crate::solver::experiment::{self, count};
 use crate::solver::{SolveError, cooperative::checkpoint};
 use std::sync::{Arc, OnceLock};
+mod endpoint;
+
+fn diagnose(reason: &str) {
+    if experiment::options().diagnostics {
+        eprintln!("cycle reason={reason}");
+    }
+}
 
 const BINS: usize = 512;
 // An unloaded six-pulse bridge has no DC load current to resolve. Record
 // 16 bins per commutation sector. Adaptive trials may still subdivide a bin.
 const OPEN_BRIDGE_BINS: usize = 96;
-
-fn extended_junctions_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("EM_PERIODIC_JUNCTIONS").as_deref() == Ok("1"))
-}
 
 #[derive(Clone, Default)]
 pub(super) struct History {
@@ -31,6 +34,11 @@ struct Recording {
     consecutive: u8,
     verify_prefix: bool,
     verified: bool,
+    // Two independently measured responses bound the thermal secant.
+    older: Arc<Vec<Arc<Bin>>>,
+    thermal_decay: Option<f64>,
+    replay_origin: u64,
+    correction: Arc<OnceLock<Option<endpoint::Correction>>>,
     previous: Arc<Vec<Arc<Bin>>>,
     current: Arc<Vec<Arc<Bin>>>,
     sums: Arc<Vec<Moments>>,
@@ -55,6 +63,7 @@ struct Moments {
     junction_regions: u8,
     last_region: u8,
     transitions: u32,
+    commutations: u64,
 }
 
 impl Moments {
@@ -79,6 +88,13 @@ impl Moments {
 
     fn append(&mut self, m: &BranchMoments) {
         self.periodicity = m.periodicity;
+        if m.commutations != 0 {
+            self.commutations = if self.commutations == 0 {
+                m.commutations
+            } else {
+                u64::MAX
+            };
+        }
         self.volts += m.voltage_seconds;
         self.amps += m.current_seconds;
         self.square_volts += m.voltage_squared_seconds;
@@ -92,7 +108,9 @@ impl Moments {
     }
 
     fn agrees(&self, old: &Self, h: f64, thermal: bool) -> bool {
-        self.junction_regions == old.junction_regions
+        self.commutations != u64::MAX
+            && self.commutations == old.commutations
+            && self.junction_regions == old.junction_regions
             && self.last_region == old.last_region
             && self.transitions == old.transitions
             && close(self.volts, old.volts, 0.002 * h)
@@ -107,10 +125,13 @@ impl Moments {
                 old.square_amps.sqrt(),
                 2e-7 * h.sqrt(),
             )
-            && close(self.peak_volts, old.peak_volts, 0.002)
-            && close(self.peak_amps, old.peak_amps, 2e-7)
-            && close(self.absorbed, old.absorbed, 2e-10)
-            && close(self.returned, old.returned, 2e-10)
+            // A narrow inductor spike can fall on opposite sides of a
+            // refinement boundary. Bound its height independently from RMS.
+            && (self.peak_volts - old.peak_volts).abs() <= 0.01 + 0.01 * old.peak_volts
+            && (self.peak_amps - old.peak_amps).abs() <= 1e-6 + 0.01 * old.peak_amps
+            && close(self.absorbed, old.absorbed, 1e-9)
+            && close(self.returned, old.returned, 1e-9)
+            && close(self.absorbed - self.returned, old.absorbed - old.returned, 1e-5 * h)
             && (thermal || close(self.dissipated, old.dissipated, 2e-10))
             && close(self.torque, old.torque, 1e-6 * h)
     }
@@ -120,12 +141,114 @@ fn close(a: f64, b: f64, floor: f64) -> bool {
     (a - b).abs() <= floor + 0.004 * a.abs().max(b.abs())
 }
 
+// The voltage/current means and their AC components evolve separately.
+// Extrapolating the central moment keeps RMS >= |mean| for near-DC loads.
+impl Moments {
+    fn forecast(&self, old: &Self, scale: f64, h: f64) -> Option<Self> {
+        let fit = |a: f64, b: f64| a + scale * (a - b);
+        let signal = |sum: f64, sq: f64, peak: f64, prev: f64, prev_sq: f64, prev_peak: f64| {
+            let ac = |s: f64, q: f64| (q - s * s / h).max(0.).sqrt();
+            let next = fit(sum, prev);
+            let ripple = fit(ac(sum, sq), ac(prev, prev_sq)).max(0.);
+            let square = next * next / h + ripple * ripple;
+            (next, square, fit(peak, prev_peak).max((square / h).sqrt()))
+        };
+        let (volts, square_volts, peak_volts) = signal(
+            self.volts,
+            self.square_volts,
+            self.peak_volts,
+            old.volts,
+            old.square_volts,
+            old.peak_volts,
+        );
+        let (amps, square_amps, peak_amps) = signal(
+            self.amps,
+            self.square_amps,
+            self.peak_amps,
+            old.amps,
+            old.square_amps,
+            old.peak_amps,
+        );
+        let absorbed = fit(self.absorbed, old.absorbed);
+        let returned = fit(self.returned, old.returned);
+        let dissipated = fit(self.dissipated, old.dissipated);
+        let torque = fit(self.torque, old.torque);
+        if [
+            volts,
+            amps,
+            square_volts,
+            square_amps,
+            peak_volts,
+            peak_amps,
+            absorbed,
+            returned,
+            dissipated,
+            torque,
+        ]
+        .iter()
+        .any(|v| !v.is_finite())
+            || absorbed < -1e-12
+            || returned < -1e-12
+            || dissipated < -1e-12
+            || self.commutations != old.commutations
+            || self.commutations == u64::MAX
+            || self.transitions != old.transitions
+            || self.junction_regions != old.junction_regions
+            || self.last_region != old.last_region
+        {
+            return None;
+        }
+        Some(Self {
+            volts,
+            amps,
+            square_volts,
+            square_amps,
+            peak_volts,
+            peak_amps,
+            absorbed: absorbed.max(0.),
+            returned: returned.max(0.),
+            dissipated: dissipated.max(0.),
+            torque,
+            ..self.clone()
+        })
+    }
+}
+
 struct Bin {
     seconds: f64,
     damping_joules: f64,
     endpoint: Vec<f64>,
     moments: Arc<Vec<Moments>>,
     storage: Vec<f64>,
+}
+
+impl Bin {
+    fn forecast(&self, old: &Self, scale: f64) -> Option<Self> {
+        let fit = |a: f64, b: f64| a + scale * (a - b);
+        let coordinates = |a: &[f64], b: &[f64]| {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| fit(x, y))
+                .collect::<Vec<_>>()
+        };
+        let damping_joules = fit(self.damping_joules, old.damping_joules);
+        if damping_joules < 0. || !damping_joules.is_finite() {
+            return None;
+        }
+        Some(Self {
+            seconds: self.seconds,
+            damping_joules,
+            endpoint: coordinates(&self.endpoint, &old.endpoint),
+            storage: coordinates(&self.storage, &old.storage),
+            moments: Arc::new(
+                self.moments
+                    .iter()
+                    .zip(old.moments.iter())
+                    .map(|(a, b)| a.forecast(b, scale, self.seconds))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+        })
+    }
 }
 
 impl Recording {
@@ -137,7 +260,15 @@ impl Recording {
     // differently. Keep the requested time and only align the bin index.
     fn at_boundary(&self, index: u64, time: f64) -> bool {
         let grid = self.boundary(index);
-        (grid - time).abs() <= (4.0 * (grid.next_up() - grid)).min(self.step * 1e-6)
+        // World ticks may be advanced by repeated addition, whereas this
+        // grid is computed by multiplication. Bound accumulated rounding
+        // independently of the controller's physical step tolerance.
+        let ulps = if self.tick_bins {
+            4. + index as f64
+        } else {
+            4.
+        };
+        (grid - time).abs() <= (ulps * (grid.next_up() - grid)).min(self.step * 1e-6)
     }
 
     fn last_bin(&self, t: f64) -> u64 {
@@ -167,6 +298,7 @@ impl TransientCircuit {
 
     pub(crate) fn discard_cycle(&mut self) {
         if self.cycle_ready() {
+            count(&experiment::CYCLE_RETRIES);
             self.qualification.bridge = Default::default();
         }
     }
@@ -248,17 +380,18 @@ impl TransientCircuit {
             }
             let mut clock = None;
             let mut junction = false;
+            let mut thermal_rate = None;
+            let mut common_rate = true;
             for b in self.branches.iter() {
+                if let Element::ThermalResistor(m) = b.element
+                    && m.coefficient_per_kelvin > 0.
+                {
+                    let rate = m.conductance_watts_per_kelvin / m.heat_capacity_joules_per_kelvin;
+                    common_rate &= thermal_rate.is_none_or(|previous| previous == rate);
+                    thermal_rate = Some(rate);
+                }
                 match b.element {
-                    Element::Rectifier(_) => junction = true,
-                    Element::Diode { .. } if extended_junctions_enabled() => junction = true,
-                    Element::SineVoltageSource { .. }
-                        if !ports
-                            && !self.layout.game_observations.sine_rectifier
-                            && !extended_junctions_enabled() =>
-                    {
-                        return;
-                    }
+                    Element::Rectifier(_) | Element::Diode { .. } => junction = true,
                     Element::AcShaft { .. } | Element::SineVoltageSource { .. } => {
                         let hz = b.element.source_clock().unwrap().0.abs();
                         // Independent sine generators retain their own phase clocks.
@@ -290,6 +423,7 @@ impl TransientCircuit {
                 turns.round() >= 1. && (turns - turns.round()).abs() <= 1e-11
             });
             if ports && period.is_none() {
+                diagnose("incommensurate-clock");
                 return;
             }
             let bins = if ports {
@@ -319,6 +453,12 @@ impl TransientCircuit {
                 consecutive: 0,
                 verify_prefix: false,
                 verified: false,
+                older: Default::default(),
+                thermal_decay: thermal_rate
+                    .filter(|_| ports && common_rate)
+                    .map(|rate| (-rate * step * bins as f64).exp()),
+                replay_origin: 0,
+                correction: Default::default(),
                 previous: Default::default(),
                 current: Default::default(),
                 sums: Arc::new(vec![Default::default(); self.branches.len()]),
@@ -341,6 +481,13 @@ impl TransientCircuit {
             let last = r.last_bin(next.time_seconds);
             if last > r.index && r.at_boundary(last, next.time_seconds) {
                 r.index = last;
+                count(&experiment::CYCLE_HITS);
+                // Never train the slope on replayed observations. Reacquire
+                // independent periods before the secant leaves its range.
+                if r.thermal_decay.is_some() && last - r.replay_origin >= 3 * r.bins as u64 {
+                    diagnose("recalibrate");
+                    *history = History::default();
+                }
                 return;
             }
         }
@@ -364,6 +511,7 @@ impl TransientCircuit {
             if next.time_seconds < r.boundary(r.index + 1) {
                 return;
             }
+            diagnose("missed-boundary");
             history.recording = None;
             history.examined = false;
             return;
@@ -382,7 +530,11 @@ impl TransientCircuit {
             &mut r.sums,
             Arc::new(vec![Default::default(); self.branches.len()]),
         );
-        let seconds = next.time_seconds - (r.origin + r.index as f64 * r.step);
+        let seconds = if r.tick_bins {
+            r.step
+        } else {
+            next.time_seconds - (r.origin + r.index as f64 * r.step)
+        };
         let bin = Arc::new(Bin {
             seconds,
             damping_joules: std::mem::take(&mut r.pending_damping_joules),
@@ -402,12 +554,31 @@ impl TransientCircuit {
                     crate::model::UnknownUnit::Volt => close(x, y, 0.002),
                     crate::model::UnknownUnit::Kelvin => true,
                     _ => false,
-                })
-                && self.branches.iter().enumerate().all(|(i, branch)| {
-                    let thermal = branch.element.thermal_node().is_some();
-                    (thermal || close(a.storage[i], b.storage[i], 2e-10))
-                        && a.moments[i].agrees(&b.moments[i], r.step, thermal)
-                })
+                }) && self.branches.iter().enumerate().all(|(i, branch)| {
+                let thermal = branch.element.thermal_node().is_some();
+                let valid = (thermal || close(a.storage[i], b.storage[i], 2e-10))
+                    && a.moments[i].agrees(&b.moments[i], r.step, thermal);
+                if !valid && experiment::options().diagnostics {
+                    eprintln!(
+                        "cycle mismatch branch={i} commutations={:x}/{:x} storage={}/{} work={}/{} returned={}/{} peaks={}/{} amps={}/{} mean={}/{}",
+                        a.moments[i].commutations,
+                        b.moments[i].commutations,
+                        a.storage[i],
+                        b.storage[i],
+                        a.moments[i].absorbed,
+                        b.moments[i].absorbed,
+                        a.moments[i].returned,
+                        b.moments[i].returned,
+                        a.moments[i].peak_volts,
+                        b.moments[i].peak_volts,
+                        a.moments[i].peak_amps,
+                        b.moments[i].peak_amps,
+                        a.moments[i].amps,
+                        b.moments[i].amps
+                    );
+                }
+                valid
+            })
         };
         if r.verified {
             // Both parts of this bin came from accepted transient steps, possibly
@@ -426,7 +597,21 @@ impl TransientCircuit {
             .current
             .iter()
             .zip(r.previous.iter())
-            .all(|(a, b)| agrees(a, b));
+            .enumerate()
+            .all(|(slot, (a, b))| {
+                if let Some(decay) = r.thermal_decay {
+                    r.older
+                        .get(slot)
+                        .and_then(|old| b.forecast(old, decay))
+                        .is_some_and(|predicted| agrees(a, &predicted))
+                } else {
+                    agrees(a, b)
+                }
+            });
+        if !passed {
+            count(&experiment::CYCLE_MISSES);
+            diagnose("phase-response");
+        }
         if r.verify_prefix {
             if passed {
                 r.verified = true;
@@ -485,6 +670,11 @@ impl TransientCircuit {
                 })
         };
         r.verify_prefix = r.consecutive >= 3 || (!r.tick_bins && closes_period());
+        if r.thermal_decay.is_some() {
+            r.verify_prefix = r.consecutive >= 2;
+            r.older = std::mem::take(&mut r.previous);
+        }
+        r.replay_origin = r.index;
         r.previous = std::mem::take(&mut r.current);
         r.qualified_residual = next.energy.balance_residual_joules();
     }
@@ -534,7 +724,20 @@ impl TransientCircuit {
                 return Err(fallback());
             }
             let slot = index as usize % r.bins;
-            let bin = &r.previous[slot];
+            let predicted;
+            let bin = if let Some(decay) = r.thermal_decay {
+                let periods = 1 + (index - r.replay_origin) / r.bins as u64;
+                if periods > 3 {
+                    return Err(fallback());
+                }
+                let scale = (0..periods).fold(0., |s, _| decay * (1. + s));
+                predicted = r.previous[slot]
+                    .forecast(&r.older[slot], scale)
+                    .ok_or_else(fallback)?;
+                &predicted
+            } else {
+                &r.previous[slot]
+            };
             transfers.numerical_damping_joules += bin.damping_joules * (h / bin.seconds);
             let before = &r.previous[(slot + r.bins - 1) % r.bins].endpoint;
             let after = &bin.endpoint;
@@ -567,6 +770,7 @@ impl TransientCircuit {
                         .surge_margin(sum.peak_volts, sum.peak_amps)
                         .is_some_and(|margin| margin >= -0.05)
                     {
+                        diagnose("surge-margin");
                         return Err(fallback());
                     }
                     let theta = temperatures[i];
@@ -577,17 +781,25 @@ impl TransientCircuit {
                         .trip_kelvin
                         .is_some_and(|t| model.ambient_kelvin + upper >= t)
                     {
+                        diagnose("trip-margin");
                         return Err(fallback());
                     }
                     let net = (abs - ret) / h;
-                    let change =
-                        (net - cooling * theta) * (-(-h * cooling / capacity).exp_m1()) / cooling;
+                    let change = model.temperature_change(theta, net, h);
                     temperatures[i] += change;
                     loss = (abs - ret - capacity * change).max(0.0);
                     // Positive absorbed power bounds heating from above. Free cooling
                     // bounds the temperature from below throughout this interval.
                     let lower = theta * (-h * cooling / capacity).exp();
                     let reference = [coordinate(map[row], 0.0), coordinate(map[row], 1.0)];
+                    // For a thermal forecast the previous measured endpoint
+                    // still belongs to the training period. Compare the hot
+                    // operating point with this tick's predicted endpoint.
+                    let reference = if r.thermal_decay.is_some() {
+                        [reference[1]; 2]
+                    } else {
+                        reference
+                    };
                     let drift = (upper - reference[0].min(reference[1]))
                         .abs()
                         .max((lower - reference[0].max(reference[1])).abs());
@@ -595,24 +807,21 @@ impl TransientCircuit {
                         || temperatures[i] < 0.0
                         || !drift.is_finite()
                         || model.coefficient_per_kelvin * drift > 0.002
-                        || (r.tick_bins && (temperatures[i] - reference[1]).abs() > 0.1)
+                        || (r.tick_bins
+                            && model.coefficient_per_kelvin > 0.
+                            && (temperatures[i] - reference[1]).abs() > 0.1)
                     {
+                        diagnose("thermal-drift");
                         return Err(fallback());
                     }
                 }
-                m.absorbed_joules += abs;
-                m.returned_joules += ret;
-                m.dissipated_joules += loss;
-                m.total_absorbed_joules += abs;
-                m.total_returned_joules += ret;
-                m.total_dissipated_joules += loss;
+                m.record_work(abs, ret, loss);
                 transfers.dissipated_joules += loss;
                 if matches!(
                     branch.element,
                     Element::AcShaft { .. } | Element::SineVoltageSource { .. }
                 ) {
-                    transfers.source_supplied_joules += ret;
-                    transfers.source_absorbed_joules += abs;
+                    transfers.record_external_work(abs, ret);
                 }
             }
             if next == end {
@@ -630,34 +839,48 @@ impl TransientCircuit {
             .add_transfers(&mut out.energy, &transfers);
         // Restore the algebraic endpoint from the predicted charge and flux. This also
         // applies the actual hot resistances before a subsequent topology edit.
-        let mut storage = InitialConditions::new();
         for (i, branch) in self.branches.iter().enumerate() {
             if let Some((_, row)) = branch.element.thermal_node() {
                 x[self.layout.mappings[i][row].unwrap()] = temperatures[i];
             }
-            let values = self.layout.local(i, &x);
-            if let Some((state, _, _)) =
-                branch
-                    .element
-                    .transfer_storage(Some((&branch.element, &values)), false, None)?
-            {
-                storage.insert(branch.id, state);
-            }
         }
-        let initialized = Self::initialize_at(
-            self.branches.as_ref().clone(),
-            Some(&storage),
-            end,
-            &phases,
-            None,
-            Some(self.layout.clone()),
-        )
-        .map_err(|_| fallback())?;
-        let point = initialized.accepted.operating_point;
+        let correction = r
+            .correction
+            .get_or_init(|| endpoint::Correction::compile(self, &x));
+        let point = if let Some(y) = correction
+            .as_ref()
+            .and_then(|plan| plan.correct(self, &x, &phases))
+        {
+            Arc::new(dc::point(&self.branches, end, &self.layout, &y).await?)
+        } else {
+            diagnose("full-boundary");
+            let mut storage = InitialConditions::new();
+            for (i, branch) in self.branches.iter().enumerate() {
+                let values = self.layout.local(i, &x);
+                if let Some((state, _, _)) = branch.element.transfer_storage(
+                    Some((&branch.element, &values)),
+                    false,
+                    None,
+                )? {
+                    storage.insert(branch.id, state);
+                }
+            }
+            let initialized = Self::initialize_at(
+                self.branches.as_ref().clone(),
+                Some(&storage),
+                end,
+                &phases,
+                None,
+                Some(self.layout.clone()),
+            )
+            .map_err(|_| fallback())?;
+            initialized.accepted.operating_point
+        };
         for (i, p) in point.branches.iter().enumerate() {
             let values = self.layout.local(i, &x);
             if !close(p.voltage, values[0] - values[1], 0.005) || !close(p.current, values[2], 5e-7)
             {
+                diagnose("boundary-reconstruction");
                 return Err(fallback());
             }
         }
@@ -669,10 +892,23 @@ impl TransientCircuit {
             .filter(|(b, _)| b.element.thermal_node().is_none())
             .map(|(_, p)| p.stored_joules)
             .sum();
+        // The lifetime balance must also be restorable by the snapshot
+        // reader. Never repair a forecast with synthetic heat or work.
+        let ledger = &out.energy;
+        let scale = ledger.initial_stored_joules
+            + ledger.stored_joules
+            + ledger.source_supplied_joules
+            + ledger.source_absorbed_joules
+            + ledger.dissipated_joules
+            + ledger.numerical_damping_joules
+            + ledger.removed_joules
+            + ledger.parameter_work_joules.abs();
         if !out.energy.is_finite()
+            || ledger.balance_residual_joules().abs() > Accuracy::GAME_ENERGY_JOULES + 1e-8 * scale
             || (out.energy.balance_residual_joules() - r.qualified_residual).abs()
                 > accuracy.energy + accuracy.relative * electrical
         {
+            diagnose("energy-ledger");
             return Err(fallback());
         }
         out.operating_point = point.into();

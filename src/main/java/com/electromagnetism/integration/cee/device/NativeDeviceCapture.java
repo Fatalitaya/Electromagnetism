@@ -4,7 +4,6 @@ import com.electromagnetism.content.acoustics.bell.ElectricBellDevice;
 import com.electromagnetism.content.electronics.PowerChokeDevice;
 import com.electromagnetism.content.electronics.bjt.TransistorDevice;
 import com.electromagnetism.content.electronics.mosfet.MosfetDevice;
-import com.electromagnetism.content.instruments.OscilloscopeDevice;
 import com.electromagnetism.content.thermal.heater.HeatingCoilDevice;
 import com.electromagnetism.registry.ModDeviceTypes;
 import com.electromagnetism.simulation.*;
@@ -88,7 +87,6 @@ public final class NativeDeviceCapture {
                 || device instanceof SynchroscopeDevice
                 || device instanceof BuzzerDevice
                 || device instanceof ResistiveHeaterDevice
-                || device instanceof OscilloscopeDevice
                 || device instanceof ElectricBellDevice
                 || device instanceof TransistorDevice
                 || device instanceof MosfetDevice

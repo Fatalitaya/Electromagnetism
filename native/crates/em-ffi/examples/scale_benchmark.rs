@@ -1026,6 +1026,7 @@ fn main() {
     em_core::solver::with_helper(helper, benchmark);
     if diagnostics {
         allocations::report();
+        eprintln!("cache {:?}", em_core::solver::cache_stats());
     }
     if diagnostics {
         em_core::solver::experiment::report();
@@ -1517,10 +1518,21 @@ fn replay_continuation(
     assert_eq!(restored.accepted(), &expected);
 }
 
+#[path = "comparison/domains.rs"]
+mod domains;
+
 fn benchmark() {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next();
     let mode_name = mode.as_deref().and_then(|s| s.to_str());
+    if mode_name == Some("--domains") {
+        let count = args.next().unwrap().to_str().unwrap().parse().unwrap();
+        let ticks = args
+            .next()
+            .map_or(1000, |s| s.to_str().unwrap().parse().unwrap());
+        domains::run(count, ticks);
+        return;
+    }
     if matches!(
         mode_name,
         Some("--ringing-replay" | "--ringing-accuracy" | "--ringing-ports")

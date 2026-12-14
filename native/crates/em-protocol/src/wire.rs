@@ -192,8 +192,9 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
     }
     let command = match operation {
         21 => {
+            const MAX_DOMAINS: usize = 256;
             let count = r.u32()? as usize;
-            if count == 0 || count > 64 {
+            if count == 0 || count > MAX_DOMAINS {
                 return Err("Invalid repartition source count/time".into());
             }
             let mut sources = Vec::with_capacity(count);
@@ -201,7 +202,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 sources.push((r.u64()?, r.revision()?));
             }
             let count = r.u32()? as usize;
-            if count == 0 || count > 64 {
+            if count == 0 || count > MAX_DOMAINS {
                 return Err("Invalid repartition target count".into());
             }
             let mut targets = Vec::with_capacity(count);

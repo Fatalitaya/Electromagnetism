@@ -53,8 +53,7 @@ impl Plan {
             mid.energy.dissipated_joules += h * p.dissipated_watts;
             if let Element::AcShaft { omega, .. } = branch.element {
                 let work = h * p.absorbed_watts;
-                mid.energy.source_absorbed_joules += work.max(0.);
-                mid.energy.source_supplied_joules += (-work).max(0.);
+                mid.energy.integrate_external_power(p.absorbed_watts, h);
                 m.torque_seconds += work / omega;
             }
         }

@@ -24,7 +24,8 @@ public final class FaultDomainManager implements AutoCloseable {
     private static final int PARALLELISM = Math.clamp(Integer.getInteger("electromagnetism.solverWorkers",
             Runtime.getRuntime().availableProcessors() - 1), 1, 64);
     private static final ThreadPoolExecutor POOL = new ThreadPoolExecutor(PARALLELISM, PARALLELISM,
-            30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64),
+            // Allow a full native session registry to submit before the first worker exits.
+            30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(512),
             Thread.ofPlatform().daemon().name("electromagnetism-solver-", 0).factory(),
             new ThreadPoolExecutor.AbortPolicy());
     static { POOL.allowCoreThreadTimeOut(true); }
@@ -119,6 +120,7 @@ public final class FaultDomainManager implements AutoCloseable {
         if(retryRound!=null)return;
         worldTick=tick;
         for(var domain:domains) {
+            domain.coordinator().auditTo(audit);
             domain.coordinator().startWorldTick(tick);
             domain.coordinator().beginTick();
         }
@@ -446,7 +448,7 @@ public final class FaultDomainManager implements AutoCloseable {
                             !Collections.disjoint(g,target) && !target.containsAll(g)))continue;
                     merged.auditTo(audit);
                     merged.startWorldTick(worldTick);
-                    merged.tick(input,worldTick);
+                    merged.tick(input, worldTick, true);
                     var changed=merged.finishLiveTick(input,sink);
                     if(changed!=null) {
                         live=changed;
@@ -518,7 +520,12 @@ public final class FaultDomainManager implements AutoCloseable {
         return result;
     }
     public record TickReport(long tick,List<SimulationCoordinator.TickProgress> domains,Diagnostic diagnostic,
-                             long captureToDeliveryNanos,long captureNanos,List<SolveAudit.Event> requests,long waitNanos,long auditTick) {
+                             long captureToDeliveryNanos,long captureNanos,List<SolveAudit.Event> requests,long waitNanos,long auditTick,
+                             SolveAudit.Timings timings) {
+        public TickReport(long tick,List<SimulationCoordinator.TickProgress> domains,Diagnostic diagnostic,
+                          long captureToDeliveryNanos,long captureNanos,List<SolveAudit.Event> requests,long waitNanos,long auditTick) {
+            this(tick,domains,diagnostic,captureToDeliveryNanos,captureNanos,requests,waitNanos,auditTick,SolveAudit.Timings.EMPTY);
+        }
         public TickReport(long tick,List<SimulationCoordinator.TickProgress> domains,Diagnostic diagnostic,long captureToDeliveryNanos,long captureNanos) {
             this(tick,domains,diagnostic,captureToDeliveryNanos,captureNanos,List.of(),0,tick);
         }
@@ -537,7 +544,7 @@ public final class FaultDomainManager implements AutoCloseable {
     public TickReport progress(){return progress(0,0);}
     public TickReport progress(long captureToDeliveryNanos){return progress(captureToDeliveryNanos,0);}
     public TickReport progress(long captureToDeliveryNanos,long captureNanos){
-        return new TickReport(worldTick,domains.stream().map(d->d.coordinator().tickProgress()).toList(),status(),captureToDeliveryNanos,captureNanos,List.copyOf(audit.events),audit.waitNanos,requestedWorldTick);
+        return new TickReport(worldTick,domains.stream().map(d->d.coordinator().tickProgress()).toList(),status(),captureToDeliveryNanos,captureNanos,List.copyOf(audit.events),audit.waitNanos,requestedWorldTick,audit.timings());
     }
     public Saved checkpoint() {
         var saved=new ArrayList<SavedDomain>();

@@ -44,8 +44,9 @@ pub(super) fn carrier_step<const N: usize>(
 /// RHS and solution are always reconstructed from the current trial.
 #[derive(Default)]
 pub(super) struct SegmentFactors {
-    entries: Vec<PortSystem>,
+    entries: Vec<std::sync::Arc<PortSystem>>,
     replace: usize,
+    misses: usize,
     pub(super) hits: usize,
     pub(super) split_solves: usize,
     dependencies: Vec<u64>,
@@ -179,12 +180,45 @@ impl SegmentFactors {
         if n < 3 {
             return carrier_step::<N>(matrix, rhs, false);
         }
-        let key = self
+        use super::coefficients::{Cache, Key};
+        static SHARED: Cache<PortSystem> = Cache::new();
+        let index = self
             .entries
             .iter()
             .position(|e| e.matrix.as_slice() == &*matrix);
-        if let Some(index) = key {
-            let entry = &self.entries[index];
+        let mut factored = false;
+        let index = if let Some(index) = index {
+            index
+        } else {
+            // Thermal or nonlinear Jacobians that change at every iteration
+            // must not evict reusable switching combinations from the pool.
+            self.misses += 1;
+            if self.misses > 16 + 2 * self.hits {
+                return carrier_step::<N>(matrix, rhs, false);
+            }
+            let key = Key::dense(matrix);
+            let entry = if let Some(entry) = SHARED.get(&key) {
+                entry
+            } else {
+                let mut entry = PortSystem::new(n);
+                entry.matrix.copy_from_slice(matrix);
+                entry.lu.copy_from_slice(matrix);
+                factor(&mut entry.lu, &mut entry.rows, rhs, true)?;
+                factored = true;
+                SHARED.publish_sized(key, entry, 16 * n * (n + 1))
+            };
+            if self.entries.len() < 8 {
+                self.entries.push(entry);
+                self.entries.len() - 1
+            } else {
+                let slot = self.replace;
+                self.replace = (slot + 1) % 8;
+                self.entries[slot] = entry;
+                slot
+            }
+        };
+        let entry = &self.entries[index];
+        if !factored {
             let mut b = [0.; N];
             for (i, &(row, scale)) in entry.rows.iter().enumerate() {
                 let mut v = rhs[row] / scale;
@@ -194,26 +228,9 @@ impl SegmentFactors {
                 b[i] = v;
             }
             rhs.copy_from_slice(&b[..n]);
-            back_substitute(&entry.lu, rhs, true);
             self.hits += 1;
-        } else {
-            let mut entry = if self.entries.len() == 8 {
-                self.entries.swap_remove(self.replace)
-            } else {
-                PortSystem::new(n)
-            };
-            entry.matrix.resize(n * n, 0.);
-            entry.lu.resize(n * n, 0.);
-            entry.rows.resize(n, (0, 0.));
-            entry.matrix.copy_from_slice(matrix);
-            entry.lu.copy_from_slice(matrix);
-            factor(&mut entry.lu, &mut entry.rows, rhs, true)?;
-            back_substitute(&entry.lu, rhs, true);
-            self.entries.push(entry);
-            if self.entries.len() == 8 {
-                self.replace = (self.replace + 1) % 8;
-            }
         }
+        back_substitute(&entry.lu, rhs, true);
         super::progress::linear_solve();
         super::progress::reduced_dimension(n);
         if rhs.iter().any(|x| !x.is_finite()) {
@@ -280,6 +297,67 @@ impl PortSystem {
         let mut b = smallvec::SmallVec::<[f64; 24]>::from_slice(rhs);
         factor(&mut self.lu, &mut self.rows, &mut b, true)?;
         self.finish(rhs, &mut b)
+    }
+
+    /// Apply one factorization to eight independent port loads. Keep
+    /// each lane's scalar summation order and check its backward residual.
+    pub(super) fn solve_panel(
+        &self,
+        rhs: &[[f64; 8]],
+        output: &mut [[f64; 8]],
+    ) -> Result<(), Diagnostic> {
+        let n = self.rows.len();
+        for (i, &(row, scale)) in self.rows.iter().enumerate() {
+            let mut value = rhs[row].map(|v| v / scale);
+            for (&a, previous) in self.lu[i * n..i * n + i].iter().zip(output.iter()) {
+                for lane in 0..8 {
+                    value[lane] -= a * previous[lane];
+                }
+            }
+            output[i] = value;
+        }
+        for i in (0..n).rev() {
+            let mut tail = [0.; 8];
+            for (&a, x) in self.lu[i * n + i + 1..(i + 1) * n]
+                .iter()
+                .zip(&output[i + 1..])
+            {
+                for lane in 0..8 {
+                    tail[lane] += a * x[lane];
+                }
+            }
+            for lane in 0..8 {
+                output[i][lane] = (output[i][lane] - tail[lane]) / self.lu[i * n + i];
+            }
+        }
+        let mut retry = [false; 8];
+        for (row, load) in self.matrix.chunks_exact(n).zip(rhs) {
+            let mut product = [0.; 8];
+            let mut magnitude = [0.; 8];
+            for (&a, x) in row.iter().zip(output.iter()) {
+                for lane in 0..8 {
+                    let term = a * x[lane];
+                    product[lane] += term;
+                    magnitude[lane] += term.abs();
+                }
+            }
+            for lane in 0..8 {
+                let scale = load[lane].abs() + magnitude[lane];
+                retry[lane] |= !scale.is_finite()
+                    || (product[lane] - load[lane]).abs() > 1e-10 * scale.max(f64::MIN_POSITIVE);
+            }
+        }
+        for (lane, failed) in retry.into_iter().enumerate() {
+            if failed {
+                let load: PortValues = rhs.iter().map(|r| r[lane]).collect();
+                for (row, value) in output.iter_mut().zip(self.solve(&load)?) {
+                    row[lane] = value;
+                }
+            } else {
+                super::progress::linear_solve();
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn solve(&self, rhs: &[f64]) -> Result<PortValues, Diagnostic> {

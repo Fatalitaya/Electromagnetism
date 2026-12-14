@@ -53,9 +53,16 @@ public final class NativePanels {
         }
         return false;
     }
-    private static Map<String,Double> contact(boolean closed,double rated){
+    // Reserve three free ends per slot outside the exposed panel node range.
+    private static PortId freeEnd(DeviceId id, int slot, int pole, List<PortId> terminals) {
+        var end = new PortId(id, Integer.MAX_VALUE - 3 * slot - pole);
+        terminals.add(end);
+        return end;
+    }
+
+    private static Map<String,Double> contact(double rated){
         double cooling=0.001*rated*rated/100;
-        return Map.of("ambientOhms",closed?0.001:1e12,"coefficientPerKelvin",0.0,"heatCapacityJoulesPerKelvin",cooling,
+        return Map.of("ambientOhms",0.001,"coefficientPerKelvin",0.0,"heatCapacityJoulesPerKelvin",cooling,
                 "conductanceWattsPerKelvin",cooling,"ambientKelvin",293.15,"tripKelvin",393.15);
     }
     public void capture(ElectricalPanelDevice panel,DeviceId id,List<DeviceInput> devices,Map<InWorldNode,PortId> ports,List<Branch> branches) {
@@ -85,28 +92,31 @@ public final class NativePanels {
                 consumers.put(main,r->((NativePanelIndicator)part).electromagnetism$light((float)Math.min(1,r.rmsVoltage()/70)));
                 invalidators.computeIfAbsent(id,key->new ArrayList<>()).add(()->((NativePanelIndicator)part).electromagnetism$light(0));
             } else if(part instanceof CutOffSwitchPanelAttachment cutoff) {
-                requirePorts(p,2);branches.add(new Branch(main,p.get(0),p.get(1),"thermal_fuse",contact(cutoff.isClosed,100)));
+                requirePorts(p,2);branches.add(new Branch(main,p.get(0),cutoff.isClosed ? p.get(1) : freeEnd(id, slot, 0, terminals),"thermal_fuse",contact(100)));
             } else if(part instanceof EStopPanelAttachment stop) {
-                requirePorts(p,2);branches.add(new Branch(main,p.get(0),p.get(1),"thermal_fuse",contact(stop.isClosed,100)));
+                requirePorts(p,2);branches.add(new Branch(main,p.get(0),stop.isClosed ? p.get(1) : freeEnd(id, slot, 0, terminals),"thermal_fuse",contact(100)));
             } else if(part instanceof MomentarySwitchPanelAttachment button) {
-                requirePorts(p,2);branches.add(new Branch(main,p.get(0),p.get(1),"thermal_fuse",contact(button.closedTicks>0,100)));
+                requirePorts(p,2);branches.add(new Branch(main,p.get(0),button.closedTicks>0 ? p.get(1) : freeEnd(id, slot, 0, terminals),"thermal_fuse",contact(100)));
             } else if(part instanceof MCBPanelAttachment breaker) {
                 requirePorts(p,2);if(breaker.setAmperage<=0)throw new IllegalArgumentException("Panel breaker rating must be positive");
-                branches.add(new Branch(main,p.get(0),p.get(1),"thermal_fuse",contact(breaker.isClosed,breaker.setAmperage)));
+                branches.add(new Branch(main,p.get(0),breaker.isClosed ? p.get(1) : freeEnd(id, slot, 0, terminals),"thermal_fuse",contact(breaker.setAmperage)));
             } else if(part instanceof BaseEnergyMeterAttachment meter) {
                 var counter=(NativeEnergyMeter)meter;
                 if(!counter.electromagnetism$counterProblem().isEmpty())throw new IllegalArgumentException(counter.electromagnetism$counterProblem());
                 boolean three=part instanceof TriPolarEnergyMeterAttachment;
                 requirePorts(p,three?6:4);
-                double resistance=meter.disconnected?1e12:0.001;
+                double resistance = 0.001;
                 var legs=new ArrayList<UUID>();
                 int count=three?2:1,reference=three?4:3;
                 for(int leg=0;leg<count;leg++) {
                     int input=three?(leg==0?3:5):2,output=three?(leg==0?0:2):0;
                     UUID meterId=branch(part,"counter/"+counter.electromagnetism$counterIdentity()+"/"+leg);legs.add(meterId);
-                    branches.add(new Branch(meterId,p.get(input),p.get(reference),"wattmeter_contact",Map.of("resistanceOhms",resistance),List.of(p.get(output))));
+                    // Sense the free end when disconnected to avoid comparing floating islands.
+                    var end = meter.disconnected ? freeEnd(id, slot, leg, terminals) : p.get(output);
+                    var sense = meter.disconnected ? end : p.get(reference);
+                    branches.add(new Branch(meterId,p.get(input),sense,"wattmeter_contact",Map.of("resistanceOhms",resistance),List.of(end)));
                 }
-                branches.add(new Branch(main,p.get(reference),p.get(1),"resistor",Map.of("resistanceOhms",resistance)));
+                branches.add(new Branch(main,p.get(reference),meter.disconnected ? freeEnd(id, slot, 2, terminals) : p.get(1),"resistor",Map.of("resistanceOhms",resistance)));
                 var accepted=new HashMap<UUID,Reading>();
                 Consumer<Reading> consume=r->{
                     accepted.put(r.branch(),r);if(accepted.size()!=legs.size())return;

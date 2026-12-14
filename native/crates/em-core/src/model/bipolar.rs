@@ -38,11 +38,7 @@ impl Bipolar {
         Ok(())
     }
 
-    pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
-        self.validate()?;
-        if x.len() != 5 || x.iter().any(|v| !v.is_finite()) {
-            return Err(rejected("Invalid bipolar local values"));
-        }
+    pub(crate) fn transport(self, x: &[f64]) -> super::element::Transport {
         let s = if self.pnp { -1.0 } else { 1.0 };
         let vbe = x[3] - x[1];
         let vbc = x[3] - x[0];
@@ -55,19 +51,29 @@ impl Bipolar {
         let reverse_factor = 1.0 + 1.0 / self.reverse_beta;
         let ic = s * (forward - reverse_factor * reverse);
         let ib = s * (forward / self.forward_beta + reverse / self.reverse_beta);
-        let mut jac = super::zero_jacobian(25);
-        jac[2] = 1.0;
-        jac[7] = -1.0;
-        jac[9] = -1.0;
-        jac[10] = -reverse_factor * gr;
-        jac[11] = gf;
-        jac[12] = 1.0;
-        jac[13] = -gf + reverse_factor * gr;
-        jac[19] = 1.0;
-        jac[20] = gr / self.reverse_beta;
-        jac[21] = gf / self.forward_beta;
-        jac[23] = -gf / self.forward_beta - gr / self.reverse_beta;
-        jac[24] = 1.0;
+        super::element::Transport {
+            main_amps: ic,
+            control_amps: ib,
+            main_siemens: [reverse_factor * gr, -gf, gf - reverse_factor * gr],
+            control_siemens: [
+                -gr / self.reverse_beta,
+                -gf / self.forward_beta,
+                gf / self.forward_beta + gr / self.reverse_beta,
+            ],
+        }
+    }
+
+    pub fn evaluate(self, x: &[f64]) -> Result<Evaluation, Diagnostic> {
+        self.validate()?;
+        if x.len() != 5 || x.iter().any(|v| !v.is_finite()) {
+            return Err(rejected("Invalid bipolar local values"));
+        }
+        let transport = self.transport(x);
+        let jac = transport.jacobian();
+        let ic = transport.main_amps;
+        let ib = transport.control_amps;
+        let vbe = x[3] - x[1];
+        let vbc = x[3] - x[0];
         let cbe = self.base_emitter_farads;
         let cbc = self.base_collector_farads;
         let mut charge = vec![0.0; 5];
@@ -81,7 +87,7 @@ impl Bipolar {
         qjac[23] = -cbe - cbc;
         let residual = vec![x[2], -x[2] - x[4], x[2] - ic, x[4], x[4] - ib];
         let stored_joules = 0.5 * cbe * vbe * vbe + 0.5 * cbc * vbc * vbc;
-        let dissipated_watts = (x[0] - x[1]) * ic + vbe * ib;
+        let dissipated_watts = transport.loss(x[0] - x[1], x[3] - x[1]);
         if residual
             .iter()
             .chain(&jac)

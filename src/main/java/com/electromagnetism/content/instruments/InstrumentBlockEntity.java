@@ -102,17 +102,13 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
             var first=samples.getFirst();samples.set(0,new WaveformBuffer.Sample(first.timeSeconds(),OptionalDouble.empty(),WaveformBuffer.Quality.MISSING));
         }
         receive(frame.channel(), samples);
-        sendObservations(server.getGameTime());
+        // sendObservations(server.getGameTime());
     }
     public void nativeUnavailable() {
         if(!nativeAvailable)return;
         nativeAvailable=false;resetObservations();
         if(level instanceof ServerLevel server) {
             stopPlayback(server);
-            for(var player:server.players()) {
-                if(ScopeNetworking.subscribed(player,worldPosition,server.getGameTime()))
-                    ScopeNetworking.send(player,new ScopeNetworking.Frame(worldPosition,epoch,List.of()));
-            }
         }
     }
     private void stopPlayback(ServerLevel server) {

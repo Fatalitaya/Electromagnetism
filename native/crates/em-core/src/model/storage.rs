@@ -6,7 +6,37 @@ use super::{
 use crate::state::InitialStorage;
 use em_protocol::contract::Diagnostic;
 
+impl super::thermal::ThermalResistor {
+    pub(crate) fn initial_rise(self, initial: &InitialStorage) -> Result<f64, Diagnostic> {
+        let rise = match initial {
+            InitialStorage::TemperatureKelvin(t) => *t - self.ambient_kelvin,
+            InitialStorage::TemperatureRiseKelvin(t) => *t,
+            _ => return Err(rejected("Missing thermal node temperature")),
+        };
+        if !rise.is_finite() || rise < 0.0 {
+            return Err(rejected("Initial temperature below fixed ambient"));
+        }
+        Ok(rise)
+    }
+}
+
 impl Element {
+    /// Express thermal and instantaneous surge margins on the same trip-temperature scale.
+    pub(crate) fn thermal_protection_margin(
+        &self,
+        rise_kelvin: f64,
+        volts: f64,
+        amperes: f64,
+    ) -> Option<f64> {
+        let (body, _) = self.thermal_node()?;
+        let trip = body.trip_kelvin?;
+        let thermal = body.ambient_kelvin + rise_kelvin - trip;
+        Some(match self.surge_margin(volts, amperes) {
+            Some(surge) => thermal.max(surge * (trip - body.ambient_kelvin)),
+            None => thermal,
+        })
+    }
+
     pub(crate) fn constrain_storage(
         &self,
         initial: Option<&InitialStorage>,
@@ -33,14 +63,9 @@ impl Element {
             | Self::TappedWire(_)
             | Self::Arc(_) => {
                 let (model, thermal_row) = self.thermal_node().unwrap();
-                let theta = match initial {
-                    Some(InitialStorage::TemperatureKelvin(t)) => *t - model.ambient_kelvin,
-                    Some(InitialStorage::TemperatureRiseKelvin(t)) => *t,
-                    _ => return Err(rejected("Missing thermal node temperature")),
-                };
-                if !theta.is_finite() || theta < 0.0 {
-                    return Err(rejected("Initial temperature below fixed ambient"));
-                }
+                let theta = model.initial_rise(
+                    initial.ok_or_else(|| rejected("Missing thermal node temperature"))?,
+                )?;
                 e.residual[thermal_row] = values[thermal_row] - theta;
                 e.residual_units[thermal_row] = ResidualUnit::Kelvin;
                 let n = values.len();

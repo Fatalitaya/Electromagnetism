@@ -2400,7 +2400,21 @@ impl TransientCircuit {
                 centered_kcl = Some(self.centered_current_balances(seed, full_equations)?);
                 continue;
             }
-            if balanced && original_balances && limiting_correction.3 <= 1.0 {
+            if balanced
+                && original_balances
+                && limiting_correction.3 <= 1.0
+                && !(iterations == 0
+                    && !predicted
+                    && !matches!(mode, StageAssembly::PolishBridge(_))
+                    && [0, n].into_iter().any(|offset| {
+                        crate::solver::newton::storage_correction_needed(
+                            &self.branches,
+                            &self.layout,
+                            &x[offset..offset + n],
+                            &dx[offset..offset + n],
+                        )
+                    }))
+            {
                 if !full_equations {
                     self.recover_collocation_heat(seed, h, &mut x, rule, |_, _| {})?;
                 }
