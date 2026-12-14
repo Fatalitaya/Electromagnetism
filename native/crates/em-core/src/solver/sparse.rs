@@ -1517,7 +1517,19 @@ impl PreparedMatrix {
         let mut rhs = vec![0.; n];
         let mut panel = vec![[0.; LANES]; n];
         let mut norms = vec![[0_f64; LANES]; n];
-        for chunk in rows.chunks(LANES) {
+        // A single load materializes the elimination schedule. Batch the
+        // remaining loads immediately, including the rest of the first panel.
+        let mut pending = rows;
+        if self.reduction.is_none()
+            && self.factors.get().is_none()
+            && let Some((&first, rest)) = rows.split_first()
+        {
+            rhs[first] = 1.;
+            columns.push(self.solve(&rhs, symbolic).await?);
+            rhs[first] = 0.;
+            pending = rest;
+        }
+        for chunk in pending.chunks(LANES) {
             super::cooperative::checkpoint().await;
             let Some(factors) = self.factors.get().filter(|_| self.reduction.is_none()) else {
                 for &row in chunk {

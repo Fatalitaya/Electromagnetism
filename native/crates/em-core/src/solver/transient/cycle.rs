@@ -38,6 +38,10 @@ struct Recording {
     older: Arc<Vec<Arc<Bin>>>,
     thermal_decay: Option<f64>,
     replay_origin: u64,
+    // Number of periods between the two measured responses and the
+    // maximum validated age before an independent recalibration.
+    measurement_gap: u64,
+    replay_span: u64,
     correction: Arc<OnceLock<Option<endpoint::Correction>>>,
     previous: Arc<Vec<Arc<Bin>>>,
     current: Arc<Vec<Arc<Bin>>>,
@@ -169,8 +173,34 @@ impl Moments {
             old.square_amps,
             old.peak_amps,
         );
-        let absorbed = fit(self.absorbed, old.absorbed);
-        let returned = fit(self.returned, old.returned);
+        let mut absorbed = fit(self.absorbed, old.absorbed);
+        let mut returned = fit(self.returned, old.returned);
+        // Near a window edge, a moving zero of power clips a triangular
+        // counterflow pulse. Its duration varies to first order in drift
+        // and its work varies quadratically. Fit the square root of that
+        // small area only when both measured windows contain the pulse.
+        // Keep the independently extrapolated signed work invariant.
+        let net = absorbed - returned;
+        let pulse = |a: f64, b: f64, major: f64, previous_major: f64| {
+            if a > 0. && b > 0. && a < 0.01 * major && b < 0.01 * previous_major {
+                let root = fit(a.sqrt(), b.sqrt());
+                return (root > 0.).then_some(root * root);
+            }
+            None
+        };
+        if net > 0.
+            && returned >= 0.
+            && let Some(work) = pulse(self.returned, old.returned, self.absorbed, old.absorbed)
+        {
+            returned = work;
+            absorbed = net + returned;
+        } else if net < 0.
+            && absorbed >= 0.
+            && let Some(work) = pulse(self.absorbed, old.absorbed, self.returned, old.returned)
+        {
+            absorbed = work;
+            returned = absorbed - net;
+        }
         let dissipated = fit(self.dissipated, old.dissipated);
         let torque = fit(self.torque, old.torque);
         if [
@@ -252,6 +282,20 @@ impl Bin {
 }
 
 impl Recording {
+    // For thermal coordinates converging as a + b*d^t, the next change
+    // divided by the measured change across g periods is
+    // d^g * (1-d^age) / (1-d^g). Short geometric sums avoid cancellation
+    // for large thermal masses, including d rounded to one.
+    fn thermal_scale(&self, age: u64) -> Option<f64> {
+        let d = self.thermal_decay?;
+        let sum = |n| (0..n).fold(0., |s, _| 1. + d * s);
+        Some(d.powi(self.measurement_gap as i32) * sum(age) / sum(self.measurement_gap))
+    }
+
+    fn recalibration_index(&self) -> u64 {
+        self.replay_origin + self.replay_span * self.bins as u64
+    }
+
     fn boundary(&self, index: u64) -> f64 {
         self.origin + index as f64 * self.step
     }
@@ -338,6 +382,9 @@ impl TransientCircuit {
             return end.min(next);
         }
         let index = r.last_bin(end);
+        if r.thermal_decay.is_some() && index > r.recalibration_index() {
+            return r.boundary(r.recalibration_index());
+        }
         if r.at_boundary(index, end) {
             return end;
         }
@@ -458,6 +505,8 @@ impl TransientCircuit {
                     .filter(|_| ports && common_rate)
                     .map(|rate| (-rate * step * bins as f64).exp()),
                 replay_origin: 0,
+                measurement_gap: 1,
+                replay_span: 3,
                 correction: Default::default(),
                 previous: Default::default(),
                 current: Default::default(),
@@ -482,11 +531,14 @@ impl TransientCircuit {
             if last > r.index && r.at_boundary(last, next.time_seconds) {
                 r.index = last;
                 count(&experiment::CYCLE_HITS);
-                // Never train the slope on replayed observations. Reacquire
-                // independent periods before the secant leaves its range.
-                if r.thermal_decay.is_some() && last - r.replay_origin >= 3 * r.bins as u64 {
+                // Retain both measured anchors for independent validation
+                // over one complete new period. Never train on a replay or
+                // on the single qualification prefix still in current.
+                if r.thermal_decay.is_some() && last >= r.recalibration_index() {
                     diagnose("recalibrate");
-                    *history = History::default();
+                    r.verified = false;
+                    r.verify_prefix = false;
+                    r.current = Default::default();
                 }
                 return;
             }
@@ -593,16 +645,19 @@ impl TransientCircuit {
         if !r.verify_prefix && r.current.len() != r.bins {
             return;
         }
+        // The prefix belongs to the next period even for a single-bin clock.
+        let age = (r.index - 1 - r.replay_origin) / r.bins as u64 + 1;
+        let scale = r.thermal_scale(age);
         let passed = r
             .current
             .iter()
             .zip(r.previous.iter())
             .enumerate()
             .all(|(slot, (a, b))| {
-                if let Some(decay) = r.thermal_decay {
+                if let Some(scale) = scale {
                     r.older
                         .get(slot)
-                        .and_then(|old| b.forecast(old, decay))
+                        .and_then(|old| b.forecast(old, scale))
                         .is_some_and(|predicted| agrees(a, &predicted))
                 } else {
                     agrees(a, b)
@@ -622,7 +677,7 @@ impl TransientCircuit {
             return;
         }
         r.consecutive = if !r.previous.is_empty() && passed {
-            r.consecutive + 1
+            r.consecutive.saturating_add(1)
         } else {
             0
         };
@@ -671,6 +726,16 @@ impl TransientCircuit {
         };
         r.verify_prefix = r.consecutive >= 3 || (!r.tick_bins && closes_period());
         if r.thermal_decay.is_some() {
+            // Advance the horizon only to an age actually checked by a
+            // fresh detailed solve. A missed response requires two new
+            // consecutive matches before replay can resume.
+            if !passed {
+                r.replay_span = 3;
+            } else if age > 1 {
+                r.replay_span = age.min(16);
+                diagnose("recalibration-confirmed");
+            }
+            r.measurement_gap = age;
             r.verify_prefix = r.consecutive >= 2;
             r.older = std::mem::take(&mut r.previous);
         }
@@ -725,12 +790,12 @@ impl TransientCircuit {
             }
             let slot = index as usize % r.bins;
             let predicted;
-            let bin = if let Some(decay) = r.thermal_decay {
+            let bin = if r.thermal_decay.is_some() {
                 let periods = 1 + (index - r.replay_origin) / r.bins as u64;
-                if periods > 3 {
+                if periods > r.replay_span {
                     return Err(fallback());
                 }
-                let scale = (0..periods).fold(0., |s, _| decay * (1. + s));
+                let scale = r.thermal_scale(periods).ok_or_else(fallback)?;
                 predicted = r.previous[slot]
                     .forecast(&r.older[slot], scale)
                     .ok_or_else(fallback)?;

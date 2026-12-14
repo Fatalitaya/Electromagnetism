@@ -1343,15 +1343,8 @@ impl TransientCircuit {
             )));
         }
         let linear_storage = self.linear_storage_plan().await?.is_some();
-        let stage_limit = if radau::reference_replay() && radau::enabled(false) {
-            // Explicit full-transient references also exercise the general sparse
-            // solver. Both stages must fit the same matrix resource limit.
-            4 * em_protocol::contract::MAX_BRANCHES
-        } else {
-            super::sparse::BITSET_MAX_ROWS / 2
-        };
         if (linear_storage || heavy && radau::enabled(open_bridge))
-            && self.layout.size <= stage_limit
+            && self.layout.size <= radau::stage_limit()
             && !self.constant_electrical()
             && self.branches.iter().all(|b| {
                 !matches!(
@@ -1518,7 +1511,7 @@ impl TransientCircuit {
         }
         let collocation = (magnetic || radau::reference_replay())
             && self.supports_game_stage()
-            && self.layout.size <= super::sparse::BITSET_MAX_ROWS / 2
+            && self.layout.size <= radau::stage_limit()
             && !self
                 .branches
                 .iter()

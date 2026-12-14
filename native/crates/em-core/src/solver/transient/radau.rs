@@ -421,6 +421,17 @@ pub(super) fn enabled(open_bridge: bool) -> bool {
         .unwrap_or(open_bridge)
 }
 
+/// Ordinary and sub-clock steps must apply the same matrix bound. A reference
+/// that explicitly requests full Radau can use the general sparse solver for
+/// both stages even when their combined size exceeds the bitset capacity.
+pub(super) fn stage_limit() -> usize {
+    if reference_replay() && enabled(false) {
+        4 * em_protocol::contract::MAX_BRANCHES
+    } else {
+        crate::solver::sparse::BITSET_MAX_ROWS / 2
+    }
+}
+
 pub(super) fn reduced_bridge_enabled() -> bool {
     static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !reference_replay()

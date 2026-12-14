@@ -139,6 +139,9 @@ impl Response {
                 }
                 let mut change = [0.; 8];
                 for (&a, w) in row.iter().zip(&weights) {
+                    if a == 0. {
+                        continue;
+                    }
                     for lane in 0..8 {
                         change[lane] += a * w[lane];
                     }
@@ -147,6 +150,9 @@ impl Response {
                     *v -= correction;
                 }
             }
+        }
+        for s in next.feedback.iter_mut().flat_map(|p| &mut p.inputs) {
+            s.index_columns();
         }
         next.correction = Some(system);
         let plan = Arc::new(next);
@@ -265,7 +271,7 @@ impl Response {
                 };
                 if width > 0 {
                     feedback.push(Feedback {
-                        characteristic: feedback::JunctionCurve::compile(&b.element),
+                        characteristic: feedback::Characteristic::compile(&b.element),
                         stage,
                         branch: i,
                         index: ports.len(),
@@ -370,6 +376,9 @@ impl Response {
                 }
             }
             columns.push(sparse(x));
+        }
+        for s in feedback.iter_mut().flat_map(|p| &mut p.inputs) {
+            s.index_columns();
         }
         // Include storage retiming panels and the bounded set of refinements
         // in the reservation even before the first subdivision.

@@ -60,13 +60,14 @@ impl SegmentFactors {
         matrix: &mut [f64],
         rhs: &mut [f64],
         balanced: bool,
+        support: &[u64],
     ) -> Result<(), Diagnostic> {
         let n = rhs.len();
         if balanced || n < 3 || n > 63 {
             return carrier_step::<N>(matrix, rhs, balanced);
         }
         if n >= 8 {
-            self.partition(matrix, n);
+            self.partition(support);
             if self.groups.len() > 1 {
                 // Keep the original RHS until every block has succeeded.
                 // A poorly conditioned block can still use the coupled solve.
@@ -85,21 +86,17 @@ impl SegmentFactors {
     // Row i consumes the port corrections in its nonzero columns. Include
     // every coupling, even a weak one. Retaining old edges can merge extra
     // groups but cannot drop new feedback when a diode switches.
-    fn partition(&mut self, matrix: &[f64], n: usize) {
+    fn partition(&mut self, support: &[u64]) {
+        let n = support.len();
         let mut changed = self.dependencies.len() != n;
         if changed {
             self.dependencies = (0..n).map(|i| 1u64 << i).collect();
         } else if self.groups.len() == 1 {
             return;
         }
-        for (row, mask) in matrix.chunks_exact(n).zip(&mut self.dependencies) {
-            let old = *mask;
-            for (j, &value) in row.iter().enumerate() {
-                if value != 0. {
-                    *mask |= 1u64 << j;
-                }
-            }
-            changed |= old != *mask;
+        for (&row, mask) in support.iter().zip(&mut self.dependencies) {
+            changed |= row & !*mask != 0;
+            *mask |= row;
         }
         if !changed {
             return;
@@ -145,19 +142,44 @@ impl SegmentFactors {
                 *row = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
             }
+            if size == 1 {
+                let r = rows[0];
+                let row = &matrix[r * n..(r + 1) * n];
+                let mut value = rhs[r];
+                let mut prior = done & self.dependencies[r];
+                while prior != 0 {
+                    let j = prior.trailing_zeros() as usize;
+                    value -= row[j] * result[j];
+                    prior &= prior - 1;
+                }
+                if row[r] == 0. || !row[r].is_finite() {
+                    return Err(rejected("Invalid scalar port equation"));
+                }
+                result[r] = value / row[r];
+                if !result[r].is_finite() {
+                    return Err(rejected("Non-finite scalar port correction"));
+                }
+                done |= self.groups[index];
+                continue;
+            }
             let mut block = std::mem::take(&mut self.block);
             block.resize(size * size, 0.);
             for (i, &r) in rows[..size].iter().enumerate() {
                 let row = &matrix[r * n..(r + 1) * n];
                 values[i] = rhs[r];
-                let mut prior = done;
+                let mut prior = done & self.dependencies[r];
                 while prior != 0 {
                     let j = prior.trailing_zeros() as usize;
                     values[i] -= row[j] * result[j];
                     prior &= prior - 1;
                 }
-                for (j, &col) in rows[..size].iter().enumerate() {
-                    block[i * size + j] = row[col];
+                let destination = &mut block[i * size..(i + 1) * size];
+                if rows[size - 1] - rows[0] + 1 == size {
+                    destination.copy_from_slice(&row[rows[0]..=rows[size - 1]]);
+                } else {
+                    for (v, &col) in destination.iter_mut().zip(&rows[..size]) {
+                        *v = row[col];
+                    }
                 }
             }
             let solved = self.segment::<N>(&mut block, &mut values[..size]);
@@ -310,6 +332,9 @@ impl PortSystem {
         for (i, &(row, scale)) in self.rows.iter().enumerate() {
             let mut value = rhs[row].map(|v| v / scale);
             for (&a, previous) in self.lu[i * n..i * n + i].iter().zip(output.iter()) {
+                if a == 0. {
+                    continue;
+                }
                 for lane in 0..8 {
                     value[lane] -= a * previous[lane];
                 }
@@ -322,6 +347,9 @@ impl PortSystem {
                 .iter()
                 .zip(&output[i + 1..])
             {
+                if a == 0. {
+                    continue;
+                }
                 for lane in 0..8 {
                     tail[lane] += a * x[lane];
                 }
@@ -335,6 +363,9 @@ impl PortSystem {
             let mut product = [0.; 8];
             let mut magnitude = [0.; 8];
             for (&a, x) in row.iter().zip(output.iter()) {
+                if a == 0. {
+                    continue;
+                }
                 for lane in 0..8 {
                     let term = a * x[lane];
                     product[lane] += term;

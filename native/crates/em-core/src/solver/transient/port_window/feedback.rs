@@ -1,5 +1,31 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum Characteristic {
+    Junction(JunctionCurve),
+    Regulator((f64, f64)),
+    Direct,
+}
+
+impl Characteristic {
+    pub(super) fn compile(element: &Element) -> Self {
+        match element {
+            Element::Regulator(model) => Self::Regulator(model.gain_bounds()),
+            Element::Rectifier(_) => JunctionCurve::compile(element)
+                .map(Self::Junction)
+                .unwrap_or(Self::Direct),
+            _ => Self::Direct,
+        }
+    }
+
+    fn junction(self, volts: f64) -> Option<(f64, f64)> {
+        match self {
+            Self::Junction(curve) => curve.evaluate(volts),
+            _ => None,
+        }
+    }
+}
+
 /// Affine portions of a power diode. Use the model at compilation to
 /// determine both anchors and incremental conductance. Detector and avalanche
 /// regions still use the device law directly.
@@ -50,13 +76,23 @@ impl JunctionCurve {
 
 impl Signal {
     fn value(&self, x: &[f64], q: &[f64]) -> f64 {
-        self.read(x)
-            + self
+        let mut mask = self.support;
+        let mut sum = 0.;
+        if (mask.count_ones() as usize) * 3 < q.len() {
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                sum += self.sensitivity[j] * q[j];
+                mask &= mask - 1;
+            }
+        } else {
+            sum = self
                 .sensitivity
                 .iter()
                 .zip(q)
                 .map(|(a, b)| a * b)
-                .sum::<f64>()
+                .sum::<f64>();
+        }
+        self.read(x) + sum
     }
 }
 
@@ -102,6 +138,7 @@ impl Response {
         let mut work = [[0.; DIM]; DIM];
         let jac = work.as_flattened_mut();
         let mut rhs = [0.; DIM];
+        let mut support = [0u64; DIM];
         let mut derivatives = [(0usize, 0., 0., 0.); DIM];
         let mut predicted = [None; DIM];
         let mut gains = [0.; DIM];
@@ -170,7 +207,12 @@ impl Response {
                 match *e {
                     Element::Regulator(model) => {
                         let detector = s.value(x, q);
-                        let (gain, derivative) = model.gain(detector);
+                        let (gain, derivative) = match p.characteristic {
+                            Characteristic::Regulator(bounds) => {
+                                model.gain_in_bands(detector, bounds)
+                            }
+                            _ => model.gain(detector),
+                        };
                         let out = b.value(x, q);
                         equation(k, v * gain, gain, 0., v * derivative);
                         equation(k + 1, -out * gain, 0., -gain, -out * derivative);
@@ -309,7 +351,7 @@ impl Response {
                         };
                         let (amps, g) = p
                             .characteristic
-                            .and_then(|curve| curve.evaluate(u))
+                            .junction(u)
                             .unwrap_or_else(|| e.junction_current(u).unwrap());
                         equation(k, amps + g * (v - u) - p.shunt * v, g - p.shunt, 0., 0.);
                         if u != v {
@@ -389,11 +431,16 @@ impl Response {
                 let row = &mut jac[r * n..(r + 1) * n];
                 if ds == 0. && (da == 0. || db == 0.) {
                     let (slope, signal) = if da == 0. { (db, b) } else { (da, a) };
+                    support[r] = signal.support;
                     for (v, &sensitivity) in row.iter_mut().zip(&signal.sensitivity) {
                         *v = -slope * sensitivity;
                     }
                     row[r] += 1.;
                 } else {
+                    // Include every possible dependency even when two slopes cancel.
+                    support[r] = if da != 0. { a.support } else { 0 }
+                        | if db != 0. { b.support } else { 0 }
+                        | if ds != 0. { s.support } else { 0 };
                     for (j, v) in row.iter_mut().enumerate() {
                         *v = f64::from(j == r)
                             - da * a.sensitivity[j]
@@ -410,9 +457,15 @@ impl Response {
                     for &j in &fixed[..known] {
                         value -= jac[row * n + j] * rhs[j];
                     }
+                    // Compact the support with the Jacobian. The fixed ports
+                    // can change at every Newton iteration.
+                    let mut mask = 0;
                     for (k, &j) in active[..count].iter().enumerate() {
-                        jac[i * count + k] = jac[row * n + j];
+                        let entry = jac[row * n + j];
+                        jac[i * count + k] = entry;
+                        mask |= u64::from(entry != 0.) << k;
                     }
+                    support[i] = mask;
                     rhs[row] = value;
                 }
                 for &j in &fixed[..known] {
@@ -426,7 +479,7 @@ impl Response {
                 let matrix = &mut jac[..count * count];
                 let values = &mut rhs[..count];
                 if let Some(cache) = factors {
-                    cache.correct::<DIM>(matrix, values, iteration >= 21)?;
+                    cache.correct::<DIM>(matrix, values, iteration >= 21, &support[..count])?;
                 } else {
                     crate::solver::linear::carrier_step::<DIM>(matrix, values, iteration >= 21)?;
                 }

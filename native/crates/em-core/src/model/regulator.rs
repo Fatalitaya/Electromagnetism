@@ -23,9 +23,8 @@ impl Regulator {
             Ok(())
         }
     }
-    pub(crate) fn gain(self, detector: f64) -> (f64, f64) {
-        let sensed = detector.max(1e-12);
-        let (lower, upper) = super::catalog::coefficients!(
+    pub(crate) fn gain_bounds(self) -> (f64, f64) {
+        super::catalog::coefficients!(
             [self.target, self.minimum, self.maximum],
             (
                 (self.target / self.maximum).powi(2),
@@ -33,7 +32,16 @@ impl Regulator {
             ),
             3,
             (f64, f64)
-        );
+        )
+    }
+
+    pub(crate) fn gain(self, detector: f64) -> (f64, f64) {
+        self.gain_in_bands(detector, self.gain_bounds())
+    }
+
+    // Detector state and both clamp thresholds are squared RMS volts.
+    pub(crate) fn gain_in_bands(self, detector: f64, (lower, upper): (f64, f64)) -> (f64, f64) {
+        let sensed = detector.max(1e-12);
         if sensed < lower {
             return (self.maximum, 0.0);
         }

@@ -47,7 +47,7 @@ struct Drive {
 
 #[derive(Clone)]
 struct Feedback {
-    characteristic: Option<feedback::JunctionCurve>,
+    characteristic: feedback::Characteristic,
     stage: usize,
     branch: usize,
     index: usize,
@@ -60,9 +60,24 @@ struct Feedback {
 struct Signal {
     nodes: [Option<usize>; 2],
     sensitivity: Vec<f64>,
+    // Only exact zeros can be omitted. Retiming can add couplings.
+    support: u64,
 }
 
 impl Signal {
+    fn index_columns(&mut self) {
+        self.support = self
+            .sensitivity
+            .iter()
+            .enumerate()
+            .fold(
+                0,
+                |mask, (j, &x)| {
+                    if x == 0. { mask } else { mask | (1u64 << j) }
+                },
+            );
+    }
+
     fn read(&self, x: &[f64]) -> f64 {
         self.nodes[0].map_or(0., |j| x[j]) - self.nodes[1].map_or(0., |j| x[j])
     }
@@ -336,6 +351,14 @@ impl TransientCircuit {
             && (reconciled || edited || start == 0. || readings.iter().any(|&(v, _)| v.abs() > 1e5))
         {
             (base_h / 2e-11).log2().ceil().clamp(0., LEVELS as f64) as usize
+        } else if !edited
+            && !reconciled
+            && self.solve_budget.accepted_steps > 0
+            && self.opening_pulses.is_empty()
+        {
+            // Start from the last accepted electrical state. Gate curvature,
+            // voltage excursions and relay crossings still bisect this step.
+            0
         } else if !relays.is_empty() {
             21
         } else if !self.layout.game_observations.magnetic_bridge {
@@ -558,6 +581,7 @@ impl TransientCircuit {
                         14
                     }
                 && (solution.is_err()
+                    || self.refine_relay(&old, &stages, &relays, h)
                     || self.port_needs_refinement(
                         plan,
                         &old,

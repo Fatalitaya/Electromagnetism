@@ -207,6 +207,49 @@ impl TransientCircuit {
             })
     }
 
+    // The relay can cross its switching level inside the collocation
+    // polynomial even when both stage endpoints are on the safe side. Bound
+    // curvature before bracketing so the subsequent interval inherits the
+    // correct coil current. A split never commits a predicted transition.
+    pub(super) fn refine_relay(
+        &self,
+        old: &[f64],
+        stages: &[f64],
+        relays: &[usize],
+        seconds: f64,
+    ) -> bool {
+        if relays.is_empty() || seconds < 1e-9 {
+            return false;
+        }
+        let n = self.layout.size;
+        relays.iter().any(|&i| {
+            let map = &self.layout.mappings[i];
+            let voltage = |x: &[f64]| map[0].map_or(0., |j| x[j]) - map[1].map_or(0., |j| x[j]);
+            let (a, b, c) = (voltage(old), voltage(stages), voltage(&stages[n..]));
+            let error = (3. * b - 2. * a - c).abs();
+            let relay = &self.branches[i].element;
+            let (lo, hi) = game::dense_bounds(a, b, c);
+            let closest = if lo <= 0. && hi >= 0. {
+                0.
+            } else {
+                lo.abs().min(hi.abs())
+            };
+            let farthest = lo.abs().max(hi.abs());
+            let margin = relay
+                .relay_margin(closest)
+                .unwrap()
+                .max(relay.relay_margin(farthest).unwrap());
+            if margin >= 0.
+                && [a, b, c]
+                    .iter()
+                    .all(|&v| relay.relay_margin(v).unwrap() < 0.)
+            {
+                return true;
+            }
+            error > 0.0001 + 0.00005 * farthest + 0.001 * (-margin).max(0.)
+        })
+    }
+
     pub(super) fn port_crossing(
         &self,
         stages: &[f64],
