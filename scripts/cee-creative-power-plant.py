@@ -229,8 +229,11 @@ var ceeWiringSamples, ceeLiftedWires;
     }
     var switchPos=pos(control[0],control[1],control[2]), red=block('minecraft:redstone_block');
     // Allow the remaining sources to be isolated after partial removal or damage.
+    var samplingOwner=scenario+'/'+origin.join('/');
+    if(windowFault && windowFault.samples && ceeWiringSamples && ceeWiringSamples.active &&
+            ceeWiringSamples.owner!==samplingOwner)throw new Error('Sampling still active at '+ceeWiringSamples.owner);
     function stopSampling(){
-        if(ceeWiringSamples && ceeWiringSamples.active){
+        if(ceeWiringSamples && ceeWiringSamples.active && ceeWiringSamples.owner===samplingOwner){
             Java.loadClass('net.neoforged.neoforge.common.NeoForge').EVENT_BUS.unregister(ceeWiringSamples.listener);
             ceeWiringSamples.active=false;
         }
@@ -467,7 +470,7 @@ var ceeWiringSamples, ceeLiftedWires;
     summary.blockers=String(data.ticker.electromagnetism$inspectInputs().blockers());
     if(!dc) summary.rpm=entity(byName.rotor).getSpeed();
     if(rectifier || dc){
-        var fixtureBranches={}, fixtureIds=[], windingModels={}, rectifierRatings={};
+        var fixtureBranches={}, fixtureIds=[], fixtureRecipients={}, windingModels={}, rectifierRatings={};
         var fixtureOwners={};
         if(windowFault && windowFault.samples){
             items.forEach(function(i){
@@ -477,7 +480,10 @@ var ceeWiringSamples, ceeLiftedWires;
             frame.branches().forEach(function(b){
                 var owner=fixtureOwners[String(b.positive().device())] || fixtureOwners[String(b.negative().device())];
                 if(owner){
-                    fixtureBranches[String(b.id())]=owner;
+                    var target=frame.recipients().branches().get(b.id()), wire=frame.recipients().wires().get(b.id());
+                    var recipient=target ? fixtureOwners[String(target)] : null;
+                    fixtureBranches[String(b.id())]=wire ? 'wire/'+String(b.id()) : recipient || owner;
+                    fixtureRecipients[String(b.id())]=wire ? String(wire) : String(target || b.positive().device());
                     fixtureIds.push(b.id());
                 }
                 if(owner && String(b.model())==='rated_rectifier'){
@@ -532,7 +538,8 @@ var ceeWiringSamples, ceeLiftedWires;
                     if(!fixtureBranches[String(event.branch())])return;
                     var frame=data.ticker.electromagnetism$captureInputs();
                     var present=frame.branches().stream().anyMatch(function(b){return b.id().equals(event.branch());});
-                    summary.events.push({session:owner,recipient:fixtureBranches[String(event.branch())],id:String(event.id()),branch:String(event.branch()),
+                    summary.events.push({session:owner,recipient:fixtureBranches[String(event.branch())],
+                        binding:fixtureRecipients[String(event.branch())],id:String(event.id()),branch:String(event.branch()),
                         time:event.time(),boundary:d.boundarySeconds(),outcome:String(d.outcome()),
                         storedJoules:event.storedJoules(),temperatureKelvin:event.temperatureKelvin(),
                         ratedWatts:rectifierRatings[String(event.branch())],
@@ -557,7 +564,7 @@ var ceeWiringSamples, ceeLiftedWires;
         };
         if(ceeWireFault && ceeWireFault.samples && ['sample-window','apply-wiring','restore-wiring','fault'].indexOf(action)>=0){
             stopSampling();
-            var state={active:true,rows:[],remaining:ceeWireFault.samples};
+            var state={owner:samplingOwner,active:true,rows:[],remaining:ceeWireFault.samples};
             var Consumer=Java.loadClass('java.util.function.Consumer');
             state.listener=new Consumer({accept:function(){
                 try {

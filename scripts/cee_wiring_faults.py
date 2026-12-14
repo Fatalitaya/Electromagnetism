@@ -39,6 +39,20 @@ DC = {
 }
 
 
+def blocked_positive_leg(r):
+    # Splitting the positive bus leaves only C feeding the load. At 256 rpm C can
+    # be the lowest phase for an entire 50 ms window. The return junction then
+    # clamps the load and the only current is highC's reverse leakage.
+    leg, load = r["highC"], r["load"]
+    off_siemens = 2e-8  # Rectifier::OFF_SIEMENS
+    return (all(r["txC"][field] <= min(r["txA"][field], r["txB"][field])
+                for field in ("meanV", "endV"))
+            and leg["meanV"] < 0 and leg["endV"] < 0
+            and math.isclose(leg["rmsA"], off_siemens * leg["rmsV"], rel_tol=.01, abs_tol=1e-12)
+            and math.isclose(load["rmsA"], leg["rmsA"], rel_tol=.01, abs_tol=1e-12)
+            and load["rmsV"] <= 1e-4 and load["watts"] > 0)
+
+
 def check_fault(name, r, baseline, fail):
     load = r["load"]
     near_open = 1e-4
@@ -56,7 +70,8 @@ def check_fault(name, r, baseline, fail):
             if load["rmsV"] > max(1.0, 0.05 * baseline["rmsV"]):
                 fail("DC link short retained load voltage")
         elif load["meanV"] <= 0 or load["watts"] <= 0:
-            fail("rectifier lost positive load output")
+            if name != "positive-bus-split" or not blocked_positive_leg(r):
+                fail("rectifier lost positive load output")
         if name in ("positive-bus-split", "negative-leg-open"):
             disconnected = ("highA", "highB") if name == "positive-bus-split" else ("lowA",)
             if any(r[leg]["rmsA"] > .01 for leg in disconnected):
@@ -177,6 +192,7 @@ def observe_window(run, fault, active, switch, ticks, min_tps, max_ms, name, dc,
     if delivered is None:
         delivered = set()
     damaged = set()
+    damage_observations = []
     switch_verified = None
     timings = []
     phase_samples = []
@@ -217,6 +233,11 @@ def observe_window(run, fault, active, switch, ticks, min_tps, max_ms, name, dc,
         for event in s["events"]:
             if event["outcome"] == "DELIVERED" and event["action"] == "DAMAGE" and not event["present"]:
                 damaged.add(event["recipient"])
+                # A correctly delivered device failure still prevents intact-fixture recovery.
+                # Preserve the actual event and wire losses even when the next edit fails.
+                damage_observations.append({"tick":tick, "event":event, "missingWires":s["missing"],
+                                            "activeFaultWires":s["addedFaultWires"]})
+                electrical("fixture damaged by protection: " + event["recipient"])
         def intact(wire):
             return all(endpoint.split(".")[0] not in damaged for endpoint in wire)
         def intact_wires(wires):
@@ -323,6 +344,8 @@ def observe_window(run, fault, active, switch, ticks, min_tps, max_ms, name, dc,
         fail("effective TPS below limit")
     average = {k:sum(v[k] for v in loads)/len(loads) for k in ("rmsV","meanV","watts")} if loads else None
     if active and name in ("positive-bus-split", "negative-leg-open") and baseline and average:
+        if average["meanV"] <= 0 or average["watts"] <= 0:
+            electrical("partial rectification lost positive mean load output")
         if average["meanV"] >= .99 * baseline["meanV"]:
             electrical("partial rectification did not reduce steady mean load voltage")
     if not active and baseline and average:
@@ -344,7 +367,7 @@ def observe_window(run, fault, active, switch, ticks, min_tps, max_ms, name, dc,
     return {"ticks":ticks,"sampledTicks":sampled,"samplingError":sampling_error,
             "switchTick":first,"firstTick":timings[0]["tick"] if sampled else None,"lastTick":last,"firstFailedTick":first_failed,
             "firstElectricalFailureTick":first_electrical_failure,"firstWiringFailureTick":first_wiring_failure,
-            "protectionEvents":events,"damagedDevices":sorted(damaged),"timings":timings,
+            "protectionEvents":events,"damagedDevices":sorted(damaged),"damageObservations":damage_observations,"timings":timings,
             "initialSwitchVerified":switch_verified,"wiringVerified":switch_verified and first_wiring_failure is None,
             "electricalPassed":first_electrical_failure is None and sampled == ticks,
             "firstAccepted":first_window,"lastReadings":last_readings,"steadyLoad":average,
