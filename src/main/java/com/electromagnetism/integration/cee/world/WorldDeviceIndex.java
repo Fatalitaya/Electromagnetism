@@ -4,7 +4,7 @@ import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.device.NativeDeviceCapture;
 import com.electromagnetism.integration.cee.train.NativeRunningRails;
 
-import com.electromagnetism.content.instruments.MicrophoneDevice;
+// import com.electromagnetism.content.instruments.MicrophoneDevice;
 import com.electromagnetism.content.lighting.factory.FactoryLightDevice;
 import com.electromagnetism.registry.ModDeviceTypes;
 import com.electromagnetism.simulation.SimulationProtocol;
@@ -24,7 +24,7 @@ import net.minecraft.world.level.ChunkPos;
 
 final class WorldDeviceIndex {
     private final Map<BlockPos,SimulatedDevice> byPosition = new LinkedHashMap<>();
-    private List<SimulatedDevice> registered, commands = List.of(), microphones = List.of(), exchanges = List.of();
+    private List<SimulatedDevice> registered, commands = List.of(), /*microphones = List.of(),*/ exchanges = List.of();
     private final Map<Long,Set<BlockPos>> byChunk = new HashMap<>();
     private final Map<BlockPos,SimulatedDevice> loadedByPosition = new LinkedHashMap<>();
     private List<SimulatedDevice> loaded = List.of(), collectors = List.of(), lights = List.of();
@@ -70,7 +70,7 @@ final class WorldDeviceIndex {
                 || d instanceof ElectricalPanelDevice
                 || d instanceof TemporaryDevice
                 || d instanceof MomentarySwitchDevice).toList();
-        microphones = registered.stream().filter(d -> d instanceof MicrophoneDevice).toList();
+        // microphones = registered.stream().filter(d -> d instanceof MicrophoneDevice).toList();
         exchanges = registered.stream().filter(d ->
                 d instanceof ElectricPumpDevice
                 || d instanceof ConverterDevice).toList();
@@ -112,7 +112,7 @@ final class WorldDeviceIndex {
     List<SimulatedDevice> railDevices() { return railDevices; }
     List<SimulatedDevice> collectors() { return collectors; }
     List<SimulatedDevice> commands() { return commands; }
-    List<SimulatedDevice> microphones() { return microphones; }
+    // List<SimulatedDevice> microphones() { return microphones; }
     List<SimulatedDevice> exchanges() { return exchanges; }
     Map<SimulationProtocol.DeviceId,Long> mechanicalNetworks(InfrastructureSavedData sd) {
         var networks=new HashMap<SimulationProtocol.DeviceId,Long>();

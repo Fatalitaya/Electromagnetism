@@ -41,9 +41,25 @@ def replay(binary, capture, env, timeout, windows):
     return max(times), update, math.fsum(balances)
 
 
+def plant_window(args, env):
+    result = subprocess.run([args.binary.resolve(), "--plant-window", "--sampled"],
+                            capture_output=True, timeout=args.timeout, env=env, check=True)
+    rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith(b"{")]
+    if (len(rows) < 2 or rows[-1]["outcome"] != "complete"
+            or any(r["outcome"] != "protection_event" or not r["event_ids"] for r in rows[:-1])
+            or not math.isclose(rows[-1]["end"], 560.15, rel_tol=0, abs_tol=1e-10)):
+        raise ValueError("plant did not complete protection acknowledgement and recovery")
+    total = rows[-1]["window_ms"]
+    before = rows[0]["elapsed_ms"]
+    after = sum(r["elapsed_ms"] for r in rows[1:])
+    if not all(math.isfinite(v) and v >= 0 for v in (before, after, total)) or total < before + after:
+        raise ValueError("invalid plant window timings")
+    return before, after, total
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: all captures)")
+    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: non-radio captures)")
     parser.add_argument("--reduced-bridge", action="store_true", help="enable loaded six-pulse bridge reduction")
     parser.add_argument("--binary", type=Path, default=ROOT / "native/target/release/examples" /
                         ("scale_benchmark.exe" if os.name == "nt" else "scale_benchmark"))
@@ -56,10 +72,12 @@ def main():
                              "M uses window budgets, N uses bridge and choke predictors, "
                              "O combines M and N with magnetic prediction, P adds wired AM to N")
     parser.add_argument("--trajectory-worker", action="store_true", help="allow one trajectory helper")
+    parser.add_argument("--plant-window", action="store_true",
+                        help="also time the sampled 560.1 s plant through acknowledgement and recovery (20 ms)")
     args = parser.parse_args()
     if not args.binary.is_file() or min(args.timeout, args.repeat, args.windows) <= 0:
         parser.error("Provide an existing release benchmark and positive timeout and repeat counts")
-    captures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick"))
+    captures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick") and not p.name.startswith("radio-"))
     if args.windows > 1 and any(capture.suffix != ".bin" for capture in captures):
         parser.error("--windows > 1 requires explicit snapshot captures")
     if args.experiment == "all":
@@ -103,8 +121,22 @@ def audit(args, captures, group):
                   + (f" windows={args.windows} net_residual_J=" + ",".join(f"{r:.6g}" for r in residuals)
                      if args.windows > 1 else ""), flush=True)
         totals[status] += 1
-    print(json.dumps(totals))
-    return int(not captures or totals["incomplete"] > 0 or totals["over"] > 0)
+    failed = not captures or totals["incomplete"] > 0 or totals["over"] > 0
+    print(json.dumps(totals), flush=True)
+    if args.plant_window:
+        windows = []
+        for repeat in range(1, args.repeat + 1):
+            try:
+                before, after, total = plant_window(args, env)
+                windows.append(total)
+                print(f"plant-window run={repeat} before_ms={before:.3f} after_ms={after:.3f} "
+                      f"including_ack_ms={total:.3f}", flush=True)
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
+                print(f"plant-window run={repeat} incomplete ({error})", flush=True)
+        status = "incomplete" if len(windows) < args.repeat else "over" if max(windows) > 20 else "within"
+        print(f"plant-window {status} limit=20ms max={max(windows, default=math.nan):.3f} ms", flush=True)
+        failed |= status != "within"
+    return int(failed)
 
 
 if __name__ == "__main__":

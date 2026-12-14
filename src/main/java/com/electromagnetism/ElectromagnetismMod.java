@@ -33,8 +33,8 @@ public class ElectromagnetismMod {
         REGISTRATE.registerEventListeners(modEventBus);
 
         modEventBus.addListener(com.electromagnetism.content.instruments.ScopeNetworking::register);
-        modEventBus.addListener(com.electromagnetism.content.instruments.AudioNetworking::register);
-        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent event)->com.electromagnetism.content.instruments.AudioNetworking.clear());
+        // modEventBus.addListener(com.electromagnetism.content.instruments.AudioNetworking::register);
+        // net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent event)->com.electromagnetism.content.instruments.AudioNetworking.clear());
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
                 com.electromagnetism.integration.cee.world.NativeDiagnosticsCommands::register);
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(

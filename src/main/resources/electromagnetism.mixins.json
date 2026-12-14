@@ -67,8 +67,6 @@
     "SynchroscopeBlockEntityAccessor"
   ],
   "client": [
-    "NativeSoundBufferMixin",
-    "NativeSoundCaptureMixin",
     "NativeTrainGaugeMixin",
     "EnergyMeterScreenMixin",
     "NativeClampMeterClientMixin",

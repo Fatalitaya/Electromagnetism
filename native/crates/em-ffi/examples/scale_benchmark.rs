@@ -1648,8 +1648,8 @@ fn benchmark() {
             "plant-reload-a.tick",
             "plant-reload-b.tick",
             "machines-sine-bridge-reload.tick",
-            "radio-am-dc-reload.tick",
-            "radio-am-50hz-reload.tick",
+            // "radio-am-dc-reload.tick",
+            // "radio-am-50hz-reload.tick",
         ] {
             println!(r#"{{"fixture":"{fixture}"}}"#);
             let path = fixtures.join(fixture);

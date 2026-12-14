@@ -1,0 +1,10 @@
+{
+  "native_receiver": {
+    "sounds": [
+      {
+        "name": "electromagnetism:alarm_bell",
+        "stream": true
+      }
+    ]
+  }
+}

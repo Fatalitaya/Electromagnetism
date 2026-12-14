@@ -203,7 +203,7 @@ def check(args, label, options, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: all checked-in .bin and .tick files)")
+    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: non-radio captures)")
     bridge_mode = parser.add_mutually_exclusive_group()
     bridge_mode.add_argument("--ringing-cycles", type=int, choices=(1, 2, 4, 8),
                              help="use the candidate macro solver on the loaded bridge tick")
@@ -264,7 +264,7 @@ def main():
     if args.plant_after_event and args.fixtures:
         parser.error("--plant-after-event selects its own plant snapshot")
     fixtures = [FIXTURES / "plant-560.1s.bin"] if args.plant_after_event else (
-        args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick")))
+        args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick") and not p.name.startswith("radio-")))
     if args.ringing_cycles is not None and any(p.name != "full-wave-loaded-baseline.tick" for p in fixtures):
         parser.error("--ringing-cycles requires the loaded bridge tick capture")
     if not fixtures:

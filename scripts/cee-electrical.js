@@ -582,6 +582,7 @@
             })});
     }
 
+/* Radio disabled.
     // Origin is the position of the broadcast antenna in the overworld. All offsets are in blocks.
     // connect on a later tick after setup. start selects the 50 Hz generator; input-normal selects the mic.
     // wired selects a direct RF cable; wireless selects antenna feeds. open/close switch the TX feed.
@@ -816,6 +817,7 @@
         return JSON.stringify(report);
     }
 
+*/
     var Pos = Java.loadClass('net.minecraft.core.BlockPos');
     var Registry = Java.loadClass('net.minecraft.core.registries.BuiltInRegistries');
     var Id = Java.loadClass('net.minecraft.resources.ResourceLocation');
@@ -832,7 +834,7 @@
     switch (ceeScene) {
         case 'devices': return devicesScene();
         case 'machines': return machinesScene();
-        case 'radio': return radioScene();
+        // case 'radio': return radioScene();
         default: throw new Error('Unknown scene: ' + ceeScene);
     }
 })();

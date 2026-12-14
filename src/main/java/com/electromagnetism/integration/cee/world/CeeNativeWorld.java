@@ -5,7 +5,7 @@ import com.electromagnetism.integration.cee.device.NativeAlternators;
 import com.electromagnetism.integration.cee.device.NativeConverterBoundary;
 import com.electromagnetism.integration.cee.device.NativePanels;
 import com.electromagnetism.integration.cee.device.NativePumpBoundary;
-import com.electromagnetism.integration.cee.device.NativeRadioLinks;
+// import com.electromagnetism.integration.cee.device.NativeRadioLinks;
 import com.electromagnetism.integration.cee.train.NativeTrains;
 
 import com.electromagnetism.simulation.*;
@@ -32,12 +32,12 @@ public final class CeeNativeWorld implements AutoCloseable {
     private final NativeWorldCommands commands=new NativeWorldCommands();
     private final NativePanels panels=new NativePanels();
     private final NativeAlternators alternators=new NativeAlternators();
-    private final NativeRadioLinks radioLinks=new NativeRadioLinks();
+    // private final NativeRadioLinks radioLinks=new NativeRadioLinks();
     private final NativeEnvironment environment=new NativeEnvironment();
     private final NativeTrains trains=new NativeTrains();
     public CeeNativeWorld(InfrastructureSavedData infrastructure){
         this.infrastructure=infrastructure;
-        inputs=new NativeWorldCapture(infrastructure,panels,alternators,radioLinks,environment,trains,()->infrastructure.level.getGameTime()*0.05,()->latest);
+        inputs=new NativeWorldCapture(infrastructure,panels,alternators,/*radioLinks,*/environment,trains,()->infrastructure.level.getGameTime()*0.05,()->latest);
         delivery=new NativeWorldDelivery(infrastructure,panels,alternators,environment,trains,inputs,deferredEffects,this::capture);
     }
     public boolean exchangeEnergy(UUID branch,double joules,double maximumJoules,boolean commit){
@@ -131,7 +131,7 @@ public final class CeeNativeWorld implements AutoCloseable {
         delivery.tickEvents.clear();
         var devices=inputs.synchronizeDevices();
         commands.tick(infrastructure.level,infrastructure.deviceSD,devices.commands());
-        com.electromagnetism.content.instruments.AudioNetworking.tick(infrastructure.level,devices.microphones());
+        // com.electromagnetism.content.instruments.AudioNetworking.tick(infrastructure.level,devices.microphones());
         initialize();if(coordinator==null || failure!=null || closed)return;
         deferredEffects.deliverLoaded(infrastructure,coordinator,quarantinedSessions,inputs);
         captureNanos=0;

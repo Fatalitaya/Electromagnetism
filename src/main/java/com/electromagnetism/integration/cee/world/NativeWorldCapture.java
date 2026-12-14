@@ -6,14 +6,14 @@ import com.electromagnetism.integration.cee.device.NativeCaptureContext;
 import com.electromagnetism.integration.cee.device.NativeDeviceCapture;
 import com.electromagnetism.integration.cee.device.NativePanels;
 import com.electromagnetism.integration.cee.device.NativeProtection;
-import com.electromagnetism.integration.cee.device.NativeRadioLinks;
+// import com.electromagnetism.integration.cee.device.NativeRadioLinks;
 import com.electromagnetism.integration.cee.device.UnloadedDeviceGeometry;
 import com.electromagnetism.integration.cee.train.NativeTrains;
 import com.electromagnetism.integration.cee.wire.CeeWireIdentity;
 import com.electromagnetism.integration.cee.wire.NativeConductors;
 
 import com.electromagnetism.simulation.*;
-import com.electromagnetism.content.instruments.AntennaDevice;
+// import com.electromagnetism.content.instruments.AntennaDevice;
 import com.george_vi.electroenergetics.content.railway_electrification.pantograph.PantographBlockEntity;
 import com.george_vi.electroenergetics.content.railway_electrification.pantograph.PantographDevice;
 import com.george_vi.electroenergetics.content.railway_electrification.third_rail.RailContactShoeBlockEntity;
@@ -55,16 +55,16 @@ final class NativeWorldCapture {
     private final InfrastructureSavedData infrastructure;
     private final NativePanels panels;
     private final NativeAlternators alternators;
-    private final NativeRadioLinks radioLinks;
+    // private final NativeRadioLinks radioLinks;
     private final NativeEnvironment environment;
     private final NativeTrains trains;
     private final java.util.function.DoubleSupplier targetTime;
     private final java.util.function.Supplier<SimulationCoordinator.Frame> previous;
-    NativeWorldCapture(InfrastructureSavedData infrastructure,NativePanels panels,NativeAlternators alternators,NativeRadioLinks radioLinks,NativeEnvironment environment,NativeTrains trains,java.util.function.DoubleSupplier targetTime,java.util.function.Supplier<SimulationCoordinator.Frame> previous) {
+    NativeWorldCapture(InfrastructureSavedData infrastructure,NativePanels panels,NativeAlternators alternators,/*NativeRadioLinks radioLinks,*/NativeEnvironment environment,NativeTrains trains,java.util.function.DoubleSupplier targetTime,java.util.function.Supplier<SimulationCoordinator.Frame> previous) {
         this.infrastructure=infrastructure;
         this.panels=panels;
         this.alternators=alternators;
-        this.radioLinks=radioLinks;
+        // this.radioLinks=radioLinks;
         this.environment=environment;
         this.trains=trains;
         this.targetTime=targetTime;
@@ -79,7 +79,7 @@ final class NativeWorldCapture {
         long tick;
         @jdk.jfr.Timespan long devices;
         @jdk.jfr.Timespan long alternators;
-        @jdk.jfr.Timespan long radio;
+        // @jdk.jfr.Timespan long radio;
         @jdk.jfr.Timespan long wires;
     }
 
@@ -181,7 +181,7 @@ final class NativeWorldCapture {
         for (var device : registeredDevices) watchedChunks.add(net.minecraft.world.level.ChunkPos.asLong(device.pos));
         var context=new NativeCaptureContext(infrastructure,panels,alternators,devicesByBranch,damageAssemblies,protectiveFuses,captureTime,descriptors,branches,waveforms,ports,identities);
         var deviceCapture=new NativeDeviceCapture(context);
-        var antennas = new ArrayList<AntennaDevice>();
+        // var antennas = new ArrayList<AntennaDevice>();
         var physicalOwners=worldDevices.owners();
         var sampledDevices=deviceIndex.appendFixed(worldDevices,context) ? worldDevices.sampled() : registeredDevices;
         for(SimulatedDevice device:sampledDevices) {
@@ -208,7 +208,7 @@ final class NativeWorldCapture {
             try {
                 if (RetainedDeviceCircuits.retains(device)) retainedCircuits.capture(context,device,id);
                 else deviceIndex.capture(deviceCapture,context,device,id);
-                if (device instanceof AntennaDevice antenna) antennas.add(antenna);
+                // if (device instanceof AntennaDevice antenna) antennas.add(antenna);
                 deviceFaults.remove(id);
             } catch(IllegalArgumentException | IllegalStateException invalid) {
                 // A paired winding can straddle a chunk boundary. Reuse its last validated
@@ -253,8 +253,8 @@ final class NativeWorldCapture {
         if(profile){long now=System.nanoTime();event.devices=now-phase;phase=now;}
         alternators.finishFields(loadedDevices,branches);
         if(profile){long now=System.nanoTime();event.alternators=now-phase;phase=now;}
-        radioLinks.capture(infrastructure,branches,antennas);
-        if(profile){long now=System.nanoTime();event.radio=now-phase;phase=now;}
+        // radioLinks.capture(infrastructure,branches,antennas);
+        // if(profile){long now=System.nanoTime();event.radio=now-phase;phase=now;}
         environment.prepareContacts(infrastructure);
         var stableTaps=environment.stableContactIds();
         stableTaps.putAll(trains.prepare(infrastructure));

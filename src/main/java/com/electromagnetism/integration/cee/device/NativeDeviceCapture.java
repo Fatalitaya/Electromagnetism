@@ -50,7 +50,8 @@ public final class NativeDeviceCapture {
     public NativeDeviceCapture(NativeCaptureContext context) {this.context=context;}
     // These adapters obtain all inputs from dimension-owned CEE records and configuration.
     public static boolean canRunDetached(SimulatedDevice device) {
-        return canCacheModel(device)
+        return NativeInstrumentAdapter.isDormantRadio(device)
+                || canCacheModel(device)
                 || device instanceof HVCapacitorDevice
                 || (device.getClass()==CutOffSwitchDevice.class)
                 || device instanceof NativeFuseHolder

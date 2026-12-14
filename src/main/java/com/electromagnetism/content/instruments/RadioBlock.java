@@ -58,9 +58,12 @@ public class RadioBlock extends SimpleElectricalDeviceBlock<RadioDevice> impleme
 
     @Override
     public BlockState getStateForPlacement(BlockPlaceContext ctx) {
+        /* Radio disabled.
         Direction face = ctx.getClickedFace();
         Direction facing = face.getAxis().isHorizontal() ? face : ctx.getHorizontalDirection().getOpposite();
         return defaultBlockState().setValue(HORIZONTAL_FACING, facing);
+        */
+        return null; // Keep existing blocks readable, but prevent new placements.
     }
 
     @Override
@@ -98,6 +101,7 @@ public class RadioBlock extends SimpleElectricalDeviceBlock<RadioDevice> impleme
     @Override
     protected net.minecraft.world.InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos,
             net.minecraft.world.entity.player.Player player, net.minecraft.world.phys.BlockHitResult hit) {
+        /* Radio disabled.
         // Let a spool in either hand finish wiring before handling a click as a panel request.
         if (!player.getMainHandItem().isEmpty() || !player.getOffhandItem().isEmpty())
             return net.minecraft.world.InteractionResult.PASS;
@@ -116,6 +120,8 @@ public class RadioBlock extends SimpleElectricalDeviceBlock<RadioDevice> impleme
         if (level.isClientSide && level.getBlockEntity(pos) instanceof InstrumentBlockEntity instrument)
             com.electromagnetism.platform.ClientHooks.openOscilloscope.accept(instrument);
         return net.minecraft.world.InteractionResult.sidedSuccess(level.isClientSide);
+        */
+        return net.minecraft.world.InteractionResult.PASS;
     }
 
     @Override

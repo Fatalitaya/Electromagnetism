@@ -356,7 +356,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         trains.apply(infrastructure,mechanicalReadings,observations.accepted());
         for(var waveform:observations.waveforms()) {
             for(var device:devicesByBranch.values()) {
-                if((device instanceof com.electromagnetism.content.instruments.OscilloscopeDevice || device instanceof com.electromagnetism.content.instruments.SignalGeneratorDevice || device instanceof com.electromagnetism.content.instruments.RadioDevice)
+                if((device instanceof com.electromagnetism.content.instruments.OscilloscopeDevice || device instanceof com.electromagnetism.content.instruments.SignalGeneratorDevice /*|| device instanceof com.electromagnetism.content.instruments.RadioDevice*/)
                         && ((CeeDeviceIdentity)device).electromagnetism$nativeIdentity().equals(waveform.positive().device())
                         && infrastructure.level.getBlockEntity(device.pos) instanceof CeeWaveformConsumer consumer) {
                     consumer.electromagnetism$publishWaveform(waveform);break;
