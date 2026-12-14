@@ -143,6 +143,10 @@ enum TrialPurpose {
 struct TrialCursor {
     carrier_declined: bool,
     port_declined: bool,
+    // A shortened prefix needs one accepted detailed step across the
+    // suspected edge. A failed solve instead disables ports for this window.
+    port_edge: Option<f64>,
+    port_resumes: u8,
     ringing_fallback_until: Option<f64>,
     window_end: Option<f64>,
     errors: crate::solver::progress::ErrorHistory,
@@ -186,7 +190,11 @@ impl TrialCursor {
                 purpose,
                 Box::pin(async move {
                     let result = match accuracy {
-                        _ if use_ports => trial.port_window(end).await,
+                        Some(accuracy) if use_ports => {
+                            trial
+                                .region_window(end, accuracy, &mut policy, &mut unit_policies)
+                                .await
+                        }
                         Some(accuracy) if purpose == TrialPurpose::Ringing => {
                             trial.ringing_macro(end, accuracy).await
                         }
@@ -1449,9 +1457,8 @@ impl CircuitSession {
                 break;
             }
             if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
-                if cursor.port_declined || !advancing.port_window_ready() {
-                    advancing.prepare_cycle_history();
-                }
+                let ports = !cursor.port_declined && advancing.port_window_ready();
+                advancing.prepare_cycle_history(ports);
             }
             let exact_interval = !cursor.policy.backward_euler()
                 && allow_exact_interval
@@ -1463,6 +1470,7 @@ impl CircuitSession {
                         && self.accuracy.is_some_and(Accuracy::gameplay)
                         && ((!cursor.port_declined && advancing.port_window_ready())
                             || advancing.electrically_idle()
+                            || advancing.dc_equilibrium()
                             || advancing.multirate_ready()
                             || advancing.cycle_ready())
                     || world_tick
@@ -1632,6 +1640,7 @@ impl CircuitSession {
                     && !cursor.port_declined
                     && advancing.port_window_ready()
                     && let Poll::Ready(Err(err)) = &trial
+                    && err.retryable()
                 {
                     if crate::solver::experiment::options().diagnostics {
                         eprintln!("port window fallback: {}", err.diagnostic().reason);
@@ -1717,6 +1726,9 @@ impl CircuitSession {
                         && accuracy.gameplay()
                     {
                         cursor.port_declined = true;
+                        if cursor.port_resumes < 2 {
+                            cursor.port_edge = Some(trial.end.time_seconds);
+                        }
                         allow_exact_interval = false;
                         end = trial.end.time_seconds;
                     }
@@ -2034,10 +2046,7 @@ impl CircuitSession {
                 break;
             }
             let mut candidate = candidate.expect("uninterrupted candidate");
-            if world_tick
-                && self.accuracy.is_some_and(Accuracy::gameplay)
-                && (cursor.port_declined || !advancing.port_window_ready())
-            {
+            if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
                 advancing.record_cycle_step(&candidate);
             }
             if let Err(error) = candidate
@@ -2055,6 +2064,16 @@ impl CircuitSession {
             crate::solver::replay_profile::accepted(
                 candidate.time_seconds - advancing.accepted().time_seconds,
             );
+            if cursor
+                .port_edge
+                .is_some_and(|edge| candidate.time_seconds > edge)
+                && self.localization.is_none()
+                && !cursor.policy.backward_euler()
+            {
+                cursor.port_edge = None;
+                cursor.port_resumes += 1;
+                cursor.port_declined = false;
+            }
             advancing.commit_owned_candidate(candidate);
             crate::solver::transient::choke_mode::accepted(&advancing);
             crate::solver::transient::ringing::accepted(&advancing);

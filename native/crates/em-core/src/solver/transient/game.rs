@@ -16,6 +16,7 @@ pub(super) enum SolvePath {
 pub(crate) struct SolveBudget {
     pub(crate) accepted_steps: u32,
     pub(super) boundary_until: f64,
+    pub(super) update_at: Option<f64>,
     pub(super) path: SolvePath,
 }
 
@@ -25,6 +26,7 @@ impl TransientCircuit {
     pub(crate) fn plan_window(&mut self, update: bool, end: f64, suggested: f64) {
         // A 1 GΩ probe can carry a picosecond transient when the topology
         // changes at nonzero flux. Resolve the peak before coarsening.
+        self.solve_budget.update_at = update.then_some(self.accepted.time_seconds);
         self.solve_budget.boundary_until = if update
             && self.layout.game_observations.magnetic_bridge
             && !self

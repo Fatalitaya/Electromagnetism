@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("EM_PASSIVE_COMPILER").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("EM_PASSIVE_COMPILER").is_none_or(|v| v != "0"))
 }
 
 pub(crate) fn linear_dynamic_enabled() -> bool {

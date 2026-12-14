@@ -1465,6 +1465,102 @@ impl PortPredictor {
 }
 
 impl PreparedMatrix {
+    /// Apply the same equilibrated elimination to a panel of unit loads.
+    /// Factorization and all backward-error checks remain shared with solve().
+    pub(super) async fn unit_columns(
+        &self,
+        rows: &[usize],
+        symbolic: &Symbolic,
+    ) -> Result<Vec<Vec<f64>>, super::SolveError> {
+        const LANES: usize = 8;
+        let n = self.matrix.rows.len();
+        let mut columns = Vec::with_capacity(rows.len());
+        let mut rhs = vec![0.; n];
+        let mut panel = vec![[0.; LANES]; n];
+        let mut norm = vec![0.; n];
+        let mut solution = vec![0.; n];
+        for chunk in rows.chunks(LANES) {
+            super::cooperative::checkpoint().await;
+            let Some(factors) = self.factors.get().filter(|_| self.reduction.is_none()) else {
+                for &row in chunk {
+                    rhs[row] = 1.;
+                    columns.push(self.solve(&rhs, symbolic).await?);
+                    rhs[row] = 0.;
+                }
+                continue;
+            };
+            let timer = super::progress::timer();
+            panel.fill([0.; LANES]);
+            for (lane, &row) in chunk.iter().enumerate() {
+                let r = symbolic.inverse[row];
+                panel[r][lane] = factors.elimination.scales[r].divide(1.);
+            }
+            for (i, operation) in factors.elimination.operations.iter().enumerate() {
+                if i % 512 == 0 {
+                    super::cooperative::checkpoint().await;
+                }
+                match *operation {
+                    RowOperation::Swap(a, b) => panel.swap(a, b),
+                    RowOperation::Subtract { row, pivot, factor } => {
+                        let from = panel[pivot];
+                        for (v, x) in panel[row].iter_mut().zip(from) {
+                            *v -= factor * x;
+                        }
+                    }
+                }
+            }
+            for block in &symbolic.blocks {
+                for &row in block.iter().rev() {
+                    let (diagonal, tail) = factors.upper.rows[row].upper(row);
+                    let mut sum = [0.; LANES];
+                    for &(j, coefficient) in tail {
+                        for (v, x) in sum.iter_mut().zip(panel[j]) {
+                            *v += coefficient * x;
+                        }
+                    }
+                    for (v, total) in panel[row].iter_mut().zip(sum) {
+                        *v = (*v - total) / diagonal;
+                    }
+                }
+            }
+            for (lane, &target) in chunk.iter().enumerate() {
+                super::progress::linear_solve();
+                for block in &symbolic.blocks {
+                    let mut maximum = 0_f64;
+                    for &row in block {
+                        let x = panel[row][lane];
+                        solution[row] = x;
+                        maximum = maximum.max(x.abs());
+                    }
+                    for &row in block {
+                        norm[row] = maximum;
+                    }
+                }
+                let pivot = symbolic.inverse[target];
+                rhs[pivot] = 1.;
+                let valid = self
+                    .matrix
+                    .check_solution(&solution, &norm, &rhs)
+                    .await
+                    .is_ok();
+                rhs[pivot] = 0.;
+                if valid {
+                    let mut column = vec![0.; n];
+                    for (j, &r) in symbolic.order.iter().enumerate() {
+                        column[r] = solution[j];
+                    }
+                    columns.push(column);
+                } else {
+                    rhs[target] = 1.;
+                    columns.push(self.solve(&rhs, symbolic).await?);
+                    rhs[target] = 0.;
+                }
+            }
+            super::progress::substituted(timer, true);
+        }
+        Ok(columns)
+    }
+
     pub(super) async fn new(
         matrix: Matrix,
         symbolic: &Symbolic,

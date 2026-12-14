@@ -413,10 +413,10 @@ impl TransientCircuit {
         };
         let horizon = (carrier / (8.0 * bandwidth)).floor().clamp(1.0, 8.0) as usize;
         let forecasts = forecast_weights(&weights, horizon);
-        let bands = stats::options()
-            .wired_envelope
-            .then(|| Sidebands::compile(carrier, modulation, horizon))
-            .flatten();
+        // Carrier and modulator source rows have a linear complex envelope.
+        // Detector rows retain all three sidebands. Every reconstructed
+        // pair of stages must still pass the original circuit residual.
+        let bands = Sidebands::compile(carrier, modulation, horizon);
         let mut carrier_rows = vec![false; self.layout.size];
         if bands.is_some() {
             for (i, branch) in self.branches.iter().enumerate() {
@@ -441,12 +441,13 @@ impl TransientCircuit {
         let mut forecast_verified = false;
         let mut thermal_stages = Vec::new();
         let wired = self.trying_wired_carrier();
+        let bounded_prediction = wired || self.port_window_ready();
         while self.accepted.time_seconds < end {
             checkpoint().await;
             let t = self.accepted.time_seconds;
             // A corrected cycle can invalidate the history. If we cannot
             // lock within two extra cycles, do not warm up for an entire tick.
-            if wired
+            if bounded_prediction
                 && !forecast_verified
                 && (index >= slots * (weights.len() + 2)
                     || (index >= slots
@@ -577,7 +578,7 @@ impl TransientCircuit {
             if reconstructed.is_none() && forecast {
                 stats::count(&stats::RF_RETRIES);
                 consecutive_misses += 1;
-                if consecutive_misses >= 3 && wired {
+                if consecutive_misses >= 3 && bounded_prediction {
                     return Err(SolveError::Subdivide(rejected(
                         "Carrier forecast did not stabilize",
                     )));

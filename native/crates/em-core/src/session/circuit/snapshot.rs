@@ -449,6 +449,11 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
             // R·atol_i to the resistive voltage equation.
             let absolute = match (&element, row) {
                 (Element::Resistor { ohms }, 2) => absolute + ohms * 1e-12,
+                // Open contacts can exceed a teraohm. Allow one femtoamp
+                // of substitution error, still checking KCL independently.
+                (Element::Relay { .. }, 4) => {
+                    absolute + e.residual_jacobian[4 * dimension + 4].abs() * 1e-15
+                }
                 (Element::ThermalResistor(_), 2) => {
                     absolute + e.residual_jacobian[row * dimension + 2].abs() * 1e-12
                 }
@@ -734,6 +739,7 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
         linear_plan: Default::default(),
         newton_plan: Default::default(),
         plans: Default::default(),
+        prior_units: None,
         branches: std::sync::Arc::new(branches),
         layout,
         accepted,

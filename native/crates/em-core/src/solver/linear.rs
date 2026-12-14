@@ -39,6 +39,190 @@ pub(super) fn carrier_step<const N: usize>(
     Ok(())
 }
 
+/// Window-local cache for fixed conduction segments. Exact coefficient
+/// equality covers step size, topology, active rows and thermal feedback.
+/// RHS and solution are always reconstructed from the current trial.
+#[derive(Default)]
+pub(super) struct SegmentFactors {
+    entries: Vec<PortSystem>,
+    replace: usize,
+    pub(super) hits: usize,
+    pub(super) split_solves: usize,
+    dependencies: Vec<u64>,
+    groups: Vec<u64>,
+    block: Vec<f64>,
+}
+
+impl SegmentFactors {
+    pub(super) fn correct<const N: usize>(
+        &mut self,
+        matrix: &mut [f64],
+        rhs: &mut [f64],
+        balanced: bool,
+    ) -> Result<(), Diagnostic> {
+        let n = rhs.len();
+        if balanced || n < 3 || n > 63 {
+            return carrier_step::<N>(matrix, rhs, balanced);
+        }
+        if n >= 8 {
+            self.partition(matrix, n);
+            if self.groups.len() > 1 {
+                // Keep the original RHS until every block has succeeded.
+                // A poorly conditioned block can still use the coupled solve.
+                let mut result = [0.; N];
+                if self.forward::<N>(matrix, rhs, &mut result).is_ok() {
+                    rhs.copy_from_slice(&result[..n]);
+                    self.split_solves += 1;
+                    return Ok(());
+                }
+                return carrier_step::<N>(matrix, rhs, true);
+            }
+        }
+        self.segment::<N>(matrix, rhs)
+    }
+
+    // Row i consumes the port corrections in its nonzero columns. Include
+    // every coupling, even a weak one. Retaining old edges can merge extra
+    // groups but cannot drop new feedback when a diode switches.
+    fn partition(&mut self, matrix: &[f64], n: usize) {
+        let mut changed = self.dependencies.len() != n;
+        if changed {
+            self.dependencies = (0..n).map(|i| 1u64 << i).collect();
+        } else if self.groups.len() == 1 {
+            return;
+        }
+        for (row, mask) in matrix.chunks_exact(n).zip(&mut self.dependencies) {
+            let old = *mask;
+            for (j, &value) in row.iter().enumerate() {
+                if value != 0. {
+                    *mask |= 1u64 << j;
+                }
+            }
+            changed |= old != *mask;
+        }
+        if !changed {
+            return;
+        }
+        let reach = &mut self.dependencies;
+        for k in 0..n {
+            let through = reach[k];
+            for row in reach.iter_mut() {
+                if *row & (1u64 << k) != 0 {
+                    *row |= through;
+                }
+            }
+        }
+        self.groups.clear();
+        let mut pending = (1u64 << n) - 1;
+        while pending != 0 {
+            // A minimal reachable set is a sink SCC in the dependency graph.
+            let group = reach
+                .iter()
+                .map(|row| *row & pending)
+                .filter(|&mask| mask != 0)
+                .min_by_key(|mask| mask.count_ones())
+                .unwrap();
+            self.groups.push(group);
+            pending &= !group;
+        }
+    }
+
+    fn forward<const N: usize>(
+        &mut self,
+        matrix: &[f64],
+        rhs: &[f64],
+        result: &mut [f64; N],
+    ) -> Result<(), Diagnostic> {
+        let n = rhs.len();
+        let mut rows = [0usize; N];
+        let mut values = [0.; N];
+        let mut done = 0u64;
+        for index in 0..self.groups.len() {
+            let mut mask = self.groups[index];
+            let size = mask.count_ones() as usize;
+            for row in &mut rows[..size] {
+                *row = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+            }
+            let mut block = std::mem::take(&mut self.block);
+            block.resize(size * size, 0.);
+            for (i, &r) in rows[..size].iter().enumerate() {
+                let row = &matrix[r * n..(r + 1) * n];
+                values[i] = rhs[r];
+                let mut prior = done;
+                while prior != 0 {
+                    let j = prior.trailing_zeros() as usize;
+                    values[i] -= row[j] * result[j];
+                    prior &= prior - 1;
+                }
+                for (j, &col) in rows[..size].iter().enumerate() {
+                    block[i * size + j] = row[col];
+                }
+            }
+            let solved = self.segment::<N>(&mut block, &mut values[..size]);
+            self.block = block;
+            solved?;
+            for (i, &r) in rows[..size].iter().enumerate() {
+                result[r] = values[i];
+            }
+            done |= self.groups[index];
+        }
+        Ok(())
+    }
+
+    fn segment<const N: usize>(
+        &mut self,
+        matrix: &mut [f64],
+        rhs: &mut [f64],
+    ) -> Result<(), Diagnostic> {
+        let n = rhs.len();
+        if n < 3 {
+            return carrier_step::<N>(matrix, rhs, false);
+        }
+        let key = self
+            .entries
+            .iter()
+            .position(|e| e.matrix.as_slice() == &*matrix);
+        if let Some(index) = key {
+            let entry = &self.entries[index];
+            let mut b = [0.; N];
+            for (i, &(row, scale)) in entry.rows.iter().enumerate() {
+                let mut v = rhs[row] / scale;
+                for (j, &prior) in b[..i].iter().enumerate() {
+                    v -= entry.lu[i * n + j] * prior;
+                }
+                b[i] = v;
+            }
+            rhs.copy_from_slice(&b[..n]);
+            back_substitute(&entry.lu, rhs, true);
+            self.hits += 1;
+        } else {
+            let mut entry = if self.entries.len() == 8 {
+                self.entries.swap_remove(self.replace)
+            } else {
+                PortSystem::new(n)
+            };
+            entry.matrix.resize(n * n, 0.);
+            entry.lu.resize(n * n, 0.);
+            entry.rows.resize(n, (0, 0.));
+            entry.matrix.copy_from_slice(matrix);
+            entry.lu.copy_from_slice(matrix);
+            factor(&mut entry.lu, &mut entry.rows, rhs, true)?;
+            back_substitute(&entry.lu, rhs, true);
+            self.entries.push(entry);
+            if self.entries.len() == 8 {
+                self.replace = (self.replace + 1) % 8;
+            }
+        }
+        super::progress::linear_solve();
+        super::progress::reduced_dimension(n);
+        if rhs.iter().any(|x| !x.is_finite()) {
+            return Err(rejected("Non-finite segment correction"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn solve_ports(matrix: &[f64], rhs: &[f64]) -> Result<Vec<f64>, Diagnostic> {
     super::progress::linear_solve();
     super::progress::reduced_dimension(rhs.len());

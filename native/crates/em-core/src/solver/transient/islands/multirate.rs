@@ -5,7 +5,15 @@ use crate::solver::transient::{GameStepPolicy, reduced_step};
 impl TransientCircuit {
     pub(crate) fn multirate_ready(&self) -> bool {
         self.plans.get().is_some_and(|p| {
-            !p.joint_trajectory && p.islands.len() > 1 && !p.islands.iter().all(|i| i.rc.is_some())
+            p.independent_game_units
+                && p.islands.len() > 1
+                && !p.islands.iter().all(|i| i.rc.is_some())
+                && self.accepted.sampler.channels.iter().all(|probe| {
+                    p.islands.iter().any(|i| {
+                        i.layout.rows.contains_key(&probe.channel.positive)
+                            && i.layout.rows.contains_key(&probe.channel.negative)
+                    })
+                })
         })
     }
 
@@ -32,8 +40,31 @@ impl TransientCircuit {
                 return Ok(self.accepted);
             }
         }
+        // Unit seeds have local ledgers. Only a complete candidate or a
+        // verified crossing may truncate the shared domain clock.
+        if prefix.is_empty() && !policy.backward_euler() && self.port_window_ready() {
+            let seed = self.trial_seed(None);
+            let mut local_policy = *policy;
+            match seed
+                .local_region_window(end, accuracy, &mut local_policy)
+                .await
+            {
+                Ok(t)
+                    if t.error <= 1. && t.end.time_seconds == end && t.intermediate.is_empty() =>
+                {
+                    let mut point = t.end;
+                    point
+                        .measurements
+                        .prepend_window(&self.accepted.measurements)?;
+                    *policy = local_policy;
+                    return Ok(point);
+                }
+                Err(e) if !e.retryable() => return Err(e),
+                _ => {}
+            }
+        }
         let mut suggested = end - self.accepted.time_seconds;
-        if !self.constant_electrical()
+        if !self.dc_equilibrium()
             && !self.sampled_broadcast()
             && self.envelope_frequency().is_none()
         {
@@ -44,7 +75,7 @@ impl TransientCircuit {
             let start = self.accepted.time_seconds;
             let seed = self.trial_seed(None);
             let envelope = seed.envelope_frequency().filter(|hz| suggested * hz >= 4.0);
-            let analytic = seed.constant_electrical();
+            let analytic = seed.dc_equilibrium() || seed.electrically_idle();
             let sampled_radio = seed.sampled_broadcast();
             let limit = if analytic || sampled_radio || envelope.is_some() {
                 suggested
@@ -163,6 +194,8 @@ impl TransientCircuit {
         let mut prefixes = vec![std::collections::VecDeque::new(); plans.islands.len()];
         loop {
             let mut result = self.accepted.clone();
+            // Domain-wide carrier history cannot be indexed by a local layout.
+            result.envelope = None;
             result.energy.stored_joules = 0.0;
             std::sync::Arc::make_mut(&mut result.operating_point).power_balance_watts = 0.0;
             let mut boundary = end;
@@ -183,11 +216,16 @@ impl TransientCircuit {
                 }
                 let mut unit = Self::island_seed(island, &self.accepted);
                 unit.game_interval = true;
+                unit.solve_budget.boundary_until = self.solve_budget.boundary_until;
+                unit.solve_budget.update_at = self.solve_budget.update_at;
                 unit.accepted.sampler = self.accepted.sampler.candidate();
                 unit.accepted
                     .sampler
                     .channels
                     .retain(|c| island.layout.rows.contains_key(&c.channel.positive));
+                let started = crate::solver::experiment::options()
+                    .diagnostics
+                    .then(std::time::Instant::now);
                 let state = if let Some(rc) = &island.rc {
                     let curves = unit
                         .accepted
@@ -228,6 +266,15 @@ impl TransientCircuit {
                     unit.advance_unit(end, accuracy, prefix, plans.protected > 0, policy)
                         .await?
                 };
+                if let Some(started) = started {
+                    eprintln!(
+                        "region unit branches={} unknowns={} wall_us={} boundary_s={}",
+                        island.indices.len(),
+                        island.layout.size,
+                        started.elapsed().as_micros(),
+                        state.time_seconds
+                    );
+                }
                 if state.time_seconds < end {
                     boundary = state.time_seconds;
                     break;

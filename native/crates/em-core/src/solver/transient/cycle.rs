@@ -24,6 +24,7 @@ pub(super) struct History {
 #[derive(Clone)]
 struct Recording {
     origin: f64,
+    tick_bins: bool,
     bins: usize,
     step: f64,
     index: u64,
@@ -50,6 +51,7 @@ struct Moments {
     returned: f64,
     dissipated: f64,
     torque: f64,
+    periodicity: crate::observation::periodicity::Periodicity,
     junction_regions: u8,
     last_region: u8,
     transitions: u32,
@@ -76,6 +78,7 @@ impl Moments {
     }
 
     fn append(&mut self, m: &BranchMoments) {
+        self.periodicity = m.periodicity;
         self.volts += m.voltage_seconds;
         self.amps += m.current_seconds;
         self.square_volts += m.voltage_squared_seconds;
@@ -229,7 +232,7 @@ impl TransientCircuit {
 
     /// Begin recording at an accepted physical boundary. The caller clips the
     /// first transient trial to the first phase bin, including after a restart.
-    pub(crate) fn prepare_cycle_history(&mut self) {
+    pub(crate) fn prepare_cycle_history(&mut self, ports: bool) {
         let history = &mut self.qualification.bridge;
         // A tick boundary can split a phase bin. Its leading transient
         // fragment must use the same carry as the complete bins that follow.
@@ -250,7 +253,8 @@ impl TransientCircuit {
                     Element::Rectifier(_) => junction = true,
                     Element::Diode { .. } if extended_junctions_enabled() => junction = true,
                     Element::SineVoltageSource { .. }
-                        if !self.layout.game_observations.sine_rectifier
+                        if !ports
+                            && !self.layout.game_observations.sine_rectifier
                             && !extended_junctions_enabled() =>
                     {
                         return;
@@ -278,20 +282,37 @@ impl TransientCircuit {
             if !junction || self.layout.size > 512 {
                 return;
             }
-            let bins = if self.layout.game_observations.sine_rectifier {
+            // With a port integrator the accepted prefix already contains
+            // sub-cycle quadrature. Record its moments on the delivery grid.
+            // Limit memory to 128 ticks; never round an incommensurate clock.
+            let period = (1..=128usize).find(|&k| {
+                let turns = k as f64 * 0.05 * hz;
+                turns.round() >= 1. && (turns - turns.round()).abs() <= 1e-11
+            });
+            if ports && period.is_none() {
+                return;
+            }
+            let bins = if ports {
+                period.unwrap()
+            } else if self.layout.game_observations.sine_rectifier {
                 64
             } else if super::radau::is_open_bridge(&self.branches) {
                 OPEN_BRIDGE_BINS
             } else {
                 BINS
             };
-            let step = 1.0 / (hz * bins as f64);
+            let step = if ports {
+                0.05
+            } else {
+                1.0 / (hz * bins as f64)
+            };
             let origin = self.accepted.time_seconds;
             if !step.is_finite() || origin + step <= origin {
                 return;
             }
             history.recording = Some(Recording {
                 origin,
+                tick_bins: ports,
                 bins,
                 step,
                 index: 0,
@@ -325,7 +346,7 @@ impl TransientCircuit {
         }
         // Store only the damping measured by the accepted integrator.
         // Never infer dissipation from a balance error during replay.
-        if self.layout.game_observations.sine_rectifier {
+        if r.tick_bins || self.layout.game_observations.sine_rectifier {
             r.pending_damping_joules += next.energy.numerical_damping_joules
                 - self.accepted.energy.numerical_damping_joules;
         }
@@ -463,7 +484,7 @@ impl TransientCircuit {
                     }
                 })
         };
-        r.verify_prefix = r.consecutive >= 3 || closes_period();
+        r.verify_prefix = r.consecutive >= 3 || (!r.tick_bins && closes_period());
         r.previous = std::mem::take(&mut r.current);
         r.qualified_residual = next.energy.balance_residual_joules();
     }
@@ -531,11 +552,23 @@ impl TransientCircuit {
                 m.current_squared_seconds += sum.square_amps * weight;
                 m.peak_voltage = m.peak_voltage.max(sum.peak_volts);
                 m.peak_current = m.peak_current.max(sum.peak_amps);
-                m.periodicity.integrate(voltage(0.0), voltage(1.0), h)?;
+                if r.tick_bins && sum.periodicity.reading(h).is_some() {
+                    // Retain qualified intra-tick zero crossings at this phase.
+                    m.periodicity = sum.periodicity;
+                } else {
+                    m.periodicity.integrate(voltage(0.0), voltage(1.0), h)?;
+                }
                 m.torque_seconds += sum.torque * weight;
                 let (abs, ret) = (sum.absorbed * weight, sum.returned * weight);
                 let mut loss = sum.dissipated * weight;
                 if let Some((model, row)) = branch.element.thermal_node() {
+                    if branch
+                        .element
+                        .surge_margin(sum.peak_volts, sum.peak_amps)
+                        .is_some_and(|margin| margin >= -0.05)
+                    {
+                        return Err(fallback());
+                    }
                     let theta = temperatures[i];
                     let capacity = model.heat_capacity_joules_per_kelvin;
                     let cooling = model.conductance_watts_per_kelvin;
@@ -562,6 +595,7 @@ impl TransientCircuit {
                         || temperatures[i] < 0.0
                         || !drift.is_finite()
                         || model.coefficient_per_kelvin * drift > 0.002
+                        || (r.tick_bins && (temperatures[i] - reference[1]).abs() > 0.1)
                     {
                         return Err(fallback());
                     }

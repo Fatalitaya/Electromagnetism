@@ -12,6 +12,28 @@ use crate::solver::{
 use std::sync::{Arc, Mutex};
 
 const MAX: usize = 52;
+// Symplectic two-stage rule A = [[1/4, 1/4-d], [1/4+d, 1/4]].
+// Match its rotation (1-d^2 z^2+i z/2)/(1-d^2 z^2-i z/2) to exp(i z).
+// This avoids shifting the resonant peak of an external tuned detector.
+fn carrier_node(radians: f64) -> f64 {
+    if radians.abs() < 1e-3 || radians.abs() >= 2. {
+        return (1_f64 / 12.).sqrt();
+    }
+    ((1. - 0.5 * radians / (0.5 * radians).tan()) / radians.powi(2)).sqrt()
+}
+
+fn plan_is_piecewise_linear(c: &TransientCircuit) -> bool {
+    c.branches.iter().all(|b| match b.element {
+        Element::Bipolar(_)
+        | Element::Mosfet(_)
+        | Element::Diode { .. }
+        | Element::Mixer { .. }
+        | Element::ControlledGain { .. }
+        | Element::BatteryContact { .. } => false,
+        Element::ThermalResistor(t) => t.coefficient_per_kelvin == 0.,
+        _ => true,
+    })
+}
 type Result<T> = std::result::Result<T, SolveError>;
 fn decline<T>(reason: &str) -> Result<T> {
     Err(rejected(reason).into())
@@ -57,6 +79,28 @@ impl Signal {
                 .zip(q)
                 .map(|(a, b)| a * b)
                 .sum::<f64>()
+    }
+}
+
+// Slow gain samples belong only to this candidate window. Each control
+// has its own clock. Rapid changes force an implicit correction at RF rate.
+#[derive(Clone, Copy, Default)]
+struct Control {
+    sample: Option<(f64, f64)>,
+    slope: f64,
+}
+
+impl Control {
+    fn predict(&self, time: f64) -> Option<f64> {
+        let (last, value) = self.sample?;
+        (time - last <= 0.00025).then_some(value + self.slope * (time - last))
+    }
+
+    fn synchronize(&mut self, time: f64, value: f64) {
+        if let Some((last, old)) = self.sample {
+            self.slope = (value - old) / (time - last);
+        }
+        self.sample = Some((time, value));
     }
 }
 
@@ -170,6 +214,9 @@ impl Response {
                 .iter()
                 .zip(next.feedback.iter_mut().flat_map(|p| &mut p.inputs))
             {
+                if s.nodes == [None, None] {
+                    continue;
+                }
                 s.sensitivity[k] -= row.iter().zip(&weights).map(|(a, b)| a * b).sum::<f64>();
             }
         }
@@ -183,18 +230,19 @@ impl Response {
     }
 
     async fn compile(c: &TransientCircuit, half: f64) -> Result<Arc<Self>> {
+        Self::collocation(c, half, None).await
+    }
+
+    async fn collocation(c: &TransientCircuit, half: f64, node: Option<f64>) -> Result<Arc<Self>> {
         let mut key = Key::matrix(&c.branches, &c.layout);
         key.bias(half);
+        key.bias(node.unwrap_or(0.));
         let cache = &c.layout.port_cache.0;
         if let Some((_, plan)) = cache.lock().unwrap().iter().find(|(k, _)| *k == key) {
             return Ok(plan.clone());
         }
         let n = c.layout.size;
-        let stages = if c.layout.game_observations.has_mixer {
-            1
-        } else {
-            2
-        };
+        let stages = 2;
         let mut matrix = Matrix::new(n * stages)?;
         let mut drives = Vec::new();
         let mut feedback = Vec::new();
@@ -285,8 +333,12 @@ impl Response {
                     }
                     if q != 0. {
                         let side = usize::from(Some(r) != map[2]);
-                        let weights = if stages == 1 {
-                            [1., 0.]
+                        let weights = if let Some(d) = node {
+                            let diagonal = 0.25 / d.powi(2);
+                            [
+                                [diagonal, d.recip() - diagonal],
+                                [-d.recip() - diagonal, diagonal],
+                            ][stage]
                         } else {
                             [[1.5, 0.5], [-4.5, 2.5]][stage]
                         };
@@ -324,7 +376,8 @@ impl Response {
         }
         let symbolic = matrix.analyze()?;
         let factor = PreparedMatrix::new(matrix, &symbolic).await?;
-        let mut rhs = vec![0.; n * stages];
+        let loads: Vec<_> = drives.iter().map(|d| d.row).chain(ports).collect();
+        let mut responses = factor.unit_columns(&loads, &symbolic).await?.into_iter();
         let sparse = |x: Vec<f64>| {
             x.into_iter()
                 .enumerate()
@@ -332,15 +385,10 @@ impl Response {
                 .collect::<Vec<_>>()
         };
         for d in &mut drives {
-            rhs[d.row] = 1.;
-            d.column = sparse(factor.solve(&rhs, &symbolic).await?);
-            rhs[d.row] = 0.;
+            d.column = sparse(responses.next().unwrap());
         }
         let mut columns = Vec::new();
-        for r in ports {
-            rhs[r] = 1.;
-            let x = factor.solve(&rhs, &symbolic).await?;
-            rhs[r] = 0.;
+        for x in responses {
             for p in &mut feedback {
                 for s in &mut p.inputs {
                     s.sensitivity.push(s.read(&x));
@@ -373,12 +421,31 @@ impl Response {
         rise: &[f64],
         old: &[f64],
         dt: f64,
-        last: bool,
+        gauss: bool,
+        times: [f64; 2],
+        controls: &mut [Control],
+        factors: &mut Option<crate::solver::linear::SegmentFactors>,
+        delta: &mut Vec<f64>,
     ) -> Result<()> {
         let n = q.len();
         let mut work = [[0.; DIM]; DIM];
         let jac = work.as_flattened_mut();
         let mut rhs = [0.; DIM];
+        let mut predicted = [None; DIM];
+        let mut gains = [0.; DIM];
+        for p in &self.feedback {
+            match c.branches[p.branch].element {
+                Element::Mixer { ratio, hertz, .. } => {
+                    let phase = phases[p.branch]
+                        + std::f64::consts::TAU * hertz * (times[p.stage] - times[0]);
+                    gains[p.index] = ratio * phase.cos();
+                }
+                Element::ControlledGain { .. } if gauss => {
+                    predicted[p.index] = controls[p.index].predict(times[p.stage]);
+                }
+                _ => {}
+            }
+        }
         for iteration in 0..24 {
             let mut active = [0usize; DIM];
             let mut fixed = [0usize; DIM];
@@ -397,7 +464,7 @@ impl Response {
                     if !residual.is_finite() || residual.abs() > 1e-11 + 2e-10 * target.abs() {
                         converged = false;
                     }
-                    if n > 20 && da == 0. && db == 0. && ds == 0. {
+                    if da == 0. && db == 0. && ds == 0. {
                         fixed[known] = r;
                         known += 1;
                         return;
@@ -415,12 +482,18 @@ impl Response {
                 match *e {
                     Element::Mixer { .. } | Element::ControlledGain { .. } => {
                         let (gain, derivative) = match *e {
-                            Element::Mixer { ratio, .. } => (ratio * phases[i].cos(), 0.),
+                            Element::Mixer { .. } => (gains[k], 0.),
                             Element::ControlledGain {
                                 full_scale,
                                 bias,
                                 span,
                             } => {
+                                if let Some(gain) = predicted[k] {
+                                    let out = b.value(x, q);
+                                    equation(k, v * gain, gain, 0., 0.);
+                                    equation(k + 1, -out * gain, 0., -gain, 0.);
+                                    continue;
+                                }
                                 let u = s.value(x, q) / full_scale;
                                 (
                                     bias + span * u.clamp(-1., 1.),
@@ -437,14 +510,14 @@ impl Response {
                         let amps = b.value(x, q);
                         let dr = m.ambient_ohms * m.coefficient_per_kelvin;
                         let rate =
-                            dt * if c.layout.game_observations.has_mixer {
-                                1.
+                            dt * if gauss {
+                                0.5
                             } else if p.stage == 0 {
                                 0.75
                             } else {
                                 0.25
                             } / m.heat_capacity_joules_per_kelvin;
-                        let w = if last { 1. } else { 0.5 };
+                        let w = 1.;
                         let den =
                             1. + w * rate * (m.conductance_watts_per_kelvin - dr * amps * amps);
                         if den <= 0. {
@@ -469,7 +542,7 @@ impl Response {
                         let angle = phases[i]
                             + phase
                             + if p.stage == 1 {
-                                2. * dt * omega * pole_pairs / 3.
+                                (times[1] - times[0]) * omega * pole_pairs
                             } else {
                                 0.
                             };
@@ -573,12 +646,49 @@ impl Response {
                 }
             }
             if converged {
-                let mut delta = if self.correction.is_some() {
-                    vec![0.; x.len()]
-                } else {
-                    Vec::new()
-                };
+                if gauss {
+                    // Recheck both conjugate port equations before accepting.
+                    // Use the same gain on both ports to keep net power zero.
+                    for p in &self.feedback {
+                        let k = p.index;
+                        if let Element::ControlledGain {
+                            full_scale,
+                            bias,
+                            span,
+                        } = c.branches[p.branch].element
+                        {
+                            let [a, b, s] = &p.inputs;
+                            let exact = bias + span * (s.value(x, q) / full_scale).clamp(-1., 1.);
+                            gains[k] = exact;
+                            if let Some(gain) = predicted[k] {
+                                let error = (gain - exact).abs();
+                                if !error.is_finite()
+                                    || error * a.value(x, q).abs() > 1e-5
+                                    || error * b.value(x, q).abs() > 1e-8
+                                {
+                                    predicted[k] = None;
+                                    converged = false;
+                                }
+                            }
+                        }
+                    }
+                    if !converged {
+                        continue;
+                    }
+                    for p in &self.feedback {
+                        if predicted[p.index].is_none()
+                            && matches!(
+                                c.branches[p.branch].element,
+                                Element::ControlledGain { .. }
+                            )
+                        {
+                            controls[p.index].synchronize(times[p.stage], gains[p.index]);
+                        }
+                    }
+                }
                 let y = if self.correction.is_some() {
+                    delta.resize(x.len(), 0.);
+                    delta.fill(0.);
                     delta.as_mut_slice()
                 } else {
                     &mut *x
@@ -591,8 +701,8 @@ impl Response {
                     }
                 }
                 if self.correction.is_some() {
-                    self.correct(&mut delta)?;
-                    for (a, b) in x.iter_mut().zip(delta) {
+                    self.correct(delta)?;
+                    for (a, &b) in x.iter_mut().zip(delta.iter()) {
                         *a += b;
                     }
                 }
@@ -619,11 +729,13 @@ impl Response {
                 }
             }
             if count > 0 {
-                crate::solver::linear::carrier_step::<DIM>(
-                    &mut jac[..count * count],
-                    &mut rhs[..count],
-                    iteration >= 21,
-                )?;
+                let matrix = &mut jac[..count * count];
+                let values = &mut rhs[..count];
+                if let Some(cache) = factors {
+                    cache.correct::<DIM>(matrix, values, iteration >= 21)?;
+                } else {
+                    crate::solver::linear::carrier_step::<DIM>(matrix, values, iteration >= 21)?;
+                }
                 for (i, &j) in active[..count].iter().enumerate() {
                     q[j] += rhs[i];
                 }
@@ -634,9 +746,32 @@ impl Response {
 }
 
 impl TransientCircuit {
+    // A disconnected receiver still rings at its LC frequency even though
+    // the transmitter clock has left this island. Bound the fastest tank
+    // with the smallest positive L and C before applying the fitted rule.
+    fn receiver_hertz(&self) -> Option<f64> {
+        let obs = &self.layout.game_observations;
+        if obs.has_mixer || !obs.has_rectifier {
+            return None;
+        }
+        let mut l = f64::INFINITY;
+        let mut c = f64::INFINITY;
+        let mut gain = false;
+        for b in self.branches.iter() {
+            match b.element {
+                Element::Inductor { henries } => l = l.min(henries),
+                Element::Capacitor { farads } => c = c.min(farads),
+                Element::ControlledGain { .. } => gain = true,
+                _ => {}
+            }
+        }
+        let hz = 1. / (std::f64::consts::TAU * (l * c).sqrt());
+        (gain && hz.is_finite() && hz > 0.).then_some(hz)
+    }
+
     pub(crate) fn port_window_ready(&self) -> bool {
         let obs = &self.layout.game_observations;
-        if self.accepted.time_seconds < self.solve_budget.boundary_until {
+        if self.accepted.time_seconds < self.solve_budget.boundary_until && !obs.magnetic_bridge {
             return false;
         }
         if self.layout.size > 512
@@ -660,6 +795,7 @@ impl TransientCircuit {
             .branches
             .iter()
             .any(|p| p.voltage.abs() > 1e5)
+            && !obs.magnetic_bridge
             && !self
                 .branches
                 .iter()
@@ -697,7 +833,7 @@ impl TransientCircuit {
                 _ => return false,
             }
         }
-        clock
+        clock || self.receiver_hertz().is_some()
     }
 
     pub(crate) async fn port_window(&self, end: f64) -> Result<Trial> {
@@ -712,7 +848,8 @@ impl TransientCircuit {
         let mut old = vec![0.; self.layout.size];
         let mut storage = Vec::new();
         let mut readings = Vec::new();
-        let radio = self.layout.game_observations.has_mixer;
+        let receiver = self.receiver_hertz();
+        let radio = self.layout.game_observations.has_mixer || receiver.is_some();
         let mut state = self.accepted.clone();
         for (i, b) in self.branches.iter().enumerate() {
             let map = &self.layout.mappings[i];
@@ -754,12 +891,60 @@ impl TransientCircuit {
             ));
         }
         let mut curves = vec![(0., 0., 0.); probes.len()];
-        let mut previous = old.clone();
+        let mut previous = if radio && !probes.is_empty() {
+            old.clone()
+        } else {
+            Vec::new()
+        };
         let mut previous_time = start;
         // Stiffly accurate Radau IIA for magnetic switching. The RF link
         // retains a symmetric local grid to avoid damping its tuned circuit.
+        // A power-frequency winding without capacitive feedback has no
+        // LC carrier to resolve. Retain the detailed grid for explicit
+        // resonators, active electronics and weak-signal detector circuits.
+        let power_grid = !radio
+            && self.branches.iter().all(|b| {
+                !matches!(
+                    b.element,
+                    Element::Capacitor { .. }
+                        | Element::Diode { .. }
+                        | Element::Bipolar(_)
+                        | Element::Mosfet(_)
+                        | Element::Mixer { .. }
+                        | Element::BatteryContact { .. }
+                        | Element::Audio(_)
+                        | Element::ControlledGain { .. }
+                        | Element::AntennaPair { .. }
+                )
+            });
+        let magnetic_edge = self.layout.game_observations.magnetic_bridge
+            && (start < self.solve_budget.boundary_until
+                || readings.iter().any(|&(v, _)| v.abs() > 1e5));
+        if magnetic_edge && !power_grid {
+            return decline("Resolve mixed magnetic boundary on the detailed grid");
+        }
+        let regulator = !radio
+            && self
+                .branches
+                .iter()
+                .any(|b| matches!(b.element, Element::Relay { .. }))
+            && self
+                .branches
+                .iter()
+                .any(|b| matches!(b.element, Element::Mosfet(_) | Element::Bipolar(_)))
+            && self.layout.game_observations.has_rectifier
+            && self
+                .branches
+                .iter()
+                .any(|b| matches!(b.element, Element::FieldAcShaft { .. }));
+        rate = rate.max(receiver.unwrap_or(0.));
+        let fitting_omega = std::f64::consts::TAU * rate;
         let rate = if radio {
-            (rate * 8.).max(32000.)
+            (rate * 4.5).max(24000.)
+        } else if regulator {
+            (rate * 96.).max(640.)
+        } else if power_grid && self.layout.game_observations.magnetic_bridge {
+            (rate * 96.).max(960.)
         } else {
             (rate * 240.).max(2400.)
         };
@@ -775,14 +960,38 @@ impl TransientCircuit {
         } else {
             span / steps as f64
         };
+        // Gauss-Legendre preserves quadratic LC energy without midpoint
+        // detuning. A short stiffly accurate tail restores algebraic currents.
         let half = if radio {
-            span / (2 * steps - 1) as f64
+            span / (steps as f64 - 0.875)
         } else {
             base_h
         };
-        let plan = Response::compile(self, half).await?;
+        let tail = if radio {
+            Some(Response::compile(self, half / 8.).await?)
+        } else {
+            None
+        };
+        let diagnostics = crate::solver::experiment::options().diagnostics;
+        let compilation = diagnostics.then(std::time::Instant::now);
+        let d = carrier_node(half * fitting_omega);
+        let plan = Response::collocation(self, half, radio.then_some(d)).await?;
+        if let Some(timer) = compilation {
+            eprintln!(
+                "port compile_us={} width={} drives={} rows={} rate_hz={rate}",
+                timer.elapsed().as_micros(),
+                plan.columns.len(),
+                plan.drives.len(),
+                self.layout.size
+            );
+            if std::env::var_os("EM_REGION_LAYOUT").is_some() {
+                for (i, b) in self.branches.iter().enumerate() {
+                    eprintln!("unit {i} {:?} {:?}", self.layout.mappings[i], b.element);
+                }
+            }
+        }
         let n = self.layout.size;
-        let mut stages = vec![0.; if radio { n } else { 2 * n }];
+        let mut stages = vec![0.; 2 * n];
         let mut x = old.clone();
         let mut q = vec![0.; plan.columns.len()];
         let mut relays = Vec::new();
@@ -828,13 +1037,25 @@ impl TransientCircuit {
         let mut absorbed = 0.;
         let mut damping = 0.;
         // Dyadic intervals preserve a repeatable factor cache across commutations.
-        const LEVELS: usize = 24;
+        const LEVELS: usize = 32;
         let mut plans = vec![None; LEVELS + 1];
         plans[0] = Some(plan);
         let width = 1_usize << LEVELS;
         let mut index = 0;
         let mut level = if radio {
             0
+        } else if magnetic_edge {
+            // Start below the leakage time of a winding supported by a
+            // high-impedance probe. Grow only on aligned dyadic boundaries.
+            28
+        } else if regulator {
+            // Capture a possible fast electrical transient before growing
+            // back to the slower excitation grid.
+            if self.solve_budget.update_at == Some(start) {
+                6
+            } else {
+                0
+            }
         } else if !relays.is_empty() {
             21
         } else if !self.layout.game_observations.magnetic_bridge {
@@ -842,25 +1063,54 @@ impl TransientCircuit {
         } else {
             0
         };
+        // A memoryless converter driven by synchronous sources repeats
+        // exactly after one electrical period. Cache electrical stages only.
+        // Every pass still advances temperatures, probes and protection.
+        let mut period = 0usize;
+        if power_grid
+            && storage.is_empty()
+            && relays.is_empty()
+            && plan_is_piecewise_linear(self)
+            && self.layout.game_observations.has_rectifier
+            && let Some(&(_, _, omega)) = clocks.first()
+            && omega != 0.
+            && clocks.iter().all(|&(_, _, w)| w.abs() == omega.abs())
+        {
+            let bins = std::f64::consts::TAU / (omega.abs() * base_h);
+            if (bins - bins.round()).abs() < 1e-9
+                && bins >= 2.
+                && bins < steps as f64
+                && bins * stages.len() as f64 <= 131072.
+            {
+                period = bins.round() as usize;
+            }
+        }
+        let mut cycle: Vec<Option<Box<[f64]>>> = vec![None; period];
+        let mut repeated = 0usize;
         let mut step = 0;
         let mut rejected = 0;
         let mut seed = q.clone();
+        let mut controls = vec![Control::default(); q.len()];
+        let mut delta = Vec::new();
+        let mut factors = (!radio && (regulator || plan_is_piecewise_linear(self)))
+            .then(crate::solver::linear::SegmentFactors::default);
         while index < steps * width {
-            if step > steps * 12 || rejected > steps * 5 {
+            if step > steps * 20 + LEVELS * 2 || rejected > steps * 10 + LEVELS {
                 return decline("Switching interval did not contract");
             }
             let h = base_h / (1_usize << level) as f64;
             if plans[level].is_none() {
-                // Fill a missing base only once when starting at a fast boundary.
-                if level > 8 && !relays.is_empty() && plans[8].is_none() {
-                    plans[8] = Some(Response::compile(self, base_h / 256.).await?);
-                }
                 checkpoint().await;
-                if level > 16 && !relays.is_empty() && plans[16].is_none() {
-                    plans[16] = Some(Response::compile(self, base_h / 65536.).await?);
-                }
-                let grain = if relays.is_empty() { 12 } else { 8 };
+                let grain = if relays.is_empty() || regulator {
+                    12
+                } else {
+                    8
+                };
                 let base = level / grain * grain;
+                if level != base && plans[base].is_none() {
+                    plans[base] =
+                        Some(Response::compile(self, base_h / (1usize << base) as f64).await?);
+                }
                 let reduced = plans[base]
                     .as_ref()
                     .filter(|_| level != base)
@@ -877,101 +1127,179 @@ impl TransientCircuit {
                 checkpoint().await;
             }
             let last = index + stride == steps * width;
-            let times = if radio {
-                [
-                    if last {
-                        span
-                    } else {
-                        (2 * step + 1) as f64 * half
-                    },
-                    span,
-                ]
+            let gauss = radio && !last;
+            let plan = if radio && last {
+                tail.as_ref().unwrap()
+            } else {
+                plan
+            };
+            let h = if gauss {
+                half
+            } else if radio {
+                half / 8.
+            } else {
+                h
+            };
+            let elapsed = if radio { step as f64 * half } else { elapsed };
+            let times = if gauss {
+                [elapsed + (0.5 - d) * h, elapsed + (0.5 + d) * h]
             } else {
                 [elapsed + h / 3., elapsed + h]
             };
             for &(i, angle, omega) in &clocks {
                 phases[i] = angle + omega * times[0];
             }
-            stages.fill(0.);
-            for d in plan.drives.iter() {
-                let b = &self.branches[d.branch];
-                let u = match &b.element {
-                    Element::Capacitor { .. } | Element::Diode { .. }
-                        if d.history.len() == 2 && d.history[0].1 == -d.history[1].1 =>
-                    {
-                        let (a, w) = d.history[0];
-                        w * (old[a] - old[d.history[1].0]) * plan.scale
-                    }
-                    Element::DcVoltageSource { volts } => *volts,
-                    Element::ShaftBoundary {
-                        newton_metres_per_ampere: k,
-                        radians_per_second: w,
-                    } => k * w,
-                    Element::Audio(a) => a.voltage(start + times[d.stage]),
-                    Element::AcShaft { .. } | Element::SineVoltageSource { .. } => {
-                        let freq = b.element.source_clock().unwrap().0;
-                        b.element
-                            .source_voltage(
-                                phases[d.branch]
-                                    + std::f64::consts::TAU * freq * (times[d.stage] - times[0]),
-                            )
-                            .unwrap()
-                    }
-                    _ => d.history.iter().map(|&(j, k)| k * old[j]).sum::<f64>() * plan.scale,
-                };
-                if u != 0. {
-                    for &(j, v) in &d.column {
-                        stages[j] += u * v;
+            let slot = (period != 0 && level == 0).then(|| (index / width) % period);
+            seed.copy_from_slice(&q);
+            let solution = if let Some(values) = slot.and_then(|i| cycle[i].as_deref()) {
+                stages.copy_from_slice(values);
+                repeated += 1;
+                Ok(())
+            } else {
+                stages.fill(0.);
+                for d in plan.drives.iter() {
+                    let b = &self.branches[d.branch];
+                    let u = match &b.element {
+                        Element::Capacitor { .. } | Element::Diode { .. }
+                            if d.history.len() == 2 && d.history[0].1 == -d.history[1].1 =>
+                        {
+                            let (a, w) = d.history[0];
+                            w * (old[a] - old[d.history[1].0]) * plan.scale
+                        }
+                        Element::DcVoltageSource { volts } => *volts,
+                        Element::ShaftBoundary {
+                            newton_metres_per_ampere: k,
+                            radians_per_second: w,
+                        } => k * w,
+                        Element::Audio(a) => a.voltage(start + times[d.stage]),
+                        Element::AcShaft { .. } | Element::SineVoltageSource { .. } => {
+                            let freq = b.element.source_clock().unwrap().0;
+                            b.element
+                                .source_voltage(
+                                    phases[d.branch]
+                                        + std::f64::consts::TAU
+                                            * freq
+                                            * (times[d.stage] - times[0]),
+                                )
+                                .unwrap()
+                        }
+                        _ => d.history.iter().map(|&(j, k)| k * old[j]).sum::<f64>() * plan.scale,
+                    };
+                    if u != 0. {
+                        for &(j, v) in &d.column {
+                            stages[j] += u * v;
+                        }
                     }
                 }
-            }
-            plan.correct(&mut stages)?;
-            seed.copy_from_slice(&q);
-            let dt = if radio {
-                if last { half } else { 2. * half }
-            } else {
-                h
+                plan.correct(&mut stages)?;
+                let dt = h;
+                let solve = if q.len() <= 10 {
+                    Response::solve::<10>
+                } else if q.len() <= 20 {
+                    Response::solve::<20>
+                } else {
+                    Response::solve::<MAX>
+                };
+                let solution = solve(
+                    plan,
+                    self,
+                    &mut stages,
+                    &mut q,
+                    &phases,
+                    &rise,
+                    &old,
+                    dt,
+                    gauss,
+                    times,
+                    &mut controls,
+                    &mut factors,
+                    &mut delta,
+                );
+                if let Some(i) = slot
+                    && solution.is_ok()
+                {
+                    cycle[i] = Some(stages.clone().into_boxed_slice());
+                }
+                solution
             };
-            let solve = if q.len() <= 10 {
-                Response::solve::<10>
-            } else if q.len() <= 20 {
-                Response::solve::<20>
-            } else {
-                Response::solve::<MAX>
-            };
-            let solution = solve(
-                plan,
-                self,
-                &mut stages,
-                &mut q,
-                &phases,
-                &rise,
-                &old,
-                dt,
-                !radio || last,
-            );
             if !radio
                 && level
-                    < if relays.is_empty() && !self.layout.game_observations.magnetic_bridge {
+                    < if magnetic_edge && elapsed < 1e-8 {
                         LEVELS
+                    } else if relays.is_empty() && !self.layout.game_observations.magnetic_bridge {
+                        24
                     } else if !relays.is_empty() && elapsed < 1e-6 {
                         20
                     } else {
                         14
                     }
                 && (solution.is_err()
+                    || power_grid && self.layout.game_observations.magnetic_bridge
+                        && level < 3
+                        && storage.iter().any(|&i| {
+                            // Compare the internal Radau current to the straight
+                            // line joining the endpoints, on both winding ports.
+                            let map = &self.layout.mappings[i];
+                            let curved = |k: usize| {
+                                map[k].is_some_and(|r| {
+                                    let (a, b, c) = (old[r], stages[r], stages[n + r]);
+                                    (3. * b - 2. * a - c).abs()
+                                        > 1e-5 + 0.015 * a.abs().max(b.abs()).max(c.abs())
+                                })
+                            };
+                            curved(2)
+                                || matches!(self.branches[i].element, Element::Windings(_))
+                                    && curved(4)
+                        })
                     || plan.feedback.iter().take_while(|p| p.stage == 0).any(|p| {
                         let i = p.branch;
-                        let Element::Rectifier(law) = self.branches[i].element else {
+                        let element = &self.branches[i].element;
+                        if !matches!(element, Element::Rectifier(_) | Element::Insulation(_)) {
                             return false;
-                        };
+                        }
                         let v0 = readings[i].0;
                         let v1 = p.inputs[0].read(&stages);
                         let v2 = p.inputs[0].read(&stages[n..]);
                         let delta = (3. * v1 - 2. * v0 - v2).abs();
                         let scale = v1.abs().max(v2.abs()).max(v0.abs());
-                        let edge = |v: f64| v >= 0.7 || v <= -law.breakdown();
-                        let switching = edge(v0) != edge(v1) || edge(v1) != edge(v2);
+                        let edge =
+                            |v: f64| match *element {
+                                Element::Rectifier(law) if v <= -law.breakdown() => -1,
+                                Element::Rectifier(_) if v >= 0.7 => 1,
+                                Element::Insulation(law) if v.abs() > law.withstand_volts => {
+                                    if v > 0. { 1 } else { -1 }
+                                }
+                                _ => 0,
+                            };
+                        // A peak between the stages may cross a knee or a
+                        // surge threshold even when both stages are safe.
+                        let initial = edge(v0);
+                        let switching = initial != edge(v1) || initial != edge(v2);
+                        if !switching && h > 2e-6 && delta > 0.002 {
+                            let curvature = 1.5 * ((v2 - v0) - 3. * (v1 - v0));
+                            let slope = v2 - v0 - curvature;
+                            if slope * (slope + 2. * curvature) < 0. {
+                                let peak = v0 - slope * slope / (4. * curvature);
+                                if edge(peak) != initial
+                                    || element
+                                        .junction_current(peak)
+                                        .and_then(|(amps, _)| element.surge_margin(peak, amps))
+                                        .is_some_and(|margin| margin >= 0.)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        if matches!(element, Element::Insulation(_)) {
+                            return switching && h > 2e-6;
+                        }
+                        // An off junction has no storage. A change of bias
+                        // entirely within its leakage segment cannot set the
+                        // time scale of a regulator or a disconnected phase.
+                        if !switching && initial == 0 && matches!(element,
+                            Element::Rectifier(law) if law.knee_volts != 120. || v0.max(v1).max(v2) < 0.) {
+                            return false;
+                        }
                         delta
                             > (if self.layout.game_observations.magnetic_bridge
                                 || !relays.is_empty()
@@ -985,6 +1313,9 @@ impl TransientCircuit {
                                     || h > 2e-6 && !self.layout.game_observations.magnetic_bridge))
                     }))
             {
+                if diagnostics && step == 0 && let Err(ref error) = solution {
+                    eprintln!("port initial level {level} failure {}", error.diagnostic().reason);
+                }
                 if relays.is_empty() {
                     q.fill(0.);
                 } else {
@@ -1010,8 +1341,12 @@ impl TransientCircuit {
                     })
                 }) || protected.iter().any(|&(i, body, limit)| {
                     let map = &self.layout.mappings[i];
-                    let mut heat = rise[i];
-                    stages.chunks_exact(n).enumerate().any(|(k, z)| {
+                    // Ignoring cooling gives an upper bound. Most branches
+                    // cannot trip in this interval and need no second
+                    // exponential temperature integration.
+                    let mut possible_rise = rise[i];
+                    let mut power = [0.; 2];
+                    let surge = stages.chunks_exact(n).enumerate().any(|(k, z)| {
                         let dt = h * [0.75, 0.25][k];
                         let read = |r: Option<usize>| r.map_or(0., |j| z[j]);
                         let mut watts = (read(map[0]) - read(map[1])) * read(map[2]);
@@ -1021,16 +1356,32 @@ impl TransientCircuit {
                                     (read(map[2 * port - 1]) - read(map[1])) * read(map[2 * port]);
                             }
                         }
-                        heat += temperature_change(body, heat, watts.max(0.), dt);
-                        heat >= limit
-                            || self.branches[i]
-                                .element
-                                .surge_margin(read(map[0]) - read(map[1]), read(map[2]))
-                                .is_some_and(|margin| margin >= 0.0)
-                    })
+                        power[k] = watts.max(0.);
+                        possible_rise += power[k] * dt / body.heat_capacity_joules_per_kelvin;
+                        self.branches[i]
+                            .element
+                            .surge_margin(read(map[0]) - read(map[1]), read(map[2]))
+                            .is_some_and(|margin| margin >= 0.0)
+                    });
+                    if surge || possible_rise < limit * (1. - 1e-12) {
+                        return surge;
+                    }
+                    let mid = rise[i] + temperature_change(body, rise[i], power[0], 0.75 * h);
+                    mid >= limit || mid + temperature_change(body, mid, power[1], 0.25 * h) >= limit
                 }));
             if crossing {
-                if relays.is_empty() && step > 0 {
+                // Before handing off to detailed protection localization,
+                // narrow a coarse power interval to the original resolution.
+                if power_grid && level < 2 {
+                    q.copy_from_slice(&seed);
+                    level += 1;
+                    rejected += 1;
+                    continue;
+                }
+                // Power converters retain the local Radau bracket through
+                // the edge, including both sides of a surge. Detailed device
+                // models hand off their valid prefix before the transition.
+                if !power_grid && relays.is_empty() && step > 0 {
                     end = start + elapsed;
                     break;
                 }
@@ -1070,8 +1421,8 @@ impl TransientCircuit {
             for (stage, values) in stages.chunks_exact(n).enumerate() {
                 x.copy_from_slice(values);
                 let t = times[stage];
-                let dt = if radio {
-                    if last { half } else { 2. * half }
+                let dt = if gauss {
+                    0.5 * h
                 } else {
                     [0.75, 0.25][stage] * h
                 };
@@ -1219,12 +1570,27 @@ impl TransientCircuit {
                     supplied += dt * (-external).max(0.);
                     absorbed += dt * external.max(0.);
                 }
-                if !probes.is_empty() {
+                if !probes.is_empty() && (radio || stage == 1) {
+                    // The Radau stages are at 1/3 and 1. Integrate the
+                    // collocation polynomial once at the actual sample times.
                     for (curve, &(a, b)) in curves.iter_mut().zip(&probes) {
-                        let v = a.map_or(0., |k| previous[k]) - b.map_or(0., |k| previous[k]);
-                        *curve = (v, read(a) - read(b) - v, 0.);
+                        let voltage = |values: &[f64]| {
+                            a.map_or(0., |k| values[k]) - b.map_or(0., |k| values[k])
+                        };
+                        let v = if radio {
+                            voltage(&previous)
+                        } else {
+                            voltage(&old)
+                        };
+                        let change = read(a) - read(b) - v;
+                        let curvature = if radio {
+                            0.
+                        } else {
+                            1.5 * (change - 3. * (voltage(&stages) - v))
+                        };
+                        *curve = (v, change, curvature);
                     }
-                    let next = if last && (radio || stage == 1) {
+                    let next = if (last || crossing) && stage == 1 {
                         end
                     } else {
                         start + t
@@ -1234,7 +1600,9 @@ impl TransientCircuit {
                         .polynomial_interval(previous_time, next, &curves)
                         .await?;
                     previous_time = next;
-                    previous.copy_from_slice(&x);
+                    if radio {
+                        previous.copy_from_slice(&x);
+                    }
                 }
             }
             if !radio || last {
@@ -1242,15 +1610,8 @@ impl TransientCircuit {
                     let map = &self.layout.mappings[i];
                     // For Radau the positive algebraic damping equals the
                     // quadratic storage of h*(k1-k2)/4.
-                    let delta = |k: usize| {
-                        map[k].map_or(0., |r| {
-                            if radio {
-                                x[r] - old[r]
-                            } else {
-                                1.5 * stages[r] - 0.5 * x[r] - old[r]
-                            }
-                        })
-                    };
+                    let delta =
+                        |k: usize| map[k].map_or(0., |r| 1.5 * stages[r] - 0.5 * x[r] - old[r]);
                     damping += match self.branches[i].element {
                         Element::Capacitor { farads }
                         | Element::Diode {
@@ -1269,8 +1630,8 @@ impl TransientCircuit {
                 }
                 old.copy_from_slice(&x);
             } else {
-                for (o, &mid) in old.iter_mut().zip(&x) {
-                    *o = 2. * mid - *o;
+                for ((o, &left), &right) in old.iter_mut().zip(&stages).zip(&x) {
+                    *o += (right - left) / (2. * d);
                 }
             }
             if crossing {
@@ -1278,7 +1639,11 @@ impl TransientCircuit {
             }
         }
         if crate::solver::experiment::options().diagnostics {
-            eprintln!("port grid {step} retries {rejected}");
+            eprintln!(
+                "port grid {step} retries {rejected} repeated {repeated} segment_hits {} split_solves {}",
+                factors.as_ref().map_or(0, |f| f.hits),
+                factors.as_ref().map_or(0, |f| f.split_solves)
+            );
         }
         let state = self
             .finish_port(
@@ -1335,9 +1700,18 @@ impl TransientCircuit {
         energy.numerical_damping_joules += damping.max(0.);
         energy.source_supplied_joules += supplied;
         energy.source_absorbed_joules += absorbed;
+        // Include rounding of the lifetime ledger when extracting a
+        // short interval at a large world time. Keep the physical budget.
+        let roundoff = 4.
+            * f64::EPSILON
+            * (energy.source_supplied_joules.abs()
+                + energy.source_absorbed_joules.abs()
+                + energy.dissipated_joules.abs());
         if !energy.is_finite()
             || (energy.balance_residual_joules() - delta).abs()
-                > 1e-10 + 1e-9 * (supplied + absorbed + dissipation)
+                > roundoff
+                    + Accuracy::GAME_ENERGY_JOULES
+                    + 2e-9 * (supplied + absorbed + dissipation)
         {
             if crate::solver::experiment::options().diagnostics {
                 eprintln!(

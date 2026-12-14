@@ -21,6 +21,7 @@ mod game;
 pub(crate) use game::GameStepPolicy;
 mod cycle;
 mod port_window;
+mod regions;
 pub(crate) use port_window::PortCache;
 mod harmonic;
 mod radau;
@@ -167,6 +168,9 @@ pub struct TransientCircuit {
     pub(crate) qualification: harmonic::Qualification,
     pub(crate) harmonic: std::sync::Arc<std::sync::OnceLock<Result<harmonic::Plan, &'static str>>>,
     pub(crate) plans: std::sync::Arc<std::sync::OnceLock<islands::Plans>>,
+    // At most one prior set of immutable equations. Never retain a session,
+    // an accepted state or a chain of past circuit revisions here.
+    pub(crate) prior_units: Option<std::sync::Arc<std::sync::OnceLock<islands::Plans>>>,
 }
 
 pub(crate) struct Trial {
@@ -419,6 +423,7 @@ impl TransientCircuit {
             linear_plan: Default::default(),
             newton_plan: Default::default(),
             plans: Default::default(),
+            prior_units: None,
             layout,
             accepted: AcceptedState {
                 integration_budget: Default::default(),
@@ -490,6 +495,7 @@ impl TransientCircuit {
             linear_plan: self.linear_plan.clone(),
             newton_plan: self.newton_plan.clone(),
             plans: self.plans.clone(),
+            prior_units: self.prior_units.clone(),
             layout: self.layout.clone(),
             accepted: AcceptedState {
                 integration_budget: seed.integration_budget.clone(),
@@ -764,6 +770,9 @@ impl TransientCircuit {
             Some(cuts.voltage_rows),
             Some(layout),
         )?;
+        if candidate.layout.references.len() > 1 && self.plans.get().is_some() {
+            candidate.prior_units = Some(self.plans.clone());
+        }
         if let Some(routes) = self
             .broadcast
             .get()
@@ -1115,8 +1124,33 @@ impl TransientCircuit {
             })
     }
 
+    // Static eligibility is also used by the descriptor assembler. Keep
+    // state-dependent equilibrium separate: a later edit still needs all
+    // charge and flux rows, even if the previous derivatives vanished.
+    pub(crate) fn dc_equilibrium(&self) -> bool {
+        self.layout.clock_branches.is_empty()
+            && self
+                .branches
+                .iter()
+                .zip(&self.accepted.operating_point.branches)
+                .all(|(b, point)| match b.element {
+                    Element::Capacitor { .. } => point.current == 0.,
+                    Element::Inductor { .. } => point.voltage == 0.,
+                    Element::Windings(w) => {
+                        let residual = w.residual(&point.local_values);
+                        residual[2] == 0. && residual[4] == 0.
+                    }
+                    Element::IdealTransformer { .. } => true,
+                    _ => Self::static_dc_branch(b),
+                })
+    }
+
     pub(crate) fn constant_electrical(&self) -> bool {
-        self.branches.iter().all(|b| match b.element {
+        self.branches.iter().all(Self::static_dc_branch)
+    }
+
+    fn static_dc_branch(b: &DcBranch) -> bool {
+        match b.element {
             Element::Resistor { .. } | Element::DcVoltageSource { .. } | Element::Meter { .. } => {
                 true
             }
@@ -1127,7 +1161,7 @@ impl TransientCircuit {
             Element::ThermalResistor(model) => model.coefficient_per_kelvin == 0.0,
             Element::TappedWire(model) => model.thermal.coefficient_per_kelvin == 0.0,
             _ => false,
-        })
+        }
     }
 
     /// Start the full step and both half steps at the same accepted point. Return the refined
@@ -1142,7 +1176,8 @@ impl TransientCircuit {
     ) -> Result<Trial, super::SolveError> {
         accuracy.validate()?;
         super::progress::refinement(0);
-        if world_tick && accuracy.gameplay() && self.electrically_idle() {
+        if world_tick && accuracy.gameplay() && (self.electrically_idle() || self.dc_equilibrium())
+        {
             return self.constant_trial(end, true).await;
         }
         if world_tick && accuracy.gameplay() && self.cycle_ready() {

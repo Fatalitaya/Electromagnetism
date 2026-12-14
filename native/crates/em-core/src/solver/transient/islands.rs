@@ -18,6 +18,7 @@ mod two_state;
 pub(crate) struct Plans {
     islands: Vec<Arc<Island>>,
     joint_trajectory: bool,
+    independent_game_units: bool,
     pub(super) open_bridge: bool,
     pub(super) bridge: Option<Arc<super::bridge::Binding>>,
     components: usize,
@@ -204,8 +205,20 @@ impl Plans {
             .count();
         let single = components == 1;
         let mut joint_trajectory = false;
+        let mut independent_game_units = true;
         let mut islands = Vec::new();
         let mut previous_port_pattern = Vec::new();
+        // Recompute connectivity and global indices even when a protection
+        // action changed only one unit. The first ID is only a lookup hint.
+        let prior: HashMap<_, _> = circuit
+            .prior_units
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .filter(|plans| !single && plans.islands.len() > 1)
+            .into_iter()
+            .flat_map(|plans| &plans.islands)
+            .map(|island| (island.branches[0].id, island))
+            .collect();
         for indices in groups.into_values() {
             checkpoint().await;
             let branches: Arc<Vec<DcBranch>> = if single {
@@ -230,17 +243,56 @@ impl Plans {
                         | Element::Diode { .. }
                 )
             });
+            // The gameplay scheduler can stop and replay each unit to
+            // the first thermal or surge boundary. Keep the original joint
+            // stages for the reference and for dependent mechanical inputs.
+            independent_game_units &= independent_trajectory
+                || branches.iter().all(|b| {
+                    matches!(
+                        b.element,
+                        Element::Resistor { .. }
+                            | Element::DcVoltageSource { .. }
+                            | Element::Meter { .. }
+                            | Element::ThermalResistor(_)
+                            | Element::TappedWire(_)
+                            | Element::Rectifier(_)
+                            | Element::Insulation(_)
+                            | Element::Inductor { .. }
+                            | Element::Capacitor { .. }
+                            | Element::SineVoltageSource { .. }
+                            | Element::Windings(_)
+                            | Element::IdealTransformer { .. }
+                            | Element::Diode { .. }
+                            | Element::Mixer { .. }
+                            | Element::ControlledGain { .. }
+                            | Element::AntennaPair { .. }
+                    )
+                });
             joint_trajectory |= !independent_trajectory;
             if single && !independent_trajectory {
                 break;
             }
-            let layout = if single {
+            let reused = prior
+                .get(&branches[0].id)
+                .copied()
+                .filter(|old| old.branches.as_slice() == branches.as_slice());
+            let layout = if let Some(old) = reused {
+                old.layout.clone()
+            } else if single {
                 circuit.layout.clone()
             } else {
                 Arc::new(Layout::compile_island(&branches, independent_trajectory)?)
             };
-            let rc = rc::Response::compile(&branches, &layout).await?;
-            let two_state = if rc.is_none() && !super::reference_replay() {
+            let rc = if let Some(old) = reused {
+                old.rc.clone()
+            } else {
+                rc::Response::compile(&branches, &layout).await?
+            };
+            let two_state = if super::reference_replay() {
+                None
+            } else if let Some(old) = reused {
+                old.two_state.clone()
+            } else if rc.is_none() {
                 two_state::Response::compile(&branches, &layout)
                     .await
                     .ok()
@@ -295,8 +347,12 @@ impl Plans {
                 layout,
                 rc,
                 two_state,
-                linear_plan: Default::default(),
-                newton_plan: Default::default(),
+                linear_plan: reused
+                    .map(|old| old.linear_plan.clone())
+                    .unwrap_or_default(),
+                newton_plan: reused
+                    .map(|old| old.newton_plan.clone())
+                    .unwrap_or_default(),
                 same_equations_as_previous,
                 ports,
                 clocks,
@@ -329,6 +385,7 @@ impl Plans {
         let plans = Self {
             islands,
             joint_trajectory,
+            independent_game_units,
             open_bridge,
             bridge,
             components,
@@ -403,6 +460,7 @@ impl TransientCircuit {
             linear_plan: island.linear_plan.clone(),
             newton_plan: island.newton_plan.clone(),
             plans: Default::default(),
+            prior_units: None,
             accepted: AcceptedState {
                 integration_budget: before.integration_budget.subset(&island.indices),
                 envelope: None,
