@@ -1,7 +1,9 @@
 //! --scenario-case PATH runs a single fixture with the suite window policy.
 //! EM_SOLVER_EXPERIMENT selects A (baseline), B/C (10x/100x intermediate Newton),
 //! D/E (10x/100x electrical error), F (workspace), G (numeric slots), H (mixed LU),
-//! I (B+D+F+G), J (I+H), K (F+G), or L (winding bridge modal continuation).
+//! I (B+D+F+G), J (I+H), K (F+G), L (winding bridge modal continuation),
+//! M (load window budgets), N (carrier, port and driven choke predictors), O (L+M+N),
+//! P (N with phase-adaptive wired AM reconstruction).
 //! Reference runs always use A.
 //! EM_SOLVER_DIAGNOSTICS=1 emits process allocation and solver counters on stderr.
 //! Run diagnostics separately from timings. Allocation totals include replay setup and output.
@@ -538,7 +540,7 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
     let mut session = if accuracy_after_event {
         CircuitSession::replay_snapshot(bytes, refinement_level())
     } else {
-        CircuitSession::from_snapshot(bytes)
+        CircuitSession::replay_snapshot(bytes, 0)
     }
     .expect("restore captured plant");
     let start = session.accepted().time_seconds;
@@ -768,7 +770,8 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
 fn replay_snapshots(paths: impl Iterator<Item = std::ffi::OsString>) {
     for path in paths {
         let bytes = std::fs::read(&path).expect("read native snapshot");
-        let mut session = CircuitSession::from_snapshot(&bytes).expect("restore accepted boundary");
+        let mut session =
+            CircuitSession::replay_snapshot(&bytes, 0).expect("restore accepted boundary");
         let start = session.accepted().time_seconds;
         let end = start + 0.05;
         if let Some(previous) = session.interval_inputs().filter(|input| input.end < end) {
@@ -1076,6 +1079,27 @@ fn accuracy_result(
         energy.removed_joules,
         energy.balance_residual_joules()
     );
+    // Only the standalone game accuracy runner needs the fixed shaft inputs.
+    if std::env::var_os("EM_REPLAY_SHAFTS").is_some() {
+        for b in session.branches() {
+            let omega = match b.element {
+                Element::AcShaft { omega, .. }
+                | Element::FieldAcShaft { omega, .. }
+                | Element::FieldShaft { omega, .. } => omega,
+                Element::ShaftBoundary {
+                    radians_per_second, ..
+                } => radians_per_second,
+                _ => continue,
+            };
+            let [hi, lo] = b.id.0;
+            let owner = b.positive.device;
+            let [a, c] = owner.instance.0;
+            println!(
+                r#"{{"shaft":"{hi}/{lo}/branch","owner":"{a}/{c}/{}","omega":{omega}}}"#,
+                owner.generation
+            );
+        }
+    }
     for r in observations.readings {
         let [hi, lo] = r.branch.0;
         let source = r.source;
@@ -1137,21 +1161,13 @@ fn replay_tick_windows(path: &std::path::Path, results_only: bool, followups: us
     let (snapshot, request) = payload
         .split_at_checked(u64::from_le_bytes(length.try_into().unwrap()) as usize)
         .expect("complete accepted snapshot");
-    let refined;
-    let snapshot = if results_only && refinement_level() > 0 {
-        refined = CircuitSession::replay_snapshot(snapshot, refinement_level())
-            .expect("refined capture")
-            .snapshot();
-        &refined[..]
-    } else {
-        snapshot
-    };
-    let initial_energy = CircuitSession::from_snapshot(snapshot)
+    let level = if results_only { refinement_level() } else { 0 };
+    let initial_energy = CircuitSession::replay_snapshot(snapshot, 0)
         .expect("accepted snapshot")
         .accepted()
         .energy;
     let clock = Instant::now();
-    let mut tick = electromagnetism_native::bridge::replay_tick(snapshot, request)
+    let mut tick = electromagnetism_native::bridge::replay_tick_refined(snapshot, request, level)
         .expect("apply recorded edits");
     let cancelled = AtomicBool::new(false);
     for slice in 1.. {
@@ -1260,7 +1276,7 @@ fn profile_capture(path: &std::path::Path, compare_failures: bool) {
                 .expect("complete captured request");
             electromagnetism_native::bridge::replay_tick(snapshot, request).unwrap()
         } else {
-            let session = CircuitSession::from_snapshot(&bytes).expect("restore snapshot");
+            let session = CircuitSession::replay_snapshot(&bytes, 0).expect("restore snapshot");
             let inputs = session
                 .interval_inputs()
                 .map(|i| i.inputs.clone())
@@ -1383,12 +1399,7 @@ fn replay_snapshot_ticks(
 ) {
     let level = refinement_level();
     let bytes = std::fs::read(path).expect("accepted snapshot");
-    let mut session = if level == 0 {
-        CircuitSession::from_snapshot(&bytes)
-    } else {
-        CircuitSession::replay_snapshot(&bytes, level)
-    }
-    .unwrap();
+    let mut session = CircuitSession::replay_snapshot(&bytes, level).unwrap();
     if let Ok(value) = std::env::var("EM_REPLAY_MAX_STEP_SECONDS") {
         let seconds: f64 = value.parse().expect("maximum reference step in seconds");
         assert!(
@@ -1526,7 +1537,8 @@ fn benchmark() {
         let (snapshot, _) = payload
             .split_at_checked(u64::from_le_bytes(header.try_into().unwrap()) as usize)
             .expect("complete accepted snapshot");
-        let session = CircuitSession::from_snapshot(snapshot).expect("restore accepted snapshot");
+        let session =
+            CircuitSession::replay_snapshot(snapshot, 0).expect("restore accepted snapshot");
         let mut options = args.peekable();
         let boundary = if options.next_if(|s| s == "--boundary").is_some() {
             match options.next().as_deref().and_then(|s| s.to_str()) {

@@ -51,14 +51,6 @@ fn eliminate(matrix: &[f64], rhs: &[f64], kind: SolveKind) -> Result<Vec<f64>, D
     Ok(x)
 }
 
-pub(super) fn solve_bridge(matrix: &[f64; 256], rhs: &[f64; 16]) -> Result<[f64; 16], Diagnostic> {
-    super::progress::linear_solve();
-    super::progress::reduced_dimension(rhs.len());
-    let mut x = [0.0; 16];
-    eliminate_into(matrix, rhs, &mut x, SolveKind::Port)?;
-    Ok(x)
-}
-
 fn eliminate_into(
     matrix: &[f64],
     rhs: &[f64],

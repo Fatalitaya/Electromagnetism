@@ -101,6 +101,7 @@ pub enum Element {
         ohms: f64,
     },
     Rectifier(super::rectifier::Rectifier),
+    Insulation(super::rectifier::Insulation),
     ThermalResistor(super::thermal::ThermalResistor),
     Windings(super::windings::Windings),
     Bipolar(super::bipolar::Bipolar),
@@ -169,6 +170,15 @@ pub(crate) fn meter_residual(ohms: f64, values: &[f64]) -> [f64; 5] {
 }
 
 impl Element {
+    /// Voltage-controlled electrical row with an independent downstream heat balance.
+    pub(crate) fn junction_current(&self, volts: f64) -> Option<(f64, f64)> {
+        match self {
+            Self::Rectifier(m) => Some(m.characteristic(volts)),
+            Self::Insulation(m) => Some(m.characteristic(volts)),
+            _ => None,
+        }
+    }
+
     /// Scalar constitutive and storage row for an R, L, C or diode. Converged
     /// readings use the same law without assembling a local Jacobian.
     pub(crate) fn passive_stamp(
@@ -257,7 +267,7 @@ impl Element {
                 6 => matches!(col, 4 | 6),
                 _ => false,
             },
-            Self::Rectifier(_) => match row {
+            Self::Rectifier(_) | Self::Insulation(_) => match row {
                 0 | 1 => col == 2,
                 2 => col <= 2,
                 3 => matches!(col, 0 | 1 | 3),
@@ -372,6 +382,7 @@ impl Element {
             | Self::ShaftBoundary { .. }
             | Self::Meter { .. }
             | Self::Rectifier(_)
+            | Self::Insulation(_)
             | Self::ThermalResistor(_)
             | Self::Windings(_)
             | Self::Bipolar(_)
@@ -425,8 +436,21 @@ impl Element {
             .filter(|state| values[state.row] < 0.0)
     }
 
+    /// Dimensionless margin. In the game a junction may carry up to 100 times
+    /// continuous power (one thermal budget in 10 ms). Dielectric clamps arc
+    /// above withstand and fail immediately at twice withstand. Below these
+    /// limits the normal heat balance determines the lifetime.
+    pub(crate) fn surge_margin(&self, volts: f64, amperes: f64) -> Option<f64> {
+        match self {
+            Self::Rectifier(m) if m.damage => Some(volts * amperes / m.watts / 100.0 - 1.0),
+            Self::Insulation(m) if m.damage => Some(volts.abs() / m.withstand_volts / 2.0 - 1.0),
+            _ => None,
+        }
+    }
+
     pub fn thermal_node(&self) -> Option<(super::thermal::ThermalResistor, usize)> {
         match *self {
+            Self::Insulation(model) => Some((model.thermal(), 3)),
             Self::Rectifier(model) => Some((model.thermal(), 3)),
             Self::Arc(model) => Some((model.thermal(), 3)),
             Self::ThermalResistor(model) => Some((model, 3)),
@@ -776,6 +800,7 @@ impl Element {
             {
                 Ok(())
             }
+            Self::Insulation(model) => model.validate(),
             Self::Rectifier(model) => model.validate(),
             Self::ThermalResistor(model) => model.validate(),
             Self::Windings(model) => model.validate(),
@@ -822,6 +847,7 @@ impl Element {
             self,
             Self::ControlledGain { .. }
                 | Self::Rectifier(_)
+                | Self::Insulation(_)
                 | Self::TappedWire(_)
                 | Self::Arc(_)
                 | Self::Regulator(_)
@@ -857,6 +883,7 @@ impl Element {
             Self::Capacitor { .. }
                 | Self::Diode { .. }
                 | Self::Rectifier(_)
+                | Self::Insulation(_)
                 | Self::Arc(_)
                 | Self::Impulse { .. }
         )
@@ -900,6 +927,9 @@ impl DeviceModel for Element {
         }
         if let Self::AntennaPair { siemens, coupling } = *self {
             return Ok(super::radio_ports::antenna_pair(values, siemens, coupling).finish());
+        }
+        if let Self::Insulation(model) = self {
+            return model.evaluate(values);
         }
         if let Self::Rectifier(model) = self {
             return model.evaluate(values);
@@ -1212,6 +1242,7 @@ impl DeviceModel for Element {
             | Self::Mosfet(_)
             | Self::Windings(_)
             | Self::Rectifier(_)
+            | Self::Insulation(_)
             | Self::ThermalResistor(_)
             | Self::BatteryContact { .. }
             | Self::Converter { .. }

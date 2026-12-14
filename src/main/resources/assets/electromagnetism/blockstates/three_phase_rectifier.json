@@ -1,0 +1,1 @@
+{"variants": {"facing=south": {"model": "electromagnetism:block/three_phase_rectifier", "y": 0}, "facing=west": {"model": "electromagnetism:block/three_phase_rectifier", "y": 90}, "facing=north": {"model": "electromagnetism:block/three_phase_rectifier", "y": 180}, "facing=east": {"model": "electromagnetism:block/three_phase_rectifier", "y": 270}}}

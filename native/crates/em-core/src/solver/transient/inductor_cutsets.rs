@@ -17,6 +17,62 @@ pub(super) struct CutsetInitialization {
     pub voltage_rows: Vec<InitialVoltageRow>,
     pub transferred_fluxes: Vec<(Id, InitialStorage)>,
     pub opening_loss_joules: f64,
+    pub pulses: Vec<OpeningPulse>,
+    pub insulation_heat: Vec<(Id, f64)>,
+}
+
+/// The boundary ledger already owns the loss. Keep the integral of the
+/// eliminated current mode for the first positive-duration observation only.
+#[derive(Clone)]
+pub(crate) struct OpeningPulse {
+    coil: Id,
+    gap: Id,
+    flux: f64,
+    charge: f64,
+    square_volts_seconds: f64,
+    square_amps_seconds: f64,
+    peak_volts: f64,
+    peak_amps: f64,
+    joules: f64,
+    heat: f64,
+    seconds: f64,
+}
+
+impl OpeningPulse {
+    pub(super) fn record(
+        &self,
+        layout: &Layout,
+        window: &mut crate::observation::Measurements,
+        seconds: f64,
+    ) {
+        // A shorter prefix cannot represent the whole finite pulse.
+        if seconds < self.seconds {
+            return;
+        }
+        for id in [self.coil, self.gap] {
+            let Some(&index) = layout.branch_indices.get(&id) else {
+                continue;
+            };
+            let m = &mut window.branches[index];
+            m.voltage_seconds += self.flux;
+            m.voltage_squared_seconds += self.square_volts_seconds;
+            m.current_squared_seconds += self.square_amps_seconds;
+            m.peak_voltage = m.peak_voltage.max(self.peak_volts);
+            m.peak_current = m.peak_current.max(self.peak_amps);
+            if id == self.coil {
+                m.current_seconds += self.charge;
+                m.returned_joules += self.joules;
+                m.total_returned_joules += self.joules;
+            } else {
+                m.current_seconds -= self.charge;
+                m.absorbed_joules += self.joules;
+                m.total_absorbed_joules += self.joules;
+                let arc = self.joules - self.heat;
+                m.dissipated_joules += arc;
+                m.total_dissipated_joules += arc;
+            }
+        }
+    }
 }
 
 /// Inductors with prescribed flux can form a cutset. Regional KCL constrains the prescribed
@@ -33,7 +89,14 @@ pub(super) fn prepare(
         return Ok(result);
     }
     let mut neighbors = HashMap::<PortId, Vec<PortId>>::new();
+    // A dielectric clamp below breakdown is not a freewheel path.
+    // Real shunts, snubbers and external diodes still join the regions.
+    let mut clamps = HashMap::new();
     for branch in branches.iter().filter(|b| !held(b)) {
+        if let Element::Insulation(clamp) = branch.element {
+            clamps.insert((branch.positive, branch.negative), (branch.id, clamp));
+            continue;
+        }
         let ports: Vec<_> = branch.ports().collect();
         for (a, b) in branch.element.electrical_edges() {
             neighbors.entry(ports[a]).or_default().push(ports[b]);
@@ -247,7 +310,47 @@ pub(super) fn prepare(
                         r.absolute_current += retained[i].abs();
                     }
                 }
-                result.opening_loss_joules += 0.5 * delta_flux[i] * change;
+                let loss = 0.5 * delta_flux[i] * change;
+                if ends.len() == 1
+                    && loss > 0.0
+                    && let Some(&(id, clamp)) = clamps.get(&(a, b))
+                {
+                    // Integrate L di/dt = -(Vclamp + R i) for the removed
+                    // current mode. The gap dissipates Vclamp |i|, while the
+                    // dielectric absorbs the I²R part. Use a series near zero.
+                    let x = change.abs() * clamp.dynamic_ohms / clamp.withstand_volts;
+                    let fraction = if x < 1e-3 {
+                        x * (2.0 / 3.0 - x * (0.5 - 0.4 * x))
+                    } else {
+                        1.0 - 2.0 * (x - x.ln_1p()) / (x * x)
+                    };
+                    let heat = fraction * loss;
+                    if retained[i].abs() <= 1e-12 * change.abs() {
+                        let volts = clamp.withstand_volts;
+                        let ohms = clamp.dynamic_ohms;
+                        // Integral of |i| follows from the arc work. Integrate
+                        // v² dt using dt = -L di / (V + R i).
+                        result.pulses.push(OpeningPulse {
+                            coil: branch.id,
+                            gap: id,
+                            flux: delta_flux[i],
+                            charge: -change.signum() * (loss - heat) / volts,
+                            square_volts_seconds: volts * delta_flux[i].abs() + ohms * loss,
+                            square_amps_seconds: heat / ohms,
+                            peak_volts: volts + ohms * change.abs(),
+                            peak_amps: change.abs(),
+                            joules: loss,
+                            heat,
+                            seconds: x.ln_1p() / (inverse[i][i] * ohms),
+                        });
+                    }
+                    result.insulation_heat.push((id, heat));
+                    result.opening_loss_joules += loss - heat;
+                } else {
+                    // Coupled windings use the complete quadratic energy,
+                    // including the mutual terms in the inverse matrix.
+                    result.opening_loss_joules += loss;
+                }
             }
             result.transferred_fluxes.push((branch.id, storage));
         }

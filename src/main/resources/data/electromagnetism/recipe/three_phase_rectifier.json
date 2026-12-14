@@ -1,0 +1,24 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "DDD",
+    "CIC",
+    "DDD"
+  ],
+  "key": {
+    "D": {
+      "item": "electromagnetism:high_voltage_rectifier"
+    },
+    "C": {
+      "item": "minecraft:copper_ingot"
+    },
+    "I": {
+      "item": "minecraft:iron_ingot"
+    }
+  },
+  "result": {
+    "id": "electromagnetism:three_phase_rectifier",
+    "count": 1
+  }
+}

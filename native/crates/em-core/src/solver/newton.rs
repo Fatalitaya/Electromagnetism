@@ -57,7 +57,7 @@ pub(super) struct Junction {
 
 impl Junction {
     pub(super) fn collect(branch: &DcBranch, map: &[Option<usize>], out: &mut Vec<Self>) {
-        use crate::model::{element::Element, rectifier::Rectifier};
+        use crate::model::element::Element;
         let mut add = |kind, a: usize, c: usize, reverse: bool, vt: f64, saturation: f64| {
             let (anode, cathode) = if reverse {
                 (map[c], map[a])
@@ -79,14 +79,6 @@ impl Junction {
                 thermal_volts,
                 ..
             } => add("diode", 0, 1, false, *thermal_volts, *saturation_amperes),
-            Element::Rectifier(_) => add(
-                "rectifier",
-                0,
-                1,
-                false,
-                Rectifier::FORWARD_THERMAL_VOLTS,
-                Rectifier::FORWARD_SATURATION_AMPERES,
-            ),
             Element::Bipolar(m) => {
                 add(
                     "bipolar",

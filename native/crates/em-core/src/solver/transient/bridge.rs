@@ -19,7 +19,7 @@ struct Edge {
 
 struct Junction {
     diode: usize,
-    capacitor: usize,
+    capacitor: Option<usize>,
     orientation: f64,
     model: Rectifier,
     farads: f64,
@@ -321,8 +321,10 @@ impl Binding {
                 (LOW, phase @ 0..=2) => 3 + phase,
                 _ => return None,
             };
-            let (capacitor, farads) = caps.remove(&(a.min(z), a.max(z)))?;
-            let orientation = if terminals[capacitor][0] == a {
+            let (capacitor, farads) = caps
+                .remove(&(a.min(z), a.max(z)))
+                .map_or((None, 0.0), |(i, c)| (Some(i), c));
+            let orientation = if capacitor.is_some_and(|i| terminals[i][0] == a) {
                 1.0
             } else {
                 -1.0
@@ -420,7 +422,10 @@ impl Binding {
         // With both rectifiers off, junction capacitances are in parallel
         // for the phase swing. The two conducting windings form the return.
         let mut free_phases = Vec::new();
-        if load.is_some() && coefficients.shaft_inductance.iter().all(|&l| l > 0.0) {
+        if load.is_some()
+            && junctions.iter().all(|j| j.farads > 0.0)
+            && coefficients.shaft_inductance.iter().all(|&l| l > 0.0)
+        {
             for p in 0..3 {
                 let flow = withdrawals[roots[p]];
                 let ls = coefficients.shaft_inductance;
@@ -472,7 +477,7 @@ impl Binding {
                 let capacitance = self.junctions[phase]
                     .farads
                     .min(self.junctions[3 + phase].farads);
-                if l > 0.0 {
+                if l > 0.0 && capacitance > 0.0 {
                     seconds = seconds.min(0.25 * l.sqrt() * capacitance.sqrt());
                 }
             }
@@ -592,8 +597,9 @@ impl Binding {
         }
         crate::solver::progress::newton_trial();
         let mut previous = None;
-        for iteration in 0..48 {
-            let predict = cfg!(feature = "pwl-rectifier") && iteration == 0;
+        let mut factors = crate::solver::linear::PortSystem::new(16);
+        let mut factored = None;
+        for _ in 0..48 {
             *iterations += 1;
             crate::solver::cooperative::checkpoint().await;
             let _iteration = crate::solver::progress::newton_iteration();
@@ -601,20 +607,15 @@ impl Binding {
             let mut slope = [[[0.0; 6]; 2]; 2];
             let mut impedance = fixed;
             for (j, b) in self.junctions.iter().enumerate() {
-                let initial = b.orientation * points[b.capacitor].voltage;
+                let initial = b
+                    .capacitor
+                    .map_or(0.0, |i| b.orientation * points[i].voltage);
                 let mut power = [0.0; 2];
                 for s in 0..2 {
                     let v = x[8 * s + j];
                     if v <= -0.98 * b.model.knee_volts {
                         return None;
                     }
-                    #[cfg(feature = "pwl-rectifier")]
-                    let (amps, gain) = if predict {
-                        b.model.segment(v)
-                    } else {
-                        b.model.characteristic(v)
-                    };
-                    #[cfg(not(feature = "pwl-rectifier"))]
                     let (amps, gain) = b.model.characteristic(v);
                     let mut displacement = 0.0;
                     for u in 0..2 {
@@ -625,7 +626,9 @@ impl Binding {
                     slope[s][s][j] += gain;
                     total[s][j] = amps + displacement;
                     currents[b.diode][s] = amps;
-                    currents[b.capacitor][s] = b.orientation * displacement;
+                    if let Some(i) = b.capacitor {
+                        currents[i][s] = b.orientation * displacement;
+                    }
                     power[s] = v * amps;
                     nodes[self.roots[HIGH]][s] = x[8 * s + 6];
                     nodes[self.roots[LOW]][s] = x[8 * s + 7];
@@ -730,13 +733,20 @@ impl Binding {
                     }
                 }
             }
-            let dx = crate::solver::linear::solve_bridge(&jac, &residual.map(|r| -r)).ok()?;
+            let mut rhs = residual.map(|r| -r);
+            // Include thermal feedback and step size in the equality check.
+            let dx = if factored.as_ref() == Some(&jac) {
+                factors.solve(&rhs)
+            } else {
+                factored = Some(jac);
+                factors.refactor(&mut rhs, |matrix, _| matrix.copy_from_slice(&jac))
+            }
+            .ok()?;
             let balanced = residual
                 .iter()
                 .enumerate()
                 .all(|(i, r)| r.abs() <= if i % 8 < 6 { 1e-10 } else { 1e-12 });
-            if !predict
-                && (balanced || self.loaded())
+            if (balanced || self.loaded())
                 && dx
                     .iter()
                     .zip(x)
@@ -756,7 +766,13 @@ impl Binding {
                         values[map[2]?] = currents[i][s];
                         if let Some((m, row)) = c.branches[i].element.thermal_node() {
                             let temp = temperatures[i][s];
+                            let voltage =
+                                nodes[self.terminals[i][0]][s] - nodes[self.terminals[i][1]][s];
                             if !temp.is_finite()
+                                || c.branches[i]
+                                    .element
+                                    .surge_margin(voltage, currents[i][s])
+                                    .is_some_and(|margin| margin >= 0.0)
                                 || m.trip_kelvin.is_some_and(|trip| {
                                     m.ambient_kelvin + temp.max(points[i].local_values[row])
                                         >= trip - 0.1
@@ -809,7 +825,7 @@ impl Binding {
             }
             // Repeating the same representable point with the same device equations
             // reproduces the same correction. Stop fixed points and two-step cycles.
-            if !predict {
+            {
                 if x == current || previous == Some(x) {
                     return None;
                 }

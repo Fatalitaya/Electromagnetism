@@ -266,7 +266,7 @@ impl TransientCircuit {
         if pos.farads != neg.farads {
             return None;
         }
-        let slew = |j: &Junction| j.orientation * points[j.capacitor].current / j.farads;
+        let slew = |j: &Junction| Some(j.orientation * points[j.capacitor?].current / j.farads);
         let slope = |i: usize| {
             let shaft = &self.branches[i];
             let Element::AcShaft {
@@ -284,7 +284,7 @@ impl TransientCircuit {
         // The measured slew includes the slow line EMF. Fitting this part to
         // the fast mode biases the phase over thousands of oscillations.
         let bias = emf[p] - 0.5 * (emf[(p + 1) % 3] + emf[(p + 2) % 3]);
-        let d = 0.5 * (slew(pos) - slew(neg)) - bias;
+        let d = 0.5 * (slew(pos)? - slew(neg)?) - bias;
         let v = mode.direction * points[mode.inductor].voltage;
         let a = (p + 1) % 3;
         let b = (p + 2) % 3;
@@ -365,7 +365,7 @@ impl TransientCircuit {
             let k = f * j.orientation * j.farads;
             let (defect, trap) = correction(k * d, k * (1.5 * w * v + ratio * d));
             out[i] = StorageMode {
-                branch: j.capacitor,
+                branch: j.capacitor?,
                 derivative: defect,
                 trapezoid: trap,
                 wave: [

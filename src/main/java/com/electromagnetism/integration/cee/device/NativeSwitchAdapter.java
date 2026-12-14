@@ -85,43 +85,55 @@ final class NativeSwitchAdapter implements NativeDeviceAdapter {
             return true;
         } else         if(device instanceof com.george_vi.electroenergetics.content.cut_off_switch.CutOffSwitchDevice contact) {
             int lines=contact.type==com.george_vi.electroenergetics.CEESimulatedDevices.DOUBLE_SWITCH.get()?2:1;
-            var terminals=java.util.stream.IntStream.range(0,lines*2).mapToObj(n->new PortId(id,n)).toList();
-            descriptors.add(new DeviceInput(id,"ports",terminals,Map.of()));
-            for(int n=0;n<terminals.size();n++)ports.put(new InWorldNode(n,device.pos),terminals.get(n));
-            for(int line=0;line<lines;line++) {
-                UUID branch=line==0?main:branchId(device,"contact/"+line);devicesByBranch.put(branch,device);
-                branches.add(new Branch(branch,terminals.get(line),terminals.get(lines+line),"thermal_fuse",switchContact(contact.isClosed)));
+            // The last ports are private free ends. Keeping each branch ID lets Rust
+            // transfer contact temperature and apply cutset losses on opening.
+            var terminals = java.util.stream.IntStream.range(0, lines * 3)
+                    .mapToObj(n -> new PortId(id, n)).toList();
+            descriptors.add(new DeviceInput(id, "ports", terminals, Map.of()));
+            for (int n = 0; n < lines * 2; n++)
+                ports.put(new InWorldNode(n, device.pos), terminals.get(n));
+            for (int line = 0; line < lines; line++) {
+                UUID branch = line == 0 ? main : branchId(device, "contact/" + line);
+                devicesByBranch.put(branch, device);
+                var end = terminals.get((contact.isClosed ? lines : 2 * lines) + line);
+                branches.add(new Branch(branch, terminals.get(line), end, "thermal_fuse", switchContact()));
             }
         } else         if(device instanceof com.george_vi.electroenergetics.content.cut_off_switch.MomentarySwitchDevice contact) {
             if(contact.closedTicks < -1 || contact.closedTicks > 5)throw new IllegalArgumentException("Momentary switch hold must be -1..5 game ticks at "+device.pos);
-            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
+            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal),Map.of()));
             boolean pressed=infrastructure.level.getBlockState(device.pos).getValue(com.george_vi.electroenergetics.content.cut_off_switch.MomentarySwitchBlock.CLOSED);
-            branches.add(new Branch(main,p0,p1,"thermal_fuse",switchContact(pressed)));
+            branches.add(new Branch(main, p0, pressed ? p1 : internal, "thermal_fuse", switchContact()));
         } else         if(device instanceof com.george_vi.electroenergetics.content.redstone_relay.RedstoneRelayDevice) {
             var state=infrastructure.level.getBlockState(device.pos);
             if(!com.george_vi.electroenergetics.CEEBlocks.REDSTONE_RELAY.has(state))throw new IllegalArgumentException("Missing redstone relay world state at "+device.pos);
             boolean closed=state.getValue(com.george_vi.electroenergetics.content.redstone_relay.RedstoneRelayBlock.POWERED)^state.getValue(com.george_vi.electroenergetics.content.redstone_relay.RedstoneRelayBlock.INVERTED);
-            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
-            branches.add(new Branch(main,p0,p1,"thermal_fuse",switchContact(closed)));
+            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal),Map.of()));
+            branches.add(new Branch(main, p0, closed ? p1 : internal, "thermal_fuse", switchContact()));
         } else         if(device instanceof NativeFuseHolder holder) {
-            var terminals=java.util.stream.IntStream.range(0,4).mapToObj(n->new PortId(id,n)).toList();
-            descriptors.add(new DeviceInput(id,"ports",terminals,Map.of()));
+            var terminals = new ArrayList<PortId>();
+            for (int n = 0; n < 4; n++) terminals.add(new PortId(id, n));
             for(int n=0;n<4;n++)ports.put(new InWorldNode(n,device.pos),terminals.get(n));
             for(var slot:holder.electromagnetism$slots()) {
                 UUID branch=branchId(device,"fuse-holder/"+slot.identity());
                 Map<String,Double> parameters=switch(slot.kind()) {
                     case "fuse" -> FuseParameters.forRating(slot.amperes());
-                    case "switch" -> switchContact(slot.closed());
+                    case "switch" -> switchContact();
                     case "copper" -> thermal(0.1,20,0.2,393.15);
                     case "indicator" -> NativeProtection.indicator();
                     default -> throw new IllegalArgumentException("Unknown fuse holder attachment "+slot.kind());
                 };
                 if(slot.kind().equals("fuse"))protectiveFuses.add(branch);
                 if(!slot.broken()) {
-                    branches.add(new Branch(branch,terminals.get(slot.positive()),terminals.get(slot.negative()),"thermal_fuse",parameters));
+                    var end = terminals.get(slot.negative());
+                    if (slot.kind().equals("switch") && !slot.closed()) {
+                        end = new PortId(id, terminals.size());
+                        terminals.add(end);
+                    }
+                    branches.add(new Branch(branch, terminals.get(slot.positive()), end, "thermal_fuse", parameters));
                     devicesByBranch.put(branch,device);
                 }
             }
+            descriptors.add(new DeviceInput(id, "ports", List.copyOf(terminals), Map.of()));
         } else         if(device instanceof com.george_vi.electroenergetics.content.fuse.FuseDevice fuse) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
             if(!fuse.isBroken)branches.add(new Branch(main,p0,p1,"thermal_fuse",FuseParameters.forRating(fuse.setAmperage)));

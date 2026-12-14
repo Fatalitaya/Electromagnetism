@@ -141,6 +141,8 @@ enum TrialPurpose {
 
 #[derive(Default)]
 struct TrialCursor {
+    carrier_declined: bool,
+    port_declined: bool,
     ringing_fallback_until: Option<f64>,
     window_end: Option<f64>,
     errors: crate::solver::progress::ErrorHistory,
@@ -171,6 +173,11 @@ impl TrialCursor {
         {
             crate::solver::replay_profile::begin_trial();
             let trial = kernel.trial_seed(seed);
+            let use_ports = world_tick
+                && purpose == TrialPurpose::Advance
+                && !self.port_declined
+                && accuracy.is_some_and(Accuracy::gameplay)
+                && trial.port_window_ready();
             let mut policy = self.policy;
             let mut unit_policies = std::mem::take(&mut self.unit_policies);
             self.pending = Some((
@@ -179,6 +186,7 @@ impl TrialCursor {
                 purpose,
                 Box::pin(async move {
                     let result = match accuracy {
+                        _ if use_ports => trial.port_window(end).await,
                         Some(accuracy) if purpose == TrialPurpose::Ringing => {
                             trial.ringing_macro(end, accuracy).await
                         }
@@ -315,7 +323,18 @@ pub struct TickContinuation {
 }
 
 impl TickContinuation {
-    pub fn new(mut candidate: CircuitSession, request: Advance) -> Self {
+    pub fn new(candidate: CircuitSession, request: Advance) -> Self {
+        Self::with_update(candidate, request, false)
+    }
+
+    pub fn with_update(mut candidate: CircuitSession, request: Advance, update: bool) -> Self {
+        if candidate.accuracy.is_some_and(Accuracy::gameplay)
+            && !crate::solver::transient::reference_replay()
+        {
+            candidate
+                .kernel
+                .plan_window(update, request.requested_end, candidate.suggested_step);
+        }
         if crate::solver::transient::reference_replay()
             && let Some(accuracy) = candidate.accuracy
         {
@@ -454,6 +473,7 @@ impl TickContinuation {
         } else {
             self.candidate.meters.clear();
         }
+        self.candidate.kernel.solve_budget.accepted_steps = total.accepted_steps;
         self.candidate.cached = Some((self.request, result.clone()));
         Ok(Some(result))
     }
@@ -1392,7 +1412,10 @@ impl CircuitSession {
             && advancing.accepted.integration_budget.end_seconds != request.requested_end
         {
             advancing.accepted.integration_budget =
-                crate::state::IntegrationBudget::new(request.requested_end);
+                crate::state::WindowBudget::new(request.requested_end);
+        }
+        if cursor.carrier_declined {
+            advancing.solve_budget = Default::default();
         }
         let mut steps = 0_u32;
         let mut work = em_protocol::contract::AdvanceWork::default();
@@ -1426,7 +1449,9 @@ impl CircuitSession {
                 break;
             }
             if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
-                advancing.prepare_cycle_history();
+                if cursor.port_declined || !advancing.port_window_ready() {
+                    advancing.prepare_cycle_history();
+                }
             }
             let exact_interval = !cursor.policy.backward_euler()
                 && allow_exact_interval
@@ -1436,7 +1461,8 @@ impl CircuitSession {
                     || advancing.sampled_broadcast()
                     || world_tick
                         && self.accuracy.is_some_and(Accuracy::gameplay)
-                        && (advancing.electrically_idle()
+                        && ((!cursor.port_declined && advancing.port_window_ready())
+                            || advancing.electrically_idle()
                             || advancing.multirate_ready()
                             || advancing.cycle_ready())
                     || world_tick
@@ -1492,7 +1518,12 @@ impl CircuitSession {
                     .requested_end
                     .min(advancing.accepted().sampler.next_time())
             };
-            let boundary = advancing.cycle_boundary(boundary);
+            let boundary =
+                if exact_interval && !cursor.port_declined && advancing.port_window_ready() {
+                    boundary
+                } else {
+                    advancing.cycle_boundary(boundary)
+                };
             let anchor = advancing.accepted().time_seconds;
             let restart_end = cursor.restart_end.take();
             let mut end = restart_end.unwrap_or(anchor + h).min(boundary);
@@ -1596,6 +1627,33 @@ impl CircuitSession {
                 if let Some(timer) = fallback_start {
                     crate::solver::transient::ringing::fallback_time(anchor, timer.elapsed());
                 }
+                if world_tick
+                    && purpose == TrialPurpose::Advance
+                    && !cursor.port_declined
+                    && advancing.port_window_ready()
+                    && let Poll::Ready(Err(err)) = &trial
+                {
+                    if crate::solver::experiment::options().diagnostics {
+                        eprintln!("port window fallback: {}", err.diagnostic().reason);
+                    }
+                    cursor.port_declined = true;
+                    work.rejected_steps = work.rejected_steps.saturating_add(1);
+                    allow_exact_interval = false;
+                    continue;
+                }
+                // Discard the entire speculative envelope, including its phase
+                // history. Retry from the same anchor on the detailed radio grid.
+                if exact_interval
+                    && advancing.trying_wired_carrier()
+                    && let Poll::Ready(Err(error)) = &trial
+                    && error.retryable()
+                {
+                    cursor.carrier_declined = true;
+                    cursor.policy = GameStepPolicy::Radau;
+                    advancing.solve_budget = Default::default();
+                    work.rejected_steps = work.rejected_steps.saturating_add(1);
+                    continue;
+                }
                 if purpose == TrialPurpose::Ringing
                     && let Poll::Ready(Err(error)) = &trial
                     && error.retryable()
@@ -1652,6 +1710,16 @@ impl CircuitSession {
                     break;
                 }
                 if let Some(accuracy) = self.accuracy {
+                    if trial.end.time_seconds < end
+                        && !cursor.port_declined
+                        && advancing.port_window_ready()
+                        && world_tick
+                        && accuracy.gameplay()
+                    {
+                        cursor.port_declined = true;
+                        allow_exact_interval = false;
+                        end = trial.end.time_seconds;
+                    }
                     let actual_step = end - anchor;
                     // The next shaft interval starts with the usual full/half estimator. When
                     // only four quarters passed, apply the controller's safety factor before
@@ -1966,7 +2034,10 @@ impl CircuitSession {
                 break;
             }
             let mut candidate = candidate.expect("uninterrupted candidate");
-            if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
+            if world_tick
+                && self.accuracy.is_some_and(Accuracy::gameplay)
+                && (cursor.port_declined || !advancing.port_window_ready())
+            {
                 advancing.record_cycle_step(&candidate);
             }
             if let Err(error) = candidate
@@ -1992,6 +2063,7 @@ impl CircuitSession {
         self.reduced_anchor = (!allow_exact_interval && diagnostic.status == Status::Partial)
             .then_some(advancing.accepted().time_seconds);
         if advancing.accepted().time_seconds > request.accepted_start {
+            advancing.record_opening_pulses();
             self.kernel = advancing;
         }
         if unlimited {

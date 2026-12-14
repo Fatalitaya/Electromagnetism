@@ -42,6 +42,8 @@ public class ModCreativeTabs {
                         output.accept(ModBlocks.THREE_PHASE_MOTOR.asStack());
                         output.accept(ModBlocks.HIGH_VOLTAGE_RECTIFIER.asStack());
                         output.accept(ModBlocks.ZENER_DIODE.asStack());
+                        output.accept(ModBlocks.DETECTOR_DIODE.asStack());
+                        output.accept(ModBlocks.THREE_PHASE_RECTIFIER.asStack());
                         output.accept(ModBlocks.POWER_CHOKE.asStack());
                         output.accept(ModBlocks.NPN_TRANSISTOR.asStack());
                         output.accept(ModBlocks.PNP_TRANSISTOR.asStack());

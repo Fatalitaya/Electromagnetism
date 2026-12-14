@@ -16,16 +16,31 @@ pub(crate) mod passive;
 pub(crate) mod series;
 pub(crate) mod voltage_loop;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObservationKind {
+    Internal,
+    Load,
+    Storage,
+    Thermal,
+    Mechanical,
+    Instrument,
+    Protection,
+    Other,
+}
+
 /// Device and terminal relationships used by the transient observation controller.
-pub(crate) struct GameObservations {
+pub(crate) struct ObservationPlan {
     pub magnetic_bridge: bool,
     pub sine_rectifier: bool,
     pub inductor_ports: HashSet<(PortId, PortId)>,
-    pub internal_connections: Vec<bool>,
+    pub winding_connections: Vec<bool>,
+    pub kinds: Vec<ObservationKind>,
+    pub has_mixer: bool,
+    pub has_rectifier: bool,
     pub mixer_drives: HashMap<usize, usize>,
 }
 
-impl GameObservations {
+impl ObservationPlan {
     fn compile(branches: &[DcBranch]) -> Self {
         let mut winding_owners = HashSet::new();
         let mut instrument_ports = HashSet::new();
@@ -44,6 +59,7 @@ impl GameObservations {
                 branch.element,
                 Element::ThermalResistor(_)
                     | Element::Rectifier(_)
+                    | Element::Insulation(_)
                     | Element::Resistor { .. }
                     | Element::Inductor { .. }
                     | Element::Capacitor { .. }
@@ -87,15 +103,29 @@ impl GameObservations {
                 }
             }
         }
-        let internal_connections = branches
+        let kinds = branches
             .iter()
             .map(|branch| {
+                use ObservationKind::*;
                 let same_device = branch.positive.device == branch.negative.device;
-                let wire = !same_device && matches!(branch.element, Element::ThermalResistor(_));
-                let winding = same_device
-                    && matches!(branch.element, Element::Inductor { .. })
-                    && winding_owners.contains(&branch.positive.device);
-                (wire || winding) && !branch.ports().any(|port| instrument_ports.contains(&port))
+                let instrumented = branch.ports().any(|port| instrument_ports.contains(&port));
+                match branch.element {
+                    Element::ThermalResistor(_) if !same_device && !instrumented => Internal,
+                    Element::ThermalResistor(_) => Thermal,
+                    Element::Resistor { .. } if !instrumented => Load,
+                    Element::Resistor { .. } | Element::Meter { .. } => Instrument,
+                    Element::Inductor { .. } | Element::Capacitor { .. } | Element::Windings(_) => {
+                        Storage
+                    }
+                    Element::FieldAcShaft { .. }
+                    | Element::FieldShaft { .. }
+                    | Element::ShaftBoundary { .. }
+                    | Element::AcShaft { .. } => Mechanical,
+                    Element::Relay { .. } | Element::Rectifier(_) | Element::Insulation(_) => {
+                        Protection
+                    }
+                    _ => Other,
+                }
             })
             .collect();
         let inductor_ports = branches
@@ -113,13 +143,28 @@ impl GameObservations {
                     matches!(
                         b.element,
                         Element::SineVoltageSource { .. }
+                            | Element::Meter { .. }
                             | Element::Capacitor { .. }
                             | Element::Rectifier(_)
+                            | Element::Insulation(_)
                             | Element::ThermalResistor(_)
                             | Element::Resistor { .. }
                     )
                 }),
-            internal_connections,
+            winding_connections: branches
+                .iter()
+                .map(|b| {
+                    matches!(b.element, Element::Inductor { .. })
+                        && b.positive.device == b.negative.device
+                        && winding_owners.contains(&b.positive.device)
+                        && !b.ports().any(|p| instrument_ports.contains(&p))
+                })
+                .collect(),
+            kinds,
+            has_rectifier: rectifier,
+            has_mixer: branches
+                .iter()
+                .any(|b| matches!(b.element, Element::Mixer { .. })),
             mixer_drives,
             inductor_ports,
         }
@@ -128,9 +173,10 @@ impl GameObservations {
 
 pub(crate) struct Layout {
     pub clock_branches: Vec<usize>,
-    pub(crate) game_observations: GameObservations,
+    pub(crate) game_observations: ObservationPlan,
     pub(crate) chokes: chokes::Chokes,
     pub(crate) rectifier_stages: crate::solver::transient::stage_ports::Cache,
+    pub(crate) port_cache: crate::solver::transient::PortCache,
     pub(crate) stage_assembly: crate::solver::transient::StageAssemblyCache,
     pub series: Option<series::SeriesPorts>,
     pub(crate) winding_rows: std::sync::Mutex<
@@ -481,10 +527,11 @@ impl Layout {
                 None
             },
             winding_rows: Default::default(),
-            game_observations: GameObservations::compile(branches),
+            game_observations: ObservationPlan::compile(branches),
             chokes: chokes::Chokes::compile(branches),
             fixed_stage: Default::default(),
             rectifier_stages: Default::default(),
+            port_cache: Default::default(),
             stage_assembly: Default::default(),
             stage_pattern: Default::default(),
             passive_secondary_components,

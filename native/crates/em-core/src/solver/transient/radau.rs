@@ -12,6 +12,7 @@ pub(super) enum StageAssembly<'a> {
     Lobatto(Option<&'a crate::state::RadioPrediction>),
     Automatic,
     Ripple(&'a bridge::Ripple),
+    Choke(&'a choke_mode::FittedStep),
     Magnetic(&'a magnetic::Step),
     Winding { forced: bool, endpoint: bool },
     RequirePorts,
@@ -23,7 +24,94 @@ pub(super) enum StageAssembly<'a> {
 // devices are affine. Keep one immutable plan per equation mode and owner.
 #[derive(Default)]
 pub(crate) struct StageAssemblyCache {
+    buffers: std::sync::Mutex<SolverWorkspace>,
+    matrix: std::sync::Mutex<Matrix>,
     slots: [std::sync::Mutex<Option<std::sync::Arc<StageDevices>>>; 2],
+}
+
+// A future takes the buffers out of the cache before its first suspension.
+// Concurrent or nested solves get independent storage. No guard crosses await.
+#[derive(Default)]
+struct SolverWorkspace {
+    peaks: Vec<(f64, f64)>,
+    readings: Vec<dc::BranchOperatingPoint>,
+    recovery: crate::solver::sparse::reduction::RecoveryWorkspace,
+    ports: stage_ports::PortWorkspace,
+    rhs: Vec<f64>,
+    anchor: Vec<f64>,
+    delta: Vec<f64>,
+    base_residual: Vec<f64>,
+    base_tolerance: Vec<f64>,
+    candidate: Vec<f64>,
+    residual: Vec<f64>,
+    tolerance: Vec<f64>,
+}
+
+struct StageLease<'a> {
+    owner: &'a std::sync::Mutex<SolverWorkspace>,
+    buffers: SolverWorkspace,
+}
+
+impl Drop for StageLease<'_> {
+    fn drop(&mut self) {
+        *self.owner.lock().unwrap() = std::mem::take(&mut self.buffers);
+    }
+}
+
+impl StageAssemblyCache {
+    pub(super) fn take_peaks(&self) -> Vec<(f64, f64)> {
+        std::mem::take(&mut self.buffers.lock().unwrap().peaks)
+    }
+
+    pub(super) fn recycle_peaks(&self, mut peaks: Vec<(f64, f64)>) {
+        peaks.clear();
+        self.buffers.lock().unwrap().peaks = peaks;
+    }
+
+    pub(super) fn feed_forward(&self, c: &TransientCircuit) -> bool {
+        let plan = self.slots[0].lock().unwrap().clone();
+        plan.is_some_and(|plan| {
+            std::sync::Arc::ptr_eq(&plan.branches, &c.branches) && plan.carrier.feed_forward()
+        })
+    }
+
+    fn lease(&self, len: usize) -> StageLease<'_> {
+        let mut buffers = std::mem::take(&mut *self.buffers.lock().unwrap());
+        let SolverWorkspace {
+            peaks: _,
+            readings: _,
+            recovery: _,
+            ports: _,
+            rhs,
+            anchor,
+            delta,
+            base_residual,
+            base_tolerance,
+            candidate,
+            residual,
+            tolerance,
+        } = &mut buffers;
+        for row in [
+            rhs,
+            anchor,
+            delta,
+            base_residual,
+            base_tolerance,
+            candidate,
+            residual,
+            tolerance,
+        ] {
+            row.resize(len, 0.);
+        }
+        buffers.anchor.fill(0.);
+        buffers.delta.fill(0.);
+        buffers.base_residual.fill(0.);
+        buffers.base_tolerance.fill(1e-12);
+        StageLease {
+            owner: &self.buffers,
+            buffers,
+        }
+    }
 }
 
 struct StageDevices {
@@ -146,7 +234,11 @@ impl StageAssemblyCache {
             plan.nonlinear.push(i);
             let map = &circuit.layout.mappings[i];
             crate::solver::newton::Junction::collect(branch, map, &mut plan.junctions);
-            let ports = if !full && matches!(branch.element, Element::Rectifier(_)) {
+            let ports = if !full
+                && matches!(
+                    branch.element,
+                    Element::Rectifier(_) | Element::Insulation(_)
+                ) {
                 plan.split_current_rows
                     .extend(map[2..].iter().flatten().copied());
                 &map[..2]
@@ -177,7 +269,7 @@ impl StageAssemblyCache {
                 let locals: &[usize] = match circuit.branches[i].element {
                     Element::Mixer { .. } | Element::ControlledGain { .. } => &[2, 4],
                     Element::Diode { .. } => &[2],
-                    Element::Rectifier(_) => &[0, 1],
+                    Element::Rectifier(_) | Element::Insulation(_) => &[0, 1],
                     _ => {
                         plan.radio_rows.clear();
                         break;
@@ -296,25 +388,19 @@ impl StageEvaluation {
     }
 }
 
-// A suspended stage owns its working matrix. Only idle row buffers return
-// to the current worker, including after cancellation or numerical fallback.
-thread_local! {
-    static STAGE_MATRIX: std::cell::Cell<Matrix> = std::cell::Cell::default();
-}
+struct StageMatrix<'a>(Matrix, &'a std::sync::Mutex<Matrix>);
 
-struct StageMatrix(Matrix);
-
-impl StageMatrix {
-    fn from_fixed(fixed: &Matrix) -> Self {
-        let mut rows = STAGE_MATRIX.take();
+impl StageAssemblyCache {
+    fn matrix_from(&self, fixed: &Matrix) -> StageMatrix<'_> {
+        let mut rows = std::mem::take(&mut *self.matrix.lock().unwrap());
         rows.clone_from(fixed);
-        Self(rows)
+        StageMatrix(rows, &self.matrix)
     }
 }
 
-impl Drop for StageMatrix {
+impl Drop for StageMatrix<'_> {
     fn drop(&mut self) {
-        let _ = STAGE_MATRIX.try_with(|slot| slot.set(std::mem::take(&mut self.0)));
+        *self.1.lock().unwrap() = std::mem::take(&mut self.0);
     }
 }
 
@@ -543,8 +629,10 @@ impl TransientCircuit {
         threshold: f64,
     ) -> Result<bool, SolveError> {
         let n = self.layout.size;
-        let mut residual = vec![0.0; 2 * n];
-        let mut tolerance = vec![0.0; 2 * n];
+        let mut lease = self.layout.stage_assembly.lease(2 * n);
+        let residual = &mut lease.buffers.base_residual;
+        let tolerance = &mut lease.buffers.tolerance;
+        tolerance.fill(0.);
         let history = self.storage_history(seed).await?;
         let mut local = Vec::new();
         for i in 0..self.branches.len() {
@@ -571,7 +659,7 @@ impl TransientCircuit {
         }
         Ok(residual
             .iter()
-            .zip(tolerance)
+            .zip(tolerance.iter())
             .all(|(v, t)| v.is_finite() && v.abs() <= threshold * t))
     }
 
@@ -752,6 +840,23 @@ impl TransientCircuit {
                     b.branches[i].current,
                 );
                 let max_amps = low_i.abs().max(high_i.abs());
+                if matches!(
+                    branch.element,
+                    Element::Rectifier(_) | Element::Insulation(_)
+                ) {
+                    let (low_v, high_v) = super::game::dense_bounds(
+                        old.voltage,
+                        a.branches[i].voltage,
+                        b.branches[i].voltage,
+                    );
+                    if branch
+                        .element
+                        .surge_margin(low_v.abs().max(high_v.abs()), max_amps)
+                        .is_some_and(|margin| margin >= 0.0)
+                    {
+                        return Ok(None);
+                    }
+                }
                 let upper_without_cooling = old.local_values[r]
                     + h * m.ambient_ohms * max_amps.powi(2) / m.heat_capacity_joules_per_kelvin;
                 if m.ambient_kelvin + upper.max(upper_without_cooling) >= trip {
@@ -821,6 +926,7 @@ impl TransientCircuit {
             if let Some(stages) = bridge.stages(self, seed, t[1], phases).await {
                 return Ok(stages);
             }
+            crate::solver::experiment::count(&crate::solver::experiment::FULL_RETRY);
             progress::radau_fallback();
         }
         let mode = if reference_replay() {
@@ -907,7 +1013,7 @@ impl TransientCircuit {
         if !matches!(mode, StageAssembly::Partition(_)) {
             ringing::network_solve(seed.time_seconds);
         }
-        let rule = if matches!(mode, StageAssembly::Lobatto(_)) {
+        let rule = if matches!(mode, StageAssembly::Lobatto(_) | StageAssembly::Choke(_)) {
             Collocation::Lobatto
         } else {
             Collocation::Radau
@@ -1010,7 +1116,8 @@ impl TransientCircuit {
             (Some(history), stiff_magnetic, rows)
         };
         let n = self.layout.size;
-        let mut x = vec![0.0; n * 2];
+        let mut lease = self.layout.stage_assembly.lease(2 * n);
+        let x = &mut lease.buffers.anchor;
         for (map, point) in self
             .layout
             .mappings
@@ -1192,10 +1299,11 @@ impl TransientCircuit {
         }
         let forcing_rows = match mode {
             StageAssembly::Magnetic(step) => Some(step.rows.as_slice()),
+            StageAssembly::Choke(step) => Some(step.rows.as_slice()),
             _ => forcing_rows.as_deref(),
         };
         let mut local_values = Vec::new();
-        let anchor = x;
+        let anchor = &*x;
         let scalar_stamp = |i: usize,
                             x: &[f64],
                             increments: &[f64],
@@ -1503,14 +1611,11 @@ impl TransientCircuit {
                               mut matrix: Option<&mut Matrix>,
                               residual: &mut [f64]|
          -> Result<(), SolveError> {
-            let Element::Rectifier(model) = self.branches[i].element else {
-                unreachable!()
-            };
             let map = &self.layout.mappings[i];
             for offset in [0, n] {
                 let volts =
                     map[0].map_or(0.0, |r| x[offset + r]) - map[1].map_or(0.0, |r| x[offset + r]);
-                let (amps, slope) = model.characteristic(volts);
+                let (amps, slope) = self.branches[i].element.junction_current(volts).unwrap();
                 for (terminal, sign) in [(0, 1.0), (1, -1.0)] {
                     let Some(row) = map[terminal] else { continue };
                     residual[offset + row] += sign * amps;
@@ -1530,9 +1635,14 @@ impl TransientCircuit {
             }
             Ok(())
         };
-        let split_rectifier =
-            |i: usize| !full_equations && matches!(self.branches[i].element, Element::Rectifier(_));
-        let mut delta = vec![0.0; 2 * n];
+        let split_rectifier = |i: usize| {
+            !full_equations
+                && matches!(
+                    self.branches[i].element,
+                    Element::Rectifier(_) | Element::Insulation(_)
+                )
+        };
+        let mut delta = &mut lease.buffers.delta;
         let reusable = devices.reusable_jacobian;
         // The Arc keeps these exact coefficients immutable across parameter edits.
         let cached = if reusable {
@@ -1555,8 +1665,8 @@ impl TransientCircuit {
         } else {
             None
         };
-        let mut base_residual = vec![0.0; 2 * n];
-        let mut base_tolerance = vec![1e-12; 2 * n];
+        let mut base_residual = &mut lease.buffers.base_residual;
+        let mut base_tolerance = &mut lease.buffers.base_tolerance;
         let nonlinear = devices.nonlinear.as_slice();
         let variable = |branch: &DcBranch| variable_stage_branch(branch, full_equations);
         if let Some(matrix) = assembly_matrix.as_mut() {
@@ -1704,7 +1814,10 @@ impl TransientCircuit {
                         return true;
                     }
                     cutsets.is_empty()
-                        && (h <= RINGING_STEP_SECONDS
+                        && ((self.solve_budget.path == game::SolvePath::Ports
+                            && crate::solver::experiment::options().predictors
+                            && h <= LOADED_BRIDGE_STEP_SECONDS)
+                            || h <= RINGING_STEP_SECONDS
                             || matches!(mode, StageAssembly::Ripple(_))
                             || (h <= LOADED_BRIDGE_STEP_SECONDS
                                 && self
@@ -1725,6 +1838,7 @@ impl TransientCircuit {
                         &anchor,
                         &base_residual,
                         selected.as_deref(),
+                        &mut lease.buffers.ports,
                     )
                     .await
                     .ok()
@@ -1740,6 +1854,7 @@ impl TransientCircuit {
                             phases,
                             h,
                             prediction,
+                            &mut lease.buffers.rhs,
                         )
                         .await
                         .map(|d| (d, None))
@@ -1750,11 +1865,13 @@ impl TransientCircuit {
                     // Keep the full residual through the roundoff check and the
                     // first correction. Build the Jacobian only for bounds on
                     // nonlinear rows, replacement constraints or a full solve.
-                    let mut candidate = vec![0.0; anchor.len()];
-                    let mut residual = vec![0.0; 2 * n];
-                    let mut tolerance = base_tolerance.clone();
+                    let mut candidate = &mut lease.buffers.candidate;
+                    let mut residual = &mut lease.buffers.residual;
+                    residual.fill(0.);
+                    let mut tolerance = &mut lease.buffers.tolerance;
+                    tolerance.copy_from_slice(base_tolerance);
                     for pass in 0..=2 {
-                        for ((v, x), d) in candidate.iter_mut().zip(&anchor).zip(&increment) {
+                        for ((v, x), d) in candidate.iter_mut().zip(anchor).zip(&increment) {
                             *v = x + d;
                         }
                         if let (Some(active), Some(ports)) = (&selected, &devices.ports)
@@ -1768,7 +1885,7 @@ impl TransientCircuit {
                         }
                         if pass > 0 {
                             residual.fill(0.0);
-                            tolerance.clone_from(&base_tolerance);
+                            tolerance.copy_from_slice(base_tolerance);
                         }
                         for i in 0..self.branches.len() {
                             if scalar_stamp(
@@ -1809,8 +1926,8 @@ impl TransientCircuit {
                                     ) + 32.0 * f64::EPSILON * scale
                             })
                         });
-                        let mut assemble = |values: &[f64]| -> Result<StageMatrix, SolveError> {
-                            let mut workspace = StageMatrix::from_fixed(&fixed);
+                        let mut assemble = |values: &[f64]| -> Result<StageMatrix<'_>, SolveError> {
+                            let mut workspace = self.layout.stage_assembly.matrix_from(&fixed);
                             let mut scratch = vec![0.0; 2 * n];
                             let mut units = base_tolerance.clone();
                             for &i in nonlinear {
@@ -1870,6 +1987,7 @@ impl TransientCircuit {
                                 &candidate[..n],
                                 index_stage,
                                 true,
+                                std::mem::take(&mut lease.buffers.readings),
                             )
                             .await?;
                             let last = dc::stage_readings(
@@ -1879,8 +1997,14 @@ impl TransientCircuit {
                                 &candidate[n..],
                                 true,
                                 true,
+                                Vec::new(),
                             )
                             .await?;
+                            if selected.is_some() {
+                                crate::solver::experiment::count(
+                                    &crate::solver::experiment::ACTIVE_PORTS,
+                                );
+                            }
                             return Ok([first, last]);
                         }
                         if pass == 2 || radio {
@@ -1901,7 +2025,7 @@ impl TransientCircuit {
                                 }
                             }
                         }
-                        for r in &mut residual {
+                        for r in residual.iter_mut() {
                             *r = -*r;
                         }
                         let correction = if pass == 0
@@ -1932,10 +2056,13 @@ impl TransientCircuit {
                 if selected.take().is_none() {
                     break;
                 }
+                crate::solver::experiment::count(&crate::solver::experiment::PORT_RETRY);
             }
+            crate::solver::experiment::count(&crate::solver::experiment::FULL_RETRY);
             progress::radau_fallback();
         }
-        let mut x = anchor.clone();
+        let mut x = &mut lease.buffers.candidate;
+        x.copy_from_slice(anchor);
         let mut changing = std::borrow::Cow::Borrowed(devices.changing_rows.as_slice());
         if !cutsets.is_empty() {
             let rows = changing.to_mut();
@@ -1966,7 +2093,7 @@ impl TransientCircuit {
         if let StageAssembly::PolishBridge(candidate) = mode {
             for ((v, d), (&old, &guess)) in x
                 .iter_mut()
-                .zip(&mut delta)
+                .zip(delta.iter_mut())
                 .zip(anchor.iter().zip(candidate.iter().flatten()))
             {
                 *v = guess;
@@ -1974,10 +2101,12 @@ impl TransientCircuit {
             }
             direct = true;
         }
-        let mut workspace = StageMatrix::from_fixed(fixed);
+        let mut workspace = self.layout.stage_assembly.matrix_from(fixed);
         let jacobian = &mut workspace.0;
-        let mut residual = base_residual.clone();
-        let mut tolerance = base_tolerance.clone();
+        let mut residual = &mut lease.buffers.residual;
+        residual.copy_from_slice(base_residual);
+        let mut tolerance = &mut lease.buffers.tolerance;
+        tolerance.copy_from_slice(base_tolerance);
         progress::assembled(assembly);
 
         let mut iterations = 0;
@@ -2003,17 +2132,18 @@ impl TransientCircuit {
                 .chunks_exact_mut(n)
                 .zip([0.5 * h / p.step, h / p.step])
             {
-                for (value, &[a, b]) in part.iter_mut().zip(&p.coefficients) {
-                    *value = r * (a + r * b);
+                let weights = p.weights(r);
+                for (row, value) in part.iter_mut().enumerate() {
+                    *value = p.increment(row, r, weights);
                 }
             }
-            if delta.iter().zip(&anchor).all(|(v, a)| (v + a).is_finite())
+            if delta.iter().zip(anchor).all(|(v, a)| (v + a).is_finite())
                 && devices.junctions.iter().all(|j| {
                     j.damping(&anchor[..n], &delta[..n]) == 1.0
                         && j.damping(&anchor[n..], &delta[n..]) == 1.0
                 })
             {
-                for (v, d) in x.iter_mut().zip(&delta) {
+                for (v, d) in x.iter_mut().zip(delta.iter()) {
                     *v += d;
                 }
                 predicted = true;
@@ -2037,7 +2167,7 @@ impl TransientCircuit {
                 if !reuse {
                     jacobian.restore_rows(fixed, &changing);
                 }
-                tolerance.clone_from(&base_tolerance);
+                tolerance.copy_from_slice(base_tolerance);
             }
             assembled_at = Some(iterations);
             if direct {
@@ -2143,7 +2273,7 @@ impl TransientCircuit {
                     (0..residual.len()).all(within),
                     residual
                         .iter()
-                        .zip(&tolerance)
+                        .zip(tolerance.iter())
                         .map(|(value, scale)| value.abs() / scale)
                         .fold(0.0, f64::max),
                 )
@@ -2160,15 +2290,17 @@ impl TransientCircuit {
                 continue;
             }
             previous_norm = residual_norm;
-            let rhs: Vec<_> = if projected {
-                let mut rhs = vec![0.0; residual.len()];
+            let rhs = &mut lease.buffers.rhs;
+            if projected {
+                rhs.fill(0.);
                 for &r in &devices.radio_rows {
                     rhs[r] = -residual[r];
                 }
-                rhs
             } else {
-                residual.iter().map(|v| -v).collect()
-            };
+                for (out, &value) in rhs.iter_mut().zip(residual.iter()) {
+                    *out = -value;
+                }
+            }
             let updated = if let Some(base) = radio_fixed {
                 devices
                     .radio_cache
@@ -2211,6 +2343,7 @@ impl TransientCircuit {
                             (!full_equations && !reference_replay() && cutsets.is_empty())
                                 .then_some(tolerance.as_slice()),
                             !balanced,
+                            &mut lease.buffers.recovery,
                         )
                         .await
                         .map_err(SolveError::radau_newton)?
@@ -2246,6 +2379,8 @@ impl TransientCircuit {
                     .await
                     .map_err(SolveError::radau_newton)?,
             };
+            lease.buffers.recovery.solution = dx;
+            let dx = &lease.buffers.recovery.solution;
             if balanced {
                 limiting_correction = dx
                     .iter()
@@ -2269,8 +2404,16 @@ impl TransientCircuit {
                 if !full_equations {
                     self.recover_collocation_heat(seed, h, &mut x, rule, |_, _| {})?;
                 }
-                let a = dc::stage_point(&self.branches, t[0], &self.layout, &x[..n], index_stage)
-                    .await?;
+                let a = dc::stage_readings(
+                    &self.branches,
+                    t[0],
+                    &self.layout,
+                    &x[..n],
+                    index_stage,
+                    false,
+                    std::mem::take(&mut lease.buffers.readings),
+                )
+                .await?;
                 let b = dc::point(&self.branches, end, &self.layout, &x[n..]).await?;
                 return Ok([a, b]);
             }
@@ -2283,7 +2426,7 @@ impl TransientCircuit {
             }
             undamped = alpha == 1.0;
             crate::solver::replay_profile::radau_update(alpha, residual_norm);
-            for (r, correction) in dx.into_iter().enumerate() {
+            for (r, correction) in dx.iter().copied().enumerate() {
                 let change = alpha * correction;
                 delta[r] += change;
                 x[r] += change;
@@ -2331,7 +2474,12 @@ impl TransientCircuit {
             // These two-terminal KCL rows consist solely of the branch current.
             // Storage and temperature enter separate constitutive equations.
             // Eliminated junctions inject I(v) directly at both nodes.
-            if !full_equations && matches!(branch.element, Element::Rectifier(_)) {
+            if !full_equations
+                && matches!(
+                    branch.element,
+                    Element::Rectifier(_) | Element::Insulation(_)
+                )
+            {
                 for &row in map[..2].iter().flatten() {
                     rows[row] = None;
                 }
@@ -2430,7 +2578,7 @@ impl TransientCircuit {
         self.recover_collocation_heat(seed, h, x, Collocation::Radau, record)
     }
 
-    fn recover_collocation_heat(
+    pub(super) fn recover_collocation_heat(
         &self,
         seed: &AcceptedState,
         h: f64,
@@ -2440,15 +2588,12 @@ impl TransientCircuit {
     ) -> Result<(), SolveError> {
         let n = self.layout.size;
         for (i, branch) in self.branches.iter().enumerate() {
-            let rectifier = if let Element::Rectifier(m) = branch.element {
-                Some(m)
-            } else {
-                None
-            };
-            let Some(local_row) = rectifier
-                .map(|_| 3)
-                .or_else(|| branch.element.fixed_resistance_thermal_row())
-            else {
+            let Some(local_row) = matches!(
+                branch.element,
+                Element::Rectifier(_) | Element::Insulation(_)
+            )
+            .then_some(3)
+            .or_else(|| branch.element.fixed_resistance_thermal_row()) else {
                 continue;
             };
             let (model, _) = branch.element.thermal_node().unwrap();
@@ -2460,10 +2605,10 @@ impl TransientCircuit {
                 Element::TappedWire(wire) => {
                     wire.fixed_heating_watts(&self.layout.local(i, &x[offset..]))
                 }
-                Element::Rectifier(m) => {
+                Element::Rectifier(_) | Element::Insulation(_) => {
                     let volts = map[0].map_or(0.0, |r| x[offset + r])
                         - map[1].map_or(0.0, |r| x[offset + r]);
-                    let amps = m.characteristic(volts).0;
+                    let amps = branch.element.junction_current(volts).unwrap().0;
                     x[offset + map[2].unwrap()] = amps;
                     volts * amps
                 }
@@ -2479,7 +2624,9 @@ impl TransientCircuit {
                 let values = &seed.operating_point.branches[i].local_values;
                 let watts = match branch.element {
                     Element::TappedWire(wire) => wire.fixed_heating_watts(values),
-                    Element::Rectifier(_) => (values[0] - values[1]) * values[2],
+                    Element::Rectifier(_) | Element::Insulation(_) => {
+                        (values[0] - values[1]) * values[2]
+                    }
                     _ => model.ambient_ohms * values[2] * values[2],
                 };
                 rate * (watts - cooling * old)
@@ -2505,11 +2652,18 @@ impl TransientCircuit {
             x[row] = a;
             x[n + row] = b;
             record(i, [da, db]);
-            if let Some(m) = rectifier {
+            if matches!(
+                branch.element,
+                Element::Rectifier(_) | Element::Insulation(_)
+            ) {
                 for (stage, offset) in [0, n].into_iter().enumerate() {
                     let values =
                         std::array::from_fn::<_, 4, _>(|j| map[j].map_or(0.0, |r| x[offset + r]));
-                    let original = m.balance(&values)?;
+                    let original = match branch.element {
+                        Element::Rectifier(m) => m.balance(&values)?,
+                        Element::Insulation(m) => m.balance(&values)?,
+                        _ => unreachable!(),
+                    };
                     let derivative = model.heat_capacity_joules_per_kelvin
                         * (rule.weights()[stage][0] * (a - old)
                             + rule.weights()[stage][1] * (b - old)
@@ -2616,6 +2770,11 @@ impl TransientCircuit {
         .await?;
         let mut endpoint = totals.finish(end, b, pb);
         self.integrate_storage_work(seed, Some(&a), &mut endpoint, rule)?;
+        // Only the endpoint escapes the trial. Return private stage storage
+        // after the final use, without holding a lock across a suspension.
+        let mut readings = a.branches;
+        readings.clear();
+        self.layout.stage_assembly.buffers.lock().unwrap().readings = readings;
         if let Some(forcing) = forcing {
             forcing.correct_means(&mut endpoint)?;
         }

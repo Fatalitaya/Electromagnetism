@@ -19,6 +19,8 @@
   "electroenergetics.tooltip.electromagnetism.insulation_voltage": "Insulation Voltage:",
   "electromagnetism.rating.inductance": "Inductance:",
   "block.electromagnetism.high_voltage_rectifier": "High-Voltage Rectifier",
+  "block.electromagnetism.detector_diode": "Detector Diode",
+  "block.electromagnetism.three_phase_rectifier": "Three-Phase Rectifier",
   "block.electromagnetism.zener_diode": "Zener Diode",
   "block.electromagnetism.power_choke": "Power Choke",
   "electromagnetism.gauge.mode": "Display Mode",

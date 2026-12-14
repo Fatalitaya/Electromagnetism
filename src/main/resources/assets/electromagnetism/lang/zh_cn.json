@@ -19,6 +19,8 @@
   "electroenergetics.tooltip.electromagnetism.insulation_voltage": "绝缘耐压：",
   "electromagnetism.rating.inductance": "电感：",
   "block.electromagnetism.high_voltage_rectifier": "高耐压整流管",
+  "block.electromagnetism.detector_diode": "检波二极管",
+  "block.electromagnetism.three_phase_rectifier": "三相整流桥",
   "block.electromagnetism.zener_diode": "齐纳二极管",
   "block.electromagnetism.power_choke": "动力扼流圈",
   "electromagnetism.gauge.mode": "显示模式",

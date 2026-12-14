@@ -40,6 +40,10 @@ struct Entry {
 pub(crate) struct Cache(Mutex<Vec<Entry>>);
 
 struct Response {
+    // The surrounding cache keys the passive operator by topology, ordered
+    // conducting ports, constraints and step length. Only reuse a tangent
+    // inside that operator and always certify the nonlinear port law again.
+    tangent: Mutex<Option<Arc<linear::PortSystem>>>,
     factors: PortPredictor,
     impedance: Vec<f64>,
     // Full response to a unit withdrawal at each port. Reuse the same
@@ -47,13 +51,23 @@ struct Response {
     columns: Vec<Vec<f64>>,
 }
 
+// Current, own derivative, coupled column, coupled derivative.
+type LawValue = (f64, f64, usize, f64);
+
+#[derive(Default)]
+pub(super) struct PortWorkspace {
+    initial: Vec<LawValue>,
+    laws: Vec<LawValue>,
+    recovered: Vec<LawValue>,
+}
+
 /// Linearize the same port laws for a correction driven by the residual
 /// measured after reconstructing all node voltages and branch currents.
 pub(super) struct PortCorrection<'a> {
     response: Arc<Response>,
     pins: &'a [Pins],
-    laws: Vec<(f64, f64, usize, f64)>,
-    jacobian: linear::PortSystem,
+    laws: &'a [LawValue],
+    jacobian: Arc<linear::PortSystem>,
 }
 
 impl PortCorrection<'_> {
@@ -119,14 +133,13 @@ pub(super) struct PortPlan {
     models: Vec<Law>,
     damping: Vec<crate::solver::newton::Junction>,
     heat: Vec<(Pins, usize, usize, crate::model::thermal::ThermalResistor)>,
-    active: Mutex<Option<Arc<ActivePorts>>>,
+    active: Mutex<Vec<Arc<ActivePorts>>>,
 }
 
 pub(super) struct ActivePorts {
     plan: PortPlan,
     indices: Vec<usize>,
     mask: u32,
-    winding: bool,
     fixed: Vec<(Pins, crate::model::rectifier::Rectifier)>,
 }
 
@@ -134,11 +147,11 @@ impl ActivePorts {
     pub(super) fn valid(&self, candidate: &[f64]) -> bool {
         self.fixed
             .iter()
-            .all(|&(pair, m)| m.reverse_predictor(voltage(pair, candidate), self.winding))
+            .all(|&(pair, m)| m.reverse_predictor(voltage(pair, candidate)))
     }
 }
 impl PortPlan {
-    // Predict flat reverse junctions with a constant current injection.
+    // Stamp the reverse segment as a fixed conductance for this active set.
     // Keep the parallel capacitances, winding fluxes and meters in the
     // passive network. The complete stage still verifies every junction.
     pub(super) fn active(
@@ -150,11 +163,10 @@ impl PortPlan {
         if indices.len() < 3 || radau::reference_replay() {
             return None;
         }
-        let winding = circuit.layout.game_observations.magnetic_bridge;
         let mut mask = 0u32;
         for (i, &branch) in indices.iter().enumerate() {
             let map = &circuit.layout.mappings[branch];
-            if !matches!(circuit.branches[branch].element, Element::Rectifier(m) if m.reverse_predictor(voltage([map[0],map[1]],anchor), winding))
+            if !matches!(circuit.branches[branch].element, Element::Rectifier(m) if m.reverse_predictor(voltage([map[0],map[1]],anchor)))
             {
                 mask |= 1 << i;
             }
@@ -165,7 +177,7 @@ impl PortPlan {
             return None;
         }
         let mut cached = self.active.lock().unwrap();
-        if let Some(found) = cached.as_ref().filter(|p| p.mask == mask) {
+        if let Some(found) = cached.iter().find(|p| p.mask == mask) {
             return Some(found.clone());
         }
         let mut fixed = Vec::new();
@@ -192,10 +204,14 @@ impl PortPlan {
             plan: Self::compile(circuit, &junctions)?,
             indices: keep,
             mask,
-            winding,
             fixed,
         });
-        *cached = Some(selected.clone());
+        // Retain recurring conducting pairs through a complete six-pulse cycle.
+        // Parameter edits replace the parent plan and its entire mask cache.
+        if cached.len() >= 12 {
+            cached.remove(0);
+        }
+        cached.push(selected.clone());
         Some(selected)
     }
 
@@ -301,6 +317,7 @@ impl TransientCircuit {
         anchor: &[f64],
         base: &[f64],
         active: Option<&'a ActivePorts>,
+        workspace: &'a mut PortWorkspace,
     ) -> Result<Option<(Vec<f64>, PortCorrection<'a>)>, SolveError> {
         let mut rhs: Vec<_> = base.iter().map(|v| -v).collect();
         let heat = &plan.heat;
@@ -308,7 +325,7 @@ impl TransientCircuit {
             for &(pair, _) in &selected.fixed {
                 inject(
                     pair,
-                    crate::model::rectifier::Rectifier::FORWARD_SATURATION_AMPERES,
+                    -voltage(pair, anchor) * crate::model::rectifier::Rectifier::OFF_SIEMENS,
                     &mut rhs,
                 );
             }
@@ -360,21 +377,21 @@ impl TransientCircuit {
             response
         } else {
             let mut network = fixed.port_network();
-            for (pair, law) in pins.iter().zip(models) {
-                if !matches!(law, Law::Junction(_)) {
-                    continue;
-                }
+            let active_pins = pins.iter().zip(models).filter_map(|(pair, law)| {
+                matches!(law, Law::Junction(_)).then_some((pair, SHUNT_SIEMENS))
+            });
+            let reverse_pins = active
+                .into_iter()
+                .flat_map(|p| &p.fixed)
+                .map(|(pair, _)| (pair, crate::model::rectifier::Rectifier::OFF_SIEMENS));
+            for (pair, conductance) in active_pins.chain(reverse_pins) {
                 for (a, row) in pair.iter().enumerate() {
                     for (b, col) in pair.iter().enumerate() {
                         if let (Some(row), Some(col)) = (row, col) {
                             network.add_solver(
                                 *row,
                                 *col,
-                                if a == b {
-                                    SHUNT_SIEMENS
-                                } else {
-                                    -SHUNT_SIEMENS
-                                },
+                                if a == b { conductance } else { -conductance },
                             )?;
                         }
                     }
@@ -445,6 +462,7 @@ impl TransientCircuit {
                 columns.push(column);
             }
             let response = Arc::new(Response {
+                tangent: Mutex::default(),
                 factors: PortPredictor::new(factors, symbolic).await,
                 impedance,
                 columns,
@@ -465,42 +483,44 @@ impl TransientCircuit {
             response
         };
         let before: PortValues = pins.iter().map(|&p| voltage(p, anchor)).collect();
-        let evaluate = |port_values: &[f64]| {
-            models
-                .iter()
-                .enumerate()
-                .map(|(i, m)| match m {
-                    Law::Junction(junction) => {
-                        let (amps, slope) = junction.characteristic(port_values[i]);
-                        (
-                            amps - SHUNT_SIEMENS * (port_values[i] - before[i]),
-                            slope - SHUNT_SIEMENS,
-                            i,
-                            0.0,
-                        )
-                    }
-                    Law::CopperDrop(dr) => (
-                        -dr * port_values[i + 1] * port_values[i],
-                        -dr * port_values[i + 1],
-                        i + 1,
-                        -dr * port_values[i],
-                    ),
-                    Law::JouleHeat(m) => {
-                        let dr = m.ambient_ohms * m.coefficient_per_kelvin;
-                        let resistance = m.ambient_ohms + dr * port_values[i];
-                        let amps = port_values[i - 1];
-                        (
-                            -resistance * amps * amps,
-                            -dr * amps * amps,
-                            i - 1,
-                            -2.0 * resistance * amps,
-                        )
-                    }
-                })
-                .collect::<Vec<_>>()
+        let PortWorkspace {
+            initial,
+            laws,
+            recovered: actual_laws,
+        } = workspace;
+        let evaluate = |port_values: &[f64], values: &mut Vec<LawValue>| {
+            values.clear();
+            values.extend(models.iter().enumerate().map(|(i, m)| match m {
+                Law::Junction(junction) => {
+                    let (amps, slope) = junction.characteristic(port_values[i]);
+                    (
+                        amps - SHUNT_SIEMENS * (port_values[i] - before[i]),
+                        slope - SHUNT_SIEMENS,
+                        i,
+                        0.0,
+                    )
+                }
+                Law::CopperDrop(dr) => (
+                    -dr * port_values[i + 1] * port_values[i],
+                    -dr * port_values[i + 1],
+                    i + 1,
+                    -dr * port_values[i],
+                ),
+                Law::JouleHeat(m) => {
+                    let dr = m.ambient_ohms * m.coefficient_per_kelvin;
+                    let resistance = m.ambient_ohms + dr * port_values[i];
+                    let amps = port_values[i - 1];
+                    (
+                        -resistance * amps * amps,
+                        -dr * amps * amps,
+                        i - 1,
+                        -2.0 * resistance * amps,
+                    )
+                }
+            }));
         };
-        let initial = evaluate(&before);
-        for (&pair, law) in pins.iter().zip(&initial) {
+        evaluate(&before, initial);
+        for (&pair, law) in pins.iter().zip(initial.iter()) {
             inject(pair, -law.0, &mut rhs);
         }
         let constrain = |rhs: &mut [f64]| {
@@ -520,33 +540,79 @@ impl TransientCircuit {
         let free = response.factors.predict(&rhs, symbolic).await?;
         let open: PortValues = pins.iter().map(|&p| voltage(p, &free)).collect();
         let mut port_values = before.clone();
-        let mut jacobian = linear::PortSystem::new(ports);
+        let propagate = crate::solver::experiment::options().predictors
+            && !radau::reference_replay()
+            && ports <= 24
+            && models.iter().all(|law| matches!(law, Law::Junction(_)));
+        let mut tangent = if propagate {
+            response.tangent.lock().unwrap().clone()
+        } else {
+            None
+        };
+        if let Some(operator) = &tangent {
+            // Predict both collocation nodes with the same linear response.
+            // Near a knee the chord is unreliable. Start ordinary Newton at
+            // the accepted voltages instead of extrapolating across the knee.
+            if let Ok(change) = operator.solve(&open)
+                && models.iter().enumerate().all(|(j, law)| {
+                    let Law::Junction(model) = law else {
+                        return false;
+                    };
+                    let v = before[j] + change[j];
+                    v > -model.knee_volts + 0.1
+                        && ((v < -0.1 && before[j] < -0.1) || change[j].abs() < 0.01)
+                })
+            {
+                for (v, dv) in port_values.iter_mut().zip(change) {
+                    *v += dv;
+                }
+            } else {
+                tangent = None;
+            }
+        }
+        let mut local = None;
         let mut residual = PortValues::with_capacity(ports);
         for iteration in 0..20 {
             checkpoint().await;
             let _iteration = crate::solver::progress::newton_iteration();
-            let mut laws = if iteration == 0 {
-                initial.clone()
+            if iteration == 0 && tangent.is_none() {
+                laws.clone_from(initial);
             } else {
-                evaluate(&port_values)
-            };
-            for (law, old) in laws.iter_mut().zip(&initial) {
+                evaluate(&port_values, laws);
+            }
+            for (law, old) in laws.iter_mut().zip(initial.iter()) {
                 law.0 -= old.0;
             }
             residual.clone_from(&open);
-            let mut dx = jacobian.refactor(&mut residual, |jacobian, residual| {
-                for i in 0..ports {
-                    residual[i] -= port_values[i] - before[i];
-                    for j in 0..ports {
-                        let z = response.impedance[i * ports + j];
-                        residual[i] -= z * laws[j].0;
-                        jacobian[i * ports + j] += z * laws[j].1;
-                        jacobian[i * ports + laws[j].2] += z * laws[j].3;
-                    }
-                    jacobian[i * ports + i] += 1.0;
+            for i in 0..ports {
+                residual[i] -= port_values[i] - before[i];
+                for j in 0..ports {
+                    residual[i] -= response.impedance[i * ports + j] * laws[j].0;
                 }
-            })?;
+            }
+            let predicted = tangent
+                .as_ref()
+                .filter(|_| residual.iter().all(|r| r.abs() < 1e-11));
+            let mut dx = if let Some(operator) = predicted {
+                operator.solve(&residual)?
+            } else {
+                tangent = None;
+                let jacobian = local.get_or_insert_with(|| linear::PortSystem::new(ports));
+                jacobian.refactor(&mut residual, |jacobian, _| {
+                    for i in 0..ports {
+                        for j in 0..ports {
+                            let z = response.impedance[i * ports + j];
+                            jacobian[i * ports + j] += z * laws[j].1;
+                            jacobian[i * ports + laws[j].2] += z * laws[j].3;
+                        }
+                        jacobian[i * ports + i] += 1.0;
+                    }
+                })?
+            };
             if dx.iter().all(|d| d.abs() < 1e-9) {
+                let jacobian = tangent
+                    .take()
+                    .unwrap_or_else(|| Arc::new(local.take().unwrap()));
                 // The passive RHS is dead after prediction. Reuse its allocation
                 // and retain the free response in case a cutset needs another iteration.
                 let recovered = &mut rhs;
@@ -559,7 +625,7 @@ impl TransientCircuit {
                         get(pair[0]) - get(pair[1])
                     })
                     .collect();
-                let actual_laws = evaluate(&actual);
+                evaluate(&actual, actual_laws);
                 // Reduced ports contain only junctions. Their unit responses
                 // have homogeneous cutset rows, so a current correction preserves
                 // the imposed winding constraints up to roundoff. Keep iterating
@@ -571,8 +637,8 @@ impl TransientCircuit {
                     // through the same port Jacobian before the full KCL check.
                     let errors: PortValues = actual_laws
                         .iter()
-                        .zip(&initial)
-                        .zip(&laws)
+                        .zip(initial.iter())
+                        .zip(laws.iter())
                         .map(|((actual, old), law)| actual.0 - old.0 - law.0)
                         .collect();
                     if errors.iter().any(|value| value.abs() > 1e-13) {
@@ -601,12 +667,15 @@ impl TransientCircuit {
                     || iteration >= 4
                     || actual_laws
                         .iter()
-                        .zip(&initial)
-                        .zip(&laws)
+                        .zip(initial.iter())
+                        .zip(laws.iter())
                         .all(|((a, b), c)| {
                             (a.0 - b.0 - c.0).abs() <= 1e-13 + 8.0 * f64::EPSILON * a.0.abs()
                         })
                 {
+                    if propagate {
+                        *response.tangent.lock().unwrap() = Some(jacobian.clone());
+                    }
                     return Ok(Some((
                         rhs,
                         PortCorrection {

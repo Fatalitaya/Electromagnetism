@@ -30,6 +30,38 @@ impl Collocation {
         }
     }
 
+    /// Integrate the two directions of the quadratic power interpolant.
+    /// Simpson is exact between consecutive roots. Solving for the smaller
+    /// root via the product avoids cancellation near a stage boundary.
+    pub(super) fn directional_work(self, h: f64, [v, u, w]: [f64; 3]) -> [f64; 2] {
+        let a = self.curvature(v, u, w);
+        let b = w - v - a;
+        let net = h * self.mean(v, u, w);
+        let mut work = [net.max(0.), (-net).max(0.)];
+        let disc = b * b - 4. * a * v;
+        if disc <= 0. {
+            return work;
+        }
+        let q = -0.5 * (b + disc.sqrt().copysign(b));
+        let mut roots = [if a == 0. { 1. } else { q / a }, v / q];
+        if roots[1] < roots[0] {
+            roots.swap(0, 1);
+        }
+        let power = |t: f64| v + t * (b + t * a);
+        let mut left = 0.;
+        let mut exchange = 0.;
+        for right in roots.into_iter().filter(|&t| t > 0. && t < 1.).chain([1.]) {
+            let area = h * (right - left) / 6.
+                * (power(left) + 4. * power(0.5 * (left + right)) + power(right));
+            exchange += if net < 0. { area } else { -area }.max(0.);
+            left = right;
+        }
+        for value in &mut work {
+            *value += exchange;
+        }
+        work
+    }
+
     pub(super) fn weights(self) -> [[f64; 2]; 2] {
         match self {
             Self::Radau => radau::INVERSE,
@@ -141,6 +173,7 @@ impl TransientCircuit {
         swing: f64,
         credit: &mut crate::state::ChokeBudget,
         adaptive: bool,
+        fitted_error: Option<f64>,
     ) -> Option<(f64, f64)> {
         // Earn at most one normalized allowance over this request. Release
         // saved credit over eight LC periods so a quiet prefix cannot pay
@@ -182,9 +215,10 @@ impl TransientCircuit {
         let (sine, cosine) = theta.sin_cos();
         let propagation =
             ((nr * dr + ni * di) / norm - cosine).hypot((ni * dr - nr * di) / norm - sine);
-        credit.balance = (credit.balance - swing * propagation / voltage_tolerance).max(0.0);
+        let defect = fitted_error.unwrap_or(swing * propagation);
+        credit.balance = (credit.balance - defect / voltage_tolerance).max(0.0);
         let allowance = voltage_tolerance * available;
-        Some((swing * propagation, allowance))
+        Some((defect, allowance))
     }
 
     /// Predict the ordinary trial limit from the last accepted AC swing. This
@@ -205,7 +239,7 @@ impl TransientCircuit {
             let Some(credit) = credits.get(mode.inductor) else {
                 continue;
             };
-            let previous = credit.choke[self.choke_terminal(mode)];
+            let previous = credit.choke(self.choke_terminal(mode));
             let swing = previous.swing_volts;
             if swing <= 0.0 || !swing.is_finite() || !self.underdamped_choke(mode) {
                 continue;
@@ -225,7 +259,15 @@ impl TransientCircuit {
                 };
                 let mut predicted = previous;
                 let score = self
-                    .choke_propagation_error(rule, h, h / period_scale, swing, &mut predicted, true)
+                    .choke_propagation_error(
+                        rule,
+                        h,
+                        h / period_scale,
+                        swing,
+                        &mut predicted,
+                        true,
+                        None,
+                    )
                     .map_or(0.0, |(defect, allowance)| defect / allowance);
                 if rule == Collocation::Lobatto {
                     score.max(super::choke_mode::storage_error(
@@ -246,6 +288,17 @@ impl TransientCircuit {
                 .max(minimum);
             while h > minimum && score(h) > 0.81 {
                 h = (0.5 * h).max(minimum);
+            }
+            // Try one larger interval only after a resolved oscillation.
+            // A failed fit returns to the ordinary dyadic ladder.
+            if crate::solver::experiment::options().predictors
+                && !super::radau::reference_replay()
+                && self.layout.chokes.modes.len() == 1
+                && previous.fit_allowed
+                && h * 2. <= 0.7 * period_scale
+                && self.use_lobatto(2. * h)
+            {
+                h *= 2.;
             }
             if h < limit {
                 super::choke_mode::clamp(self, mode, h);

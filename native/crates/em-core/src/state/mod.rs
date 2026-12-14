@@ -30,7 +30,6 @@ pub enum InitialStorage {
 
 pub type InitialConditions = HashMap<Id, InitialStorage>;
 
-#[cfg(feature = "window-observations")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct MomentBudget {
     integral: f64,
@@ -39,7 +38,6 @@ pub(crate) struct MomentBudget {
     square_error: f64,
 }
 
-#[cfg(feature = "window-observations")]
 impl MomentBudget {
     /// Compare the Radau readings with an embedded integration of the same
     /// quadratic trajectory. Charge only the new defect against the remaining
@@ -136,19 +134,37 @@ impl MomentBudget {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ChokeBudget {
+    pub fit_allowed: bool,
     pub swing_volts: f64,
     pub elapsed_seconds: f64,
     pub balance: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BranchBudget {
     pub work: [f64; 4],
     pub initialized: bool,
-    pub choke: [ChokeBudget; 2],
-    #[cfg(feature = "window-observations")]
+    // Only an underdamped inductor needs per-terminal phase allowances.
+    // Ordinary branches copy their work balance without copying unused modes.
+    choke: Option<Box<[ChokeBudget; 2]>>,
+    pub window: Option<Box<LoadWindow>>,
+}
+
+impl BranchBudget {
+    pub(crate) fn choke(&self, terminal: usize) -> ChokeBudget {
+        self.choke
+            .as_ref()
+            .map_or(ChokeBudget::default(), |pair| pair[terminal])
+    }
+
+    pub(crate) fn choke_mut(&mut self, terminal: usize) -> &mut ChokeBudget {
+        &mut self.choke.get_or_insert_with(Default::default)[terminal]
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct LoadWindow {
     pub moments: [MomentBudget; 2],
-    #[cfg(feature = "window-observations")]
     pub seconds: f64,
 }
 
@@ -211,12 +227,44 @@ pub(crate) struct RadioPrediction {
     pub end: f64,
     pub step: f64,
     pub coefficients: Vec<[f64; 2]>,
+    pub carrier_angle: f64,
+}
+
+impl RadioPrediction {
+    /// Express a phase rotation in the coordinates of the last two Lobatto
+    /// increments. In the small-angle limit use the polynomial basis directly.
+    pub(crate) fn weights(&self, t: f64) -> [f64; 2] {
+        let theta = self.carrier_angle;
+        if theta < 1e-4 {
+            return [t, t * t];
+        }
+        let phasor = |r: f64| {
+            let angle = theta * r;
+            [angle.sin(), -2. * (0.5 * angle).sin().powi(2)]
+        };
+        let [s, c] = phasor(t);
+        let [s0, c0] = phasor(-1.);
+        let [s1, c1] = phasor(-0.5);
+        let det = s0 * c1 - s1 * c0;
+        let left = (s * c1 - c * s1) / det;
+        let mid = (c * s0 - s * c0) / det;
+        [-left - 0.5 * mid, left + 0.25 * mid]
+    }
+
+    pub(crate) fn increment(&self, row: usize, t: f64, weights: [f64; 2]) -> f64 {
+        let [a, b] = self.coefficients[row];
+        if self.carrier_angle == 0. {
+            t * (a + t * b)
+        } else {
+            weights[0] * a + weights[1] * b
+        }
+    }
 }
 
 /// Remaining relative integration allowance per branch, in joules for absorbed,
 /// returned and dissipated work, and newton metre seconds for shaft impulse.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct IntegrationBudget {
+pub(crate) struct WindowBudget {
     pub probes: Option<std::sync::Arc<ProbeMap>>,
     pub magnetic: Option<std::sync::Arc<crate::solver::transient::magnetic::History>>,
     pub radio_prediction: Option<std::sync::Arc<RadioPrediction>>,
@@ -275,7 +323,7 @@ impl WorkRoundoff {
     }
 }
 
-impl IntegrationBudget {
+impl WindowBudget {
     pub(crate) fn new(end_seconds: f64) -> Self {
         Self {
             end_seconds,
@@ -307,14 +355,14 @@ impl IntegrationBudget {
             credits: self
                 .credits
                 .as_ref()
-                .map(|all| std::sync::Arc::new(indices.iter().map(|&i| all[i]).collect())),
+                .map(|all| std::sync::Arc::new(indices.iter().map(|&i| all[i].clone()).collect())),
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct AcceptedState {
-    pub(crate) integration_budget: IntegrationBudget,
+    pub(crate) integration_budget: WindowBudget,
     pub(crate) envelope: Option<std::sync::Arc<crate::solver::transient::EnvelopeHistory>>,
     pub time_seconds: f64,
     /// Trial seeds share this snapshot. In-place edits use Arc::make_mut before writes.

@@ -2,6 +2,7 @@ package com.electromagnetism.registry;
 
 import com.electromagnetism.ElectromagnetismMod;
 import com.electromagnetism.content.electronics.PowerChokeDevice;
+import com.electromagnetism.content.electronics.ThreePhaseRectifierDevice;
 import com.george_vi.electroenergetics.content.electronic_components.diode.DiodeDevice;
 
 import com.electromagnetism.content.electromechanics.excitation.ExcitationStatorDevice;
@@ -46,6 +47,10 @@ public class ModDeviceTypes {
 
     public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<DiodeDevice>> HIGH_VOLTAGE_RECTIFIER = rectifier("high_voltage_rectifier");
     public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<DiodeDevice>> ZENER_DIODE = rectifier("zener_diode");
+    public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<DiodeDevice>> DETECTOR_DIODE = rectifier("detector_diode");
+    public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<ThreePhaseRectifierDevice>> THREE_PHASE_RECTIFIER =
+            DEVICES.register("three_phase_rectifier", () -> new SimulatedDeviceType<>(ElectromagnetismMod.rl("three_phase_rectifier"),
+                    (type, level, pos, data) -> new ThreePhaseRectifierDevice(level, pos, data, type)));
     public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<PowerChokeDevice>> POWER_CHOKE =
             DEVICES.register("power_choke", () -> new SimulatedDeviceType<>(ElectromagnetismMod.rl("power_choke"),
                     (type, level, pos, data) -> new PowerChokeDevice(level, pos, data, type)));

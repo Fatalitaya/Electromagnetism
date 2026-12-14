@@ -4,10 +4,12 @@
     function devicesScene() {
         var sceneAction=typeof ceeSceneAction==='undefined'?'observe':ceeSceneAction;
         var sceneFixture=typeof ceeSceneFixture==='undefined'?'components':ceeSceneFixture;
-        if(sceneFixture!=='components'&&sceneFixture!=='loads')throw new Error('Unknown fixture '+sceneFixture);
+        var semiconductors=sceneFixture==='semiconductors';
+        if(!semiconductors&&sceneFixture!=='components'&&sceneFixture!=='loads')throw new Error('Unknown fixture '+sceneFixture);
         var loadFixture=sceneFixture==='loads';
         var sceneActions=['setup','connect','observe'].concat(loadFixture
             ?['start','stop','wiper-low','wiper-high','meter-reset']:['open','close','discharge','charge']);
+        if(semiconductors)sceneActions=['setup','connect','observe','start','stop'];
         if(sceneActions.indexOf(sceneAction)<0)throw new Error('Unsupported '+sceneFixture+' action: '+sceneAction);
         var SceneBranchIds=Java.loadClass('com.electromagnetism.integration.cee.BranchIds');
         var SceneTag=Java.loadClass('net.minecraft.nbt.CompoundTag');
@@ -31,18 +33,26 @@
             {name:'double_switch',z:50,kind:'double_switch',input:0,output:2},
             {name:'fuse',z:58,kind:'fuse',input:0,output:1}
         ];
+        if(semiconductors)sceneRows=[
+            {name:'detector',z:106,kind:'electromagnetism:detector_diode',input:1,output:0},
+            {name:'six_pulse',z:114,kind:'electromagnetism:three_phase_rectifier',input:0,output:3}
+        ];
         var sceneItems=[];
         sceneRows.forEach(function(row){
             var items=[{x:48,kind:'creative_battery',role:'source'}, {x:56,kind:row.kind,role:'dut'}];
             if(!loadFixture||row.name==='energy_meter')items.push({x:60,kind:'creative_resistor',role:'load'});
             if(!loadFixture)items.push({x:64,kind:'ammeter',role:'ammeter'});
             if(!loadFixture||row.name==='redstone_divider')items.push({x:68,kind:'voltmeter',role:'voltmeter'});
+            if(row.name==='six_pulse'){
+                items.push({x:50,kind:'creative_battery',role:'phase_b'},{x:52,kind:'creative_battery',role:'phase_c'});
+            }
             items.forEach(function(item){item.z=row.z;item.row=row.name;sceneItems.push(item);});
             if(row.name==='relay')sceneItems.push({x:52,z:row.z,row:row.name,kind:'creative_battery',role:'coil_source'});
         });
         function scenePosition(x,z){return new Pos(x,-59,z);}
         function sceneDevice(x,z){return data.deviceSD.getDevice(scenePosition(x,z));}
-        function sceneBlock(kind){return Registry.BLOCK.get(Id.parse('electroenergetics:'+kind));}
+        function sceneId(kind){return Id.parse(kind.indexOf(':')<0?'electroenergetics:'+kind:kind);}
+        function sceneBlock(kind){return Registry.BLOCK.get(sceneId(kind));}
         function sceneVoltage(x,z,volts){
             var at=scenePosition(x,z),be=level.getBlockEntity(at),device=sceneDevice(x,z);
             be.getBehaviour(Scroll.TYPE).setValue(volts*1000);
@@ -71,7 +81,11 @@
             }
             sceneLink(row,48,0,56,row.input);sceneLink(row,56,row.output,60,0);
             sceneLink(row,60,1,64,0);
-            if(row.name==='double_switch'){
+            if(row.name==='six_pulse'){
+                sceneLink(row,50,0,56,1);sceneLink(row,52,0,56,2);
+                sceneLink(row,48,1,50,1);sceneLink(row,50,1,52,1);
+                sceneLink(row,64,1,56,4);
+            }else if(row.name==='double_switch'){
                 sceneLink(row,64,1,56,3);sceneLink(row,56,1,48,1);
             }else sceneLink(row,64,1,48,1);
             sceneLink(row,60,0,68,0);sceneLink(row,60,1,68,1);
@@ -79,11 +93,11 @@
         });
         // A missing block type or unloaded chunk would leave the scene partly built.
         sceneItems.forEach(function(item){
-            if(!Registry.BLOCK.containsKey(Id.parse('electroenergetics:'+item.kind)))throw new Error('Missing registry entry '+item.kind);
+            if(!Registry.BLOCK.containsKey(sceneId(item.kind)))throw new Error('Missing registry entry '+item.kind);
             if(!level.isLoaded(scenePosition(item.x,item.z)))throw new Error('Scene chunk is not loaded: '+item.x+','+item.z);
         });
         if(sceneAction==='setup'){
-            var firstZ=loadFixture?64:8,lastZ=loadFixture?100:60;
+            var firstZ=semiconductors?104:loadFixture?64:8,lastZ=semiconductors?116:loadFixture?100:60;
             for(var sx=46;sx<=70;sx++)for(var sz=firstZ;sz<=lastZ;sz++)for(var sy=-60;sy<=-58;sy++){
                 var check=new Pos(sx,sy,sz);
                 if(!level.isLoaded(check))throw new Error('Unloaded scene volume: '+check);
@@ -99,7 +113,7 @@
                     ?Java.loadClass('net.neoforged.neoforge.common.util.FakePlayerFactory').getMinecraft(level):null;
                 block.setPlacedBy(level,at,state,placer,new Stack(block.asItem()));
                 if(!sceneDevice(item.x,item.z))throw new Error('Device registration failed: '+at);
-                if(item.role==='source'||item.role==='coil_source')sceneVoltage(item.x,item.z,loadFixture?0:12);
+                if(item.kind==='creative_battery')sceneVoltage(item.x,item.z,loadFixture||semiconductors?0:12);
                 if(item.role==='load'){
                     var be=level.getBlockEntity(at);be.setResistance(120);be.setChanged();be.sendData();
                 }
@@ -137,6 +151,16 @@
                 sceneVoltage(52,42,closed?12:0);
             }else if(sceneAction==='discharge'||sceneAction==='charge'){
                 sceneVoltage(48,26,sceneAction==='charge'?12:0);
+            }else if(semiconductors&&(sceneAction==='start'||sceneAction==='stop')){
+                var on=sceneAction==='start';
+                if(on&&sceneWires.some(function(w){return !data.isConnected(w.from,w.to);}))
+                    throw new Error('Connect the semiconductor fixture before starting');
+                sceneVoltage(48,106,on?1:0);
+                [48,50,52].forEach(function(x){
+                    sceneVoltage(x,114,on?12:0);
+                    var source=sceneDevice(x,114);
+                    source.acFrequency=on?50:0;source.phaseOffset=(x-48)*60;
+                });
             }else if(sceneAction==='start'||sceneAction==='stop'){
                 if(sceneAction==='start'&&sceneWires.some(function(wire){return !data.isConnected(wire.from,wire.to);}))
                     throw new Error('Connect all fixture wires before starting');
@@ -173,10 +197,18 @@
             note:sceneAction==='observe'?'Accepted readings':'Readings may precede this mutation; run observe on a subsequent game tick',
             devices:sceneItems.map(function(item){
                 var device=sceneDevice(item.x,item.z),role=item.role==='source'||item.role==='coil_source'?'source/dc':'main';
+                if(item.kind==='diode')role='junction';
+                if(item.kind==='electromagnetism:three_phase_rectifier')role='upper/0';
+                if(item.kind==='creative_battery'&&device.acFrequency!==0)
+                    role='source/ac/'+Java.loadClass('java.lang.Double').toHexString(Java.loadClass('java.lang.Math').toRadians(device.phaseOffset)+Math.PI/2);
                 var id=item.kind==='energy_meter'?SceneBranchIds.meterBranchId(device,0):SceneBranchIds.branchId(device,role);
                 var tag=new SceneTag();device.write(tag);
                 var at=scenePosition(item.x,item.z),be=level.getBlockEntity(at),details=null;
-                if(item.kind==='energy_meter'){
+                if(item.kind==='electromagnetism:three_phase_rectifier'){
+                    details=['upper/0','upper/1','upper/2','lower/0','lower/1','lower/2'].map(function(leg){
+                        return sceneReading(SceneBranchIds.branchId(device,leg));
+                    });
+                }else if(item.kind==='energy_meter'){
                     details={closed:device.isClosed,counterId:String(device.electromagnetism$counterIdentity()),
                         displayedWatts:be.activePower,displayedKwh:be.totalEnergy};
                 }else if(item.kind==='redstone_potentiometer'){
@@ -706,6 +738,13 @@
             return wires.filter(function(w){return w.group===group;}).every(function(w){return data.isConnected(w.a,w.b);});
         }
         if (action==='connect') { setGroup('supply',true); setGroup('load',true); }
+        // CEE initializes device values on the first tick after placement.
+        // Set the detector hold and amplifier coupling after registration.
+        if (action==='connect') {
+            device('cap').capacitance=3.3e-8;
+            device('inputCap').capacitance=1e-6;
+            device('outputCap').capacitance=1e-6;
+        }
         if (action==='connect' || action==='reverse' || action==='forward') {
             setGroup('forward',false); setGroup('reverse',false);
             setGroup(action==='reverse'?'reverse':'forward',true);

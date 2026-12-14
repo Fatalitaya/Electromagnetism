@@ -18,6 +18,7 @@ pub(crate) struct History {
 struct Mode {
     omega: f64,
     alpha: f64,
+    propagated_angle: f64,
     wave: Vec<Wave>,
 }
 
@@ -36,6 +37,8 @@ fn enabled(c: &TransientCircuit, accuracy: Accuracy) -> bool {
         && accuracy.gameplay()
         && !cfg!(feature = "window-observations")
         && crate::solver::experiment::options().magnetic
+        && (!crate::solver::experiment::options().predictors
+            || c.solve_budget.path == game::SolvePath::Magnetic)
         && !radau::reference_replay()
         && c.accepted.sampler.channels.is_empty()
         && c.branches.len() <= 128
@@ -86,6 +89,10 @@ impl History {
             previous,
             mode: step.map(|s| s.next.clone()),
         }))
+    }
+
+    pub(super) fn propagating(&self) -> bool {
+        self.mode.is_some()
     }
 
     pub(super) fn limit(&self) -> Option<f64> {
@@ -216,7 +223,12 @@ impl History {
                 self.end, self.h, omega, alpha, peak
             );
         }
-        Some(Mode { omega, alpha, wave })
+        Some(Mode {
+            omega,
+            alpha,
+            propagated_angle: 0.,
+            wave,
+        })
     }
 }
 
@@ -230,7 +242,13 @@ impl Step {
             .mode
             .clone()
             .or_else(|| history.fit(c).map(Arc::new))?;
-        if mode.wave.len() != c.branches.len() {
+        // A fitted frequency is local to this conducting state. Re-identify
+        // from fresh samples after a period or a failed macro-step. Repeated
+        // subdivision must be able to reach ordinary collocation.
+        if mode.wave.len() != c.branches.len()
+            || mode.propagated_angle >= std::f64::consts::TAU
+            || h < history.h
+        {
             return None;
         }
         let theta = mode.omega * h;
@@ -249,6 +267,7 @@ impl Step {
         let mut waves = Vec::new();
         let mut secondary = Vec::new();
         let mut next = (*mode).clone();
+        next.propagated_angle += theta;
         for (i, branch) in c.branches.iter().enumerate() {
             let [v, j, q, u] = mode.wave[i];
             secondary.push([u, q]);
@@ -333,6 +352,14 @@ impl Step {
                     first.voltage - value(1. / 3.),
                     last.voltage - value(1.),
                 );
+                if [lo - amp, hi + amp].into_iter().any(|v| {
+                    branch
+                        .element
+                        .surge_margin(v, m.characteristic(v).0)
+                        .is_some_and(|margin| margin >= 0.0)
+                }) {
+                    return false;
+                }
                 return (hi + amp < -0.15 && lo - amp > -m.knee_volts + 1.)
                     || (lo - amp > 0.7 && amp < 0.001);
             }

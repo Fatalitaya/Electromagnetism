@@ -76,7 +76,7 @@ impl Island {
             .integration_budget
             .branch_credits(candidate.operating_point.branches.len());
         for (local, &target) in self.indices.iter().enumerate() {
-            credits[target] = source.get(local).copied().unwrap_or_default();
+            credits[target] = source.get(local).cloned().unwrap_or_default();
         }
     }
 
@@ -395,6 +395,8 @@ impl TransientCircuit {
             layout: island.layout.clone(),
             branches: island.branches.clone(),
             game_interval: false,
+            solve_budget: Default::default(),
+            opening_pulses: Vec::new(),
             broadcast: Default::default(),
             harmonic: Default::default(),
             qualification: Default::default(),

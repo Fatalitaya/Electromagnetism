@@ -488,16 +488,6 @@ impl Matrix {
             .sum()
     }
 
-    pub(super) fn product_and_magnitude(&self, row: usize, x: &[f64]) -> (f64, f64) {
-        self.rows[row]
-            .0
-            .iter()
-            .fold((0.0, 0.0), |(sum, magnitude), &(col, value)| {
-                let term = value * x[col];
-                (sum + term, magnitude + term.abs())
-            })
-    }
-
     pub(crate) fn row_magnitude(&self, row: usize, x: &[f64]) -> f64 {
         self.rows[row]
             .iter()

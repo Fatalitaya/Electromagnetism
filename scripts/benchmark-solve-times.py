@@ -51,8 +51,10 @@ def main():
     parser.add_argument("--repeat", type=int, default=3, help="independent processes per capture")
     parser.add_argument("--windows", type=int, default=1,
                         help="consecutive 50 ms windows per snapshot, reporting worst time and net energy residual")
-    parser.add_argument("--experiment", choices=[*"ABCDEFGHIJKL", "all"],
-                        help="standalone solver policy, all runs A through L separately")
+    parser.add_argument("--experiment", choices=[*"ABCDEFGHIJKLMNOP", "all"],
+                        help="standalone solver policy, all runs A through P separately. "
+                             "M uses window budgets, N uses bridge and choke predictors, "
+                             "O combines M and N with magnetic prediction, P adds wired AM to N")
     parser.add_argument("--trajectory-worker", action="store_true", help="allow one trajectory helper")
     args = parser.parse_args()
     if not args.binary.is_file() or min(args.timeout, args.repeat, args.windows) <= 0:
@@ -61,7 +63,7 @@ def main():
     if args.windows > 1 and any(capture.suffix != ".bin" for capture in captures):
         parser.error("--windows > 1 requires explicit snapshot captures")
     if args.experiment == "all":
-        results = [audit(args, captures, group) for group in "ABCDEFGHIJKL"]
+        results = [audit(args, captures, group) for group in "ABCDEFGHIJKLMNOP"]
         return int(any(results))
     return audit(args, captures, args.experiment)
 

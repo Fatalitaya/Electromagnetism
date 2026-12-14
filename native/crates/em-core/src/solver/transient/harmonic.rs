@@ -118,7 +118,9 @@ impl Response {
                     requires_cycle_validation |= source.is_some();
                     source.get_or_insert((i, hz));
                 }
-                Element::FieldShaft { .. } => requires_cycle_validation = true,
+                Element::FieldShaft { .. } | Element::Insulation(_) => {
+                    requires_cycle_validation = true
+                }
                 Element::Resistor { .. }
                 | Element::Meter { .. }
                 | Element::IdealTransformer { .. }
@@ -135,15 +137,15 @@ impl Response {
             }
         }
         let (source, hz) = source.ok_or("missing-clock")?;
-        // A single sine-fed transformer can use the same verified winding
-        // trajectory. Retain its homogeneous response until flux matches.
-        if !requires_cycle_validation
-            && matches!(
-                circuit.branches[source].element,
-                Element::SineVoltageSource { .. }
-            )
-            && circuit.cold_winding_window()
-        {
+        // Sine supplies, including a single phase, must pass the same
+        // storage-continuity check as independently clocked AC sources.
+        if matches!(
+            circuit.branches[source].element,
+            Element::SineVoltageSource { .. }
+        ) {
+            if hz.abs() < 1.0 || radau::reference_replay() {
+                return Err("transient-sine");
+            }
             requires_cycle_validation = true;
         }
         if !requires_cycle_validation
@@ -282,6 +284,14 @@ impl Response {
                 .map(|r| r.map_or(Phasor::default(), |j| values[j]))
                 .collect();
             let voltage = local[0].minus(local[1]);
+            // The zero-bias dielectric stamp is open. Certify this assumption
+            // over the complete sinusoid before caching the response. A
+            // conducting clamp needs the nonlinear transient path.
+            if let Element::Insulation(clamp) = b.element
+                && voltage.peak() >= clamp.withstand_volts
+            {
+                return Err(rejected("Harmonic response reaches insulation breakdown").into());
+            }
             let mut power = Power::product(voltage, local[2]);
             for pair in local[3..2 * b.element.port_count() - 1].chunks_exact(2) {
                 power.add(Power::product(pair[0].minus(local[1]), pair[1]));
@@ -918,7 +928,7 @@ impl TransientCircuit {
                 }
                 Err("multiple-clocks") => spectrum::Spectrum::compile(self)
                     .await
-                    .map(|s| (s.fundamental().clone(), Some(s))),
+                    .map(|s| (s.first_response().clone(), Some(s))),
                 Err(reason) => Err(reason),
             };
             let plan = response.map(|(reference, spectrum)| Plan {

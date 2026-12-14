@@ -91,6 +91,7 @@ public final class NativeDeviceCapture {
                 || device instanceof ElectricBellDevice
                 || device instanceof TransistorDevice
                 || device instanceof MosfetDevice
+                || device instanceof com.electromagnetism.content.electronics.ThreePhaseRectifierDevice
                 || device instanceof PowerChokeDevice;
     }
 

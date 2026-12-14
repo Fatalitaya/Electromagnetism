@@ -421,10 +421,10 @@ var ceeWiringSamples, ceeLiftedWires;
     if(action!=='observe' && action!=='benchmark' && action!=='apply-wiring' && missing.length)throw new Error('Missing '+missing.length+' wires; run connect');
     if(action==='start'){
         if(dc){voltage(12);voltage(6,byName.aux);}
-        else {if(!rectifier)voltage(60);speed(rectifier ? 256 : 128);}
+        else {if(!rectifier)voltage(60);speed(shorted ? 32 : rectifier ? 256 : 128);}
     }
     if(shorted && action==='fault' && !summary.faultClosed){
-        if(entity(byName.rotor).getSpeed()!==256)throw new Error('Rotor must be at 256 rpm before closing the fault');
+        if(entity(byName.rotor).getSpeed()!==32)throw new Error('Rotor must be at 32 rpm before closing the fault');
         var a=nodes[faultWire[0]],b=nodes[faultWire[1]];
         data.connect(a,b,Wire.ofLength(Types.STANDARD.get(),Math.sqrt(a.sourcePos().distSqr(b.sourcePos()))+1));
         summary.faultClosed=data.isConnected(a,b);
@@ -495,6 +495,7 @@ var ceeWiringSamples, ceeLiftedWires;
             summary.nanoTime=Number(Java.loadClass('java.lang.System').nanoTime());
             summary.tick=level.getGameTime();
             summary.missing=wires.filter(function(w){return !connected(w);});
+            if(shorted)summary.faultClosed=connected(faultWire);
             if(windowFault)summary.addedFaultWires=windowFault.add.filter(connected);
             if(!dc)summary.rpm=entity(byName.rotor).getSpeed();
             summary.branchDomains={};
@@ -519,7 +520,7 @@ var ceeWiringSamples, ceeLiftedWires;
                     if(!shorted)summary.readings['high'+p]=reading('high'+p,'junction');
                 });
                 if(!shorted)summary.readings.load=reading('load','main');
-                if(windowFault && windowFault.samples){
+                if(!shorted && windowFault && windowFault.samples){
                     var stored=storageReadings();
                     Object.keys(stored).forEach(function(k){summary.readings[k]=stored[k];});
                     summary.windingModels=windingModels;
@@ -555,7 +556,7 @@ var ceeWiringSamples, ceeLiftedWires;
                 Java.loadClass('me.lucko.spark.api.statistic.StatisticWindow$TicksPerSecond').SECONDS_5);
             return JSON.stringify(summary);
         };
-        if(ceeWireFault && ceeWireFault.samples && ['sample-window','apply-wiring','restore-wiring'].indexOf(action)>=0){
+        if(ceeWireFault && ceeWireFault.samples && ['sample-window','apply-wiring','restore-wiring','fault'].indexOf(action)>=0){
             stopSampling();
             var state={active:true,rows:[],remaining:ceeWireFault.samples};
             var Consumer=Java.loadClass('java.util.function.Consumer');
@@ -659,6 +660,7 @@ def run_scene(action, origin, port=25585, scenario="plant", fault=None):
 
 
 def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
+    from cee_wiring_faults import valid_junction_heat
     shorted = scenario == "half-wave-short"
     result = {"scenario": scenario, "passed": False, "samples": [],
               "limits": {"minEffectiveTps": min_tps, "maxSolveMs": max_solve_ms}}
@@ -666,14 +668,19 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
     restore_wire = False
     owns_drive = False
 
-    def valid_window(reading, tick):
+    # At 256 rpm the mixed bridge exceeds reverse withstand before switching.
+    # Hold speed constant through baseline, short and isolation.
+    rpm = 32 if shorted else 256
+
+    def valid_window(reading, tick, boundary=None):
         fields = ("from", "to", "endV", "meanV", "rmsV", "rmsA", "watts", "absorbedJ")
         return (reading is not None
                 and all(isinstance(reading.get(k), (int, float)) and math.isfinite(reading[k]) for k in fields)
-                and abs((reading["to"] - reading["from"]) - 0.05) <= 1e-8
-                and abs(reading["to"] - tick * 0.05) <= 0.051)
+                and (abs((reading["to"] - reading["from"]) - 0.05) <= 1e-8 if boundary is None
+                     else abs(reading["from"] - boundary) <= 1e-8)
+                and abs(reading["to"] - tick * 0.05) <= (1e-8 if shorted else 0.051))
 
-    def measure(stage, first_tick, duration, start=None):
+    def measure(stage, first_tick, duration, start=None, sampling_start_ns=None):
         start = time.monotonic() if start is None else start
         last_tick = first_tick
         conducting = set()
@@ -685,8 +692,18 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
         expected_legs = set() if open_load else legs - ({"lowA", "highA"} if open_phase else set())
         solve_times, tps_samples = [], []
         measured = 0
-        while last_tick - first_tick < duration or measured < 3:
-            scene = run("benchmark")
+        damaged = set()
+        switched = shorted and stage == "fault"
+        last_damage = None
+        while last_tick - first_tick < duration or (not switched and measured < 3):
+            scene = run("next-sample" if switched else "benchmark")
+            if switched and scene is None and time.monotonic() - start < 20:
+                time.sleep(0.02)
+                continue
+            if not scene or "sampleError" in scene:
+                raise RuntimeError(f"{stage}: missing tick sample {scene}")
+            if switched and scene["tick"] != last_tick + 1:
+                raise RuntimeError(f"{stage}: discontinuous tick samples after {last_tick}")
             elapsed = time.monotonic() - start
             if elapsed > 20:
                 result["lastObservation"] = scene
@@ -699,7 +716,25 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
             last_tick = scene["tick"]
             scene["stage"] = stage
             result["samples"].append(scene)
-            if scene["missing"] != expected_missing or scene["rpm"] != 256 or (shorted and not scene["faultClosed"]):
+            boundary = None
+            if switched:
+                for event in scene["events"]:
+                    name = event["recipient"]
+                    if (name not in legs - damaged or not event["id"] or not event["branch"]
+                            or event["action"] != "DAMAGE"
+                            or event["outcome"] != "DELIVERED" or event["present"]
+                            or event["time"] != event["boundary"]
+                            or not (last_tick-1)*.05-1e-8 <= event["time"] <= last_tick*.05+1e-8
+                            or not valid_junction_heat(event)):
+                        raise RuntimeError(f"Invalid short protection delivery {event}")
+                    damaged.add(name)
+                    last_damage = last_tick
+                    boundary = max(boundary or 0, event["time"])
+                if any(all(e.split(".")[0] not in damaged for e in wire) for wire in scene["missing"]):
+                    raise RuntimeError(f"Unrelated wire lost at tick {last_tick}")
+            if ((not switched and scene["missing"] != expected_missing) or scene["rpm"] != rpm
+                    or scene["excitation"] != 4
+                    or (shorted and scene["faultClosed"] != (switched and "lowC" not in damaged))):
                 raise RuntimeError(f"{stage}: unexpected wiring or rotor speed at tick {last_tick}")
             if not scene["domains"] or scene["status"] != "READY" or any(
                 d["status"] != "READY" or d["completed"] != d["tick"] or d["skips"]
@@ -713,12 +748,15 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
                 raise RuntimeError(f"{stage}: missing spark TPS at tick {last_tick}")
             tps_samples.append(spark_tps)
             readings = scene["readings"]
-            if (not all(valid_window(r, last_tick) for r in readings.values())
-                    or len({r["to"] for r in readings.values()}) != 1):
+            live = [v for k, v in readings.items() if k not in damaged]
+            if (any(readings[k] is not None for k in damaged)
+                    or not all(valid_window(r, last_tick, boundary) for r in live)
+                    or max(r["to"] for r in live) - min(r["to"] for r in live) > 1e-8
+                    or (shorted and any(readings["tx"+p]["rmsV"] <= 0 for p in "ABC"))):
                 raise RuntimeError(f"{stage}: invalid, stale or unsynchronized readings at tick {last_tick}")
             # Allow the switching transient to settle before checking the steady fault signature.
             if not opens_wire or last_tick - first_tick >= 5:
-                conducting.update(k for k in legs if readings[k]["rmsA"] > 0.01)
+                conducting.update(k for k in legs - damaged if readings[k]["rmsA"] > 0.01)
             if last_tick - first_tick >= 5:
                 measured += 1
                 if not shorted:
@@ -734,14 +772,21 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
                         if ((not open_phase and span <= 10) or load["watts"] <= 0 or load["meanV"] <= 0
                                 or abs(load["endV"] - span) > 4 + 0.05 * span):
                             raise RuntimeError(f"{stage}: DC load did not follow the connected phases at tick {last_tick}")
-            time.sleep(0.05)
+            if not switched:
+                time.sleep(0.05)
+        if switched:
+            elapsed = (scene["nanoTime"] - sampling_start_ns) / 1e9
+            if not last_damage or last_tick - last_damage < 20 or "lowC" not in damaged or not conducting:
+                raise RuntimeError("Short did not conduct, isolate and sustain 20 ticks after damage")
+            result["damagedLegs"] = sorted(damaged)
+            result["ticksAfterDamage"] = last_tick - last_damage
         solve_times.sort()
         stats = {"firstTick": first_tick, "lastTick": last_tick, "samples": len(solve_times),
                  "effectiveTps": (last_tick - first_tick) / elapsed, "minSparkTps5s": min(tps_samples),
                  "p95WorstDomainSolveMs": solve_times[math.ceil(0.95 * len(solve_times)) - 1],
                  "maxDomainSolveMs": solve_times[-1], "conductingLegs": sorted(conducting)}
         result["windows"][stage] = stats
-        if stats["effectiveTps"] < min_tps or conducting != expected_legs:
+        if stats["effectiveTps"] < min_tps or (not shorted and conducting != expected_legs):
             raise RuntimeError(f"{stage}: insufficient throughput or unexpected conducting legs (expected {sorted(expected_legs)})")
         return stats
 
@@ -771,21 +816,25 @@ def benchmark_rectifier(run, scenario, min_tps, max_solve_ms):
         deadline = time.monotonic() + 15
         while True:
             ready = run("observe")
-            if ready["tick"] > started["tick"] and ready["rpm"] == 256 and ready["excitation"] == 4:
+            if ready["tick"] > started["tick"] and ready["rpm"] == rpm and ready["excitation"] == 4:
                 break
             if time.monotonic() >= deadline:
-                raise RuntimeError("Four-stator alternator did not reach 256 rpm")
+                raise RuntimeError(f"Four-stator alternator did not reach {rpm} rpm")
             time.sleep(0.05)
 
         result["beforeLoad"] = ready
         result["windows"] = {}
-        if opens_wire:
+        if opens_wire or shorted:
             measure("baseline", ready["tick"], 20)
-            restore_wire = True
+            restore_wire = opens_wire
         switching = shorted or opens_wire
         start = time.monotonic()
-        first_tick = run("fault")["tick"] if switching else ready["tick"]
-        active = measure("fault" if switching else "loaded", first_tick, 100, start)
+        if shorted:
+            switch = run("fault", fault={"samples": 100, "remove": [], "add": []})
+            active = measure("fault", switch["tick"], 100, start, switch["samplingStartNanos"])
+        else:
+            first_tick = run("fault")["tick"] if switching else ready["tick"]
+            active = measure("fault" if switching else "loaded", first_tick, 100, start)
         result["effectiveTps"] = active["effectiveTps"]
         result["conductingLegs"] = active["conductingLegs"]
         if opens_wire:

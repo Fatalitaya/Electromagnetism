@@ -51,8 +51,8 @@ impl Ripple {
         let cap = 2.0 * up.farads;
         let anchor = points[near.diode].current;
         let dc = 0.5
-            * (up.orientation * points[up.capacitor].current
-                - down.orientation * points[down.capacitor].current)
+            * (up.orientation * points[up.capacitor?].current
+                - down.orientation * points[down.capacitor?].current)
             - up.farads * emf_slope;
         // Align both Radau nodes with the Simpson grid. Subcycle the
         // local oscillator three times per measurement interval.
@@ -70,11 +70,9 @@ impl Ripple {
             if !(volts < MAX_FORWARD && volts > -near.model.knee_volts + 1.0) {
                 return None;
             }
-            let j = Rectifier::FORWARD_SATURATION_AMPERES
-                * (volts / Rectifier::FORWARD_THERMAL_VOLTS).exp_m1()
-                - anchor;
-            // Bound the explicit step by the local junction RC time.
-            if dt * (j + anchor) > 0.8 * cap * Rectifier::FORWARD_THERMAL_VOLTS {
+            let (current, slope) = near.model.characteristic(volts);
+            let j = current - anchor;
+            if dt * slope > 0.8 * cap {
                 return None;
             }
             Some([

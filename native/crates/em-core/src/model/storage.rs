@@ -27,7 +27,11 @@ impl Element {
                 e.residual_jacobian[row * n..(row + 1) * n].fill(0.0);
                 e.residual_jacobian[row * n + row] = 1.0;
             }
-            Self::Rectifier(_) | Self::ThermalResistor(_) | Self::TappedWire(_) | Self::Arc(_) => {
+            Self::Insulation(_)
+            | Self::Rectifier(_)
+            | Self::ThermalResistor(_)
+            | Self::TappedWire(_)
+            | Self::Arc(_) => {
                 let (model, thermal_row) = self.thermal_node().unwrap();
                 let theta = match initial {
                     Some(InitialStorage::TemperatureKelvin(t)) => *t - model.ambient_kelvin,

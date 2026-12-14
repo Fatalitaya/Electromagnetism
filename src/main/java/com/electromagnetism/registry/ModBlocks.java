@@ -2,6 +2,7 @@ package com.electromagnetism.registry;
 
 import com.electromagnetism.content.electronics.PowerChokeBlock;
 import com.electromagnetism.content.electronics.RatedDiodeBlock;
+import com.electromagnetism.content.electronics.ThreePhaseRectifierBlock;
 
 import com.electromagnetism.ElectromagnetismMod;
 import com.electromagnetism.client.model.ModPartialModels;
@@ -44,6 +45,16 @@ public class ModBlocks {
 
     public static final BlockEntry<RatedDiodeBlock> ZENER_DIODE = REGISTRATE
             .block("zener_diode", p -> new RatedDiodeBlock(p, ModDeviceTypes.ZENER_DIODE))
+            .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
+            .transform(pickaxeOnly()).simpleItem().register();
+
+    public static final BlockEntry<RatedDiodeBlock> DETECTOR_DIODE = REGISTRATE
+            .block("detector_diode", p -> new RatedDiodeBlock(p, ModDeviceTypes.DETECTOR_DIODE))
+            .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
+            .transform(pickaxeOnly()).simpleItem().register();
+
+    public static final BlockEntry<ThreePhaseRectifierBlock> THREE_PHASE_RECTIFIER = REGISTRATE
+            .block("three_phase_rectifier", ThreePhaseRectifierBlock::new)
             .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
             .transform(pickaxeOnly()).simpleItem().register();
 

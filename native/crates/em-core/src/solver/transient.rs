@@ -14,12 +14,14 @@ pub(crate) mod choke_mode;
 mod collocation;
 pub(crate) use collocation::Collocation;
 mod broadcast;
-mod envelope;
+pub(super) mod envelope;
 mod islands;
 pub(crate) use envelope::EnvelopeHistory;
 mod game;
 pub(crate) use game::GameStepPolicy;
 mod cycle;
+mod port_window;
+pub(crate) use port_window::PortCache;
 mod harmonic;
 mod radau;
 pub mod ringing;
@@ -40,7 +42,7 @@ struct StageTotals {
     energy: EnergyLedger,
     measurements: Measurements,
     sampler: crate::observation::waveform::Sampler,
-    integration_budget: crate::state::IntegrationBudget,
+    integration_budget: crate::state::WindowBudget,
 }
 
 impl StageTotals {
@@ -155,7 +157,9 @@ pub struct TransientCircuit {
     pub(crate) layout: std::sync::Arc<crate::topology::Layout>,
     pub(crate) accepted: AcceptedState,
     pub(crate) broadcast: std::sync::Arc<std::sync::OnceLock<broadcast::Routes>>,
+    pub(crate) opening_pulses: Vec<inductor_cutsets::OpeningPulse>,
     pub(crate) game_interval: bool,
+    pub(crate) solve_budget: game::SolveBudget,
     pub(crate) linear_plan:
         std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<linear_storage::Plan>>>>,
     pub(crate) newton_plan:
@@ -267,7 +271,7 @@ fn fixed_heating_watts(element: &Element, point: &dc::BranchOperatingPoint) -> f
     match element {
         Element::ThermalResistor(m) => m.ambient_ohms * point.current * point.current,
         Element::TappedWire(m) => m.fixed_heating_watts(&point.local_values),
-        Element::Rectifier(_) => 0.0,
+        Element::Rectifier(_) | Element::Insulation(_) => point.voltage * point.current,
         _ => unreachable!("constant electrical thermal model"),
     }
 }
@@ -407,6 +411,8 @@ impl TransientCircuit {
         Ok(Self {
             branches: std::sync::Arc::new(branches),
             game_interval: false,
+            solve_budget: Default::default(),
+            opening_pulses: Vec::new(),
             broadcast: Default::default(),
             harmonic: Default::default(),
             qualification: Default::default(),
@@ -452,11 +458,22 @@ impl TransientCircuit {
             });
         }
         let (model, row) = element.thermal_node()?;
-        Some(model.ambient_kelvin + point.local_values[row] - model.trip_kelvin?)
+        let thermal = model.ambient_kelvin + point.local_values[row] - model.trip_kelvin?;
+        Some(match element.surge_margin(point.voltage, point.current) {
+            Some(surge) => thermal.max(surge * (model.trip_kelvin? - model.ambient_kelvin)),
+            None => thermal,
+        })
     }
 
     pub fn accepted(&self) -> &AcceptedState {
         &self.accepted
+    }
+
+    pub(crate) fn record_opening_pulses(&mut self) {
+        let seconds = self.accepted.time_seconds - self.accepted.measurements.window_start;
+        for pulse in self.opening_pulses.drain(..) {
+            pulse.record(&self.layout, &mut self.accepted.measurements, seconds);
+        }
     }
 
     pub(crate) fn trial_seed(&self, seed: Option<&AcceptedState>) -> Self {
@@ -465,6 +482,8 @@ impl TransientCircuit {
         Self {
             branches: self.branches.clone(),
             game_interval: self.game_interval,
+            solve_budget: self.solve_budget,
+            opening_pulses: self.opening_pulses.clone(),
             broadcast: self.broadcast.clone(),
             harmonic: self.harmonic.clone(),
             qualification: self.qualification.clone(),
@@ -725,6 +744,16 @@ impl TransientCircuit {
         for (id, flux) in cuts.transferred_fluxes {
             storage.insert(id, flux);
         }
+        for (id, joules) in cuts.insulation_heat {
+            let Some(crate::state::InitialStorage::TemperatureRiseKelvin(rise)) =
+                storage.get_mut(&id)
+            else {
+                return Err(rejected("Missing insulation heat state at opening"));
+            };
+            let branch = &branches[layout.branch_indices[&id]];
+            let (body, _) = branch.element.thermal_node().unwrap();
+            *rise += joules / body.heat_capacity_joules_per_kelvin;
+        }
         expected_storage -= cuts.opening_loss_joules;
         opening_loss_joules += cuts.opening_loss_joules;
         let mut candidate = Self::initialize_at(
@@ -753,6 +782,8 @@ impl TransientCircuit {
                 "Circuit edit failed charge/flux storage consistency",
             ));
         }
+        candidate.opening_pulses.clone_from(&self.opening_pulses);
+        candidate.opening_pulses.extend(cuts.pulses);
         candidate.accepted.energy = self.accepted.energy;
         candidate.accepted.energy.stored_joules = next;
         candidate.accepted.energy.removed_joules += removed;
@@ -1073,6 +1104,7 @@ impl TransientCircuit {
                     | Element::Regulator(_) => None,
                     Element::ThermalResistor(_)
                     | Element::TappedWire(_)
+                    | Element::Insulation(_)
                     | Element::Rectifier(_) => b.element.thermal_node().map(|(_, row)| row),
                     _ => return false,
                 };
@@ -1088,6 +1120,10 @@ impl TransientCircuit {
             Element::Resistor { .. } | Element::DcVoltageSource { .. } | Element::Meter { .. } => {
                 true
             }
+            // At a consistent DC operating point neither junction law feeds
+            // temperature back into the electrical equations. Their heat and
+            // earliest trip can therefore be advanced analytically.
+            Element::Rectifier(_) | Element::Insulation(_) => true,
             Element::ThermalResistor(model) => model.coefficient_per_kelvin == 0.0,
             Element::TappedWire(model) => model.thermal.coefficient_per_kelvin == 0.0,
             _ => false,
@@ -1487,12 +1523,16 @@ impl TransientCircuit {
                 .branches
                 .iter()
                 .any(|b| matches!(b.element, Element::Arc(_)));
-        if (bridge || choke) && accuracy.gameplay() && self.supports_game_stage() {
+        // At an interrupted winding the algebraic junction voltage may jump
+        // even though the flux is continuous. Compare two full Radau trajectories
+        // instead of extrapolating the old voltage through the discontinuity.
+        let magnetic = observations.magnetic_bridge && bridge;
+        if !magnetic && (bridge || choke) && accuracy.gameplay() && self.supports_game_stage() {
             if let Some(trial) = self.local_collocation_floor(end, accuracy).await? {
                 return Ok(trial);
             }
         }
-        let collocation = radau::reference_replay()
+        let collocation = (magnetic || radau::reference_replay())
             && self.supports_game_stage()
             && self.layout.size <= super::sparse::BITSET_MAX_ROWS / 2
             && !self
@@ -1991,6 +2031,7 @@ impl TransientCircuit {
                 Element::ThermalResistor(_)
                 | Element::Rectifier(_)
                 | Element::TappedWire(_)
+                | Element::Insulation(_)
                 | Element::Arc(_) => {
                     let (model, row) = branch.element.thermal_node().unwrap();
                     electrical(
@@ -2897,6 +2938,15 @@ impl TransientCircuit {
         dense: bool,
         window_energy: bool,
     ) -> Result<(), super::SolveError> {
+        let count = self.branches.len();
+        if count != totals.measurements.branches.len()
+            || count != old.branches.len()
+            || count != point.branches.len()
+            || !quadrature_seconds.is_finite()
+            || quadrature_seconds <= 0.
+        {
+            return Err(rejected("Observation topology or interval mismatch").into());
+        }
         // Sum branch work at the scale of this stage before adding it to lifetime totals.
         let mut energy = EnergyLedger {
             initial_stored_joules: totals.energy.stored_joules,
@@ -2964,6 +3014,34 @@ impl TransientCircuit {
                 }
                 _ => {}
             }
+            if before.id != after.id {
+                return Err(
+                    rejected("Observation branch identity changed inside an interval").into(),
+                );
+            }
+            let moments = &mut totals.measurements.branches[index];
+            moments.integrate_stage(before, after, quadrature_seconds, physical_seconds, None)?;
+            let torque = match branch.element {
+                Element::ShaftBoundary {
+                    newton_metres_per_ampere: k,
+                    ..
+                } => k * after.current,
+                Element::AcShaft { k, phase, .. } => {
+                    k * crate::model::catalog::sin_cos(source_phases[&branch.clock_id()] + phase).0
+                        * after.current
+                }
+                Element::FieldShaft { k, .. } => k * after.local_values[4] * after.current,
+                Element::FieldAcShaft { k, phase, .. } => {
+                    k * crate::model::catalog::sin_cos(source_phases[&branch.clock_id()] + phase).0
+                        * after.local_values[4]
+                        * after.current
+                }
+                _ => 0.0,
+            };
+            moments.torque_seconds += torque * quadrature_seconds;
+            if !moments.torque_seconds.is_finite() {
+                return Err(rejected("Non-finite accepted shaft torque integral").into());
+            }
         }
         let integration_budget = &mut totals.integration_budget;
         if window_energy {
@@ -2978,45 +3056,6 @@ impl TransientCircuit {
         }
         if !energy.is_finite() {
             return Err(rejected("Non-finite candidate energy ledger").into());
-        }
-        let measurements = &mut totals.measurements;
-        measurements.integrate_stage(
-            &old.branches,
-            &point.branches,
-            quadrature_seconds,
-            physical_seconds,
-        )?;
-        for (index, ((branch, point), moments)) in self
-            .branches
-            .iter()
-            .zip(&point.branches)
-            .zip(&mut measurements.branches)
-            .enumerate()
-        {
-            if index % 16 == 0 {
-                super::cooperative::checkpoint().await;
-            }
-            let torque = match branch.element {
-                Element::ShaftBoundary {
-                    newton_metres_per_ampere: k,
-                    ..
-                } => k * point.current,
-                Element::AcShaft { k, phase, .. } => {
-                    k * crate::model::catalog::sin_cos(source_phases[&branch.clock_id()] + phase).0
-                        * point.current
-                }
-                Element::FieldShaft { k, .. } => k * point.local_values[4] * point.current,
-                Element::FieldAcShaft { k, phase, .. } => {
-                    k * crate::model::catalog::sin_cos(source_phases[&branch.clock_id()] + phase).0
-                        * point.local_values[4]
-                        * point.current
-                }
-                _ => 0.0,
-            };
-            moments.torque_seconds += torque * quadrature_seconds;
-            if !moments.torque_seconds.is_finite() {
-                return Err(rejected("Non-finite accepted shaft torque integral").into());
-            }
         }
         if !dense {
             totals

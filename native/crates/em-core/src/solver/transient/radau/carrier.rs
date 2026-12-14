@@ -2,7 +2,6 @@
 //! Keep junction capacitance in the passive system. Each converter contributes
 //! an output voltage and a supply current, each junction a conduction current.
 use super::*;
-use crate::model::rectifier::Rectifier;
 use crate::solver::{
     linear,
     sparse::{PortPredictor, PreparedMatrix},
@@ -33,9 +32,9 @@ fn junction(element: &Element, v: f64, limit: &mut f64) -> Option<(f64, f64, boo
                 thermal_volts,
             )
         }
-        Element::Rectifier(m) => {
-            let (a, b) = m.characteristic(u);
-            (a, b, Rectifier::FORWARD_THERMAL_VOLTS)
+        Element::Rectifier(_) | Element::Insulation(_) => {
+            let (a, b) = element.junction_current(v).unwrap();
+            return Some((a, b, false));
         }
         _ => return None,
     };
@@ -70,6 +69,11 @@ struct Response {
 }
 
 impl Cache {
+    pub(super) fn feed_forward(&self) -> bool {
+        let responses = self.0.lock().unwrap();
+        !responses.is_empty() && responses.iter().all(|r| r.link.is_some())
+    }
+
     async fn response(
         &self,
         c: &TransientCircuit,
@@ -97,7 +101,7 @@ impl Cache {
                 let at = |k: usize| map[k].map(|r| offset + r);
                 let pair = [at(0), at(1)];
                 let element = &c.branches[i].element;
-                if matches!(element, Element::Rectifier(_)) {
+                if matches!(element, Element::Rectifier(_) | Element::Insulation(_)) {
                     inputs.push(pair);
                     drives.push([at(1), at(0)]);
                     continue;
@@ -203,6 +207,7 @@ impl StageDevices {
         phases: &[Phases; 2],
         h: f64,
         prediction: Option<&crate::state::RadioPrediction>,
+        mut rhs: &mut [f64],
     ) -> Option<Vec<f64>> {
         // A rectifier may share a node with another junction. Count the
         // independent drives before allocating any response columns.
@@ -211,7 +216,7 @@ impl StageDevices {
             .iter()
             .map(|&i| match c.branches[i].element {
                 Element::Mixer { .. } | Element::ControlledGain { .. } => 4,
-                Element::Diode { .. } | Element::Rectifier(_) => 2,
+                Element::Diode { .. } | Element::Rectifier(_) | Element::Insulation(_) => 2,
                 _ => MAX_DRIVES + 1,
             })
             .sum();
@@ -222,13 +227,16 @@ impl StageDevices {
         let count = response.columns.len();
         debug_assert_eq!(count, drives);
         let n = c.layout.size;
-        let mut rhs: Vec<_> = base.iter().map(|v| -v).collect();
+        for (out, &value) in rhs.iter_mut().zip(base) {
+            *out = -value;
+        }
         let mut gains = [0.0; MAX_DRIVES];
         let mut q = [0.0; MAX_DRIVES];
         let mut forward_limit = [0.0; MAX_DRIVES];
         let mut index = 0;
         for (s, offset) in [0, n].into_iter().enumerate() {
             let ratio = [0.5, 1.0][s] * h;
+            let weights = prediction.map_or([0.; 2], |p| p.weights(ratio / p.step));
             for &i in &self.nonlinear {
                 let map = &c.layout.mappings[i];
                 let at = |k: usize| map[k].map(|r| offset + r);
@@ -236,21 +244,13 @@ impl StageDevices {
                 let guess = |k| {
                     at(k).map_or(0.0, |r| {
                         anchor[r]
-                            + prediction.map_or(0.0, |p| {
-                                let [a, b] = p.coefficients[r % n];
-                                let t = ratio / p.step;
-                                t * (a + t * b)
-                            })
+                            + prediction
+                                .map_or(0.0, |p| p.increment(r % n, ratio / p.step, weights))
                     })
                 };
                 let element = &c.branches[i].element;
-                if let Element::Rectifier(m) = element {
-                    // Start above the forward slope transition, or two
-                    // thermal volts above an already conducting junction.
-                    let vt = Rectifier::FORWARD_THERMAL_VOLTS;
-                    let limit = (old(0) - old(1)).max(14. * vt) + 2. * vt;
-                    forward_limit[index] = limit;
-                    q[index] = m.characteristic((guess(0) - guess(1)).min(limit)).0;
+                if let Some((amps, _)) = element.junction_current(guess(0) - guess(1)) {
+                    q[index] = amps;
                     add([at(1), at(0)], &mut rhs, q[index]);
                     index += 1;
                     continue;
@@ -326,10 +326,12 @@ impl StageDevices {
         }
         // Solve q = device(open + transfer*q). The full stage equations
         // independently check the reconstructed state before acceptance.
-        let recover = |mut free: Vec<f64>, q: &[f64], dx: &[f64]| {
+        let mut recover = |mut free: Vec<f64>, q: &[f64], dx: &[f64]| {
             // Bound the undamped correction in original coordinates. Small
             // port residuals alone do not bound high-impedance node errors.
-            let mut correction = vec![0.; free.len()];
+            // The passive solve consumed the RHS before reconstruction.
+            let correction = &mut *rhs;
+            correction.fill(0.);
             for ((column, &d), &drive) in response.columns.iter().zip(dx).zip(q) {
                 for &(row, x) in column {
                     correction[row] += x * d;

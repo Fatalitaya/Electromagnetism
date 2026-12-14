@@ -19,6 +19,10 @@ public final class SemiconductorParameters {
                 "thresholdVolts",threshold,"saturationAmperes",1e-12,"thermalVolts",0.02585,
                 "gateSourceFarads",1e-9,"gateDrainFarads",1e-10);
     }
+    public static Map<String, Double> detector() {
+        return Map.of("saturationAmperes", 1e-8, "thermalVolts", 0.026, "junctionFarads", 1e-11);
+    }
+
     public static Map<String,Double> outputProtection(double ratedAmperes) {
         if(!Double.isFinite(ratedAmperes) || ratedAmperes<=0)throw new IllegalArgumentException("Positive finite semiconductor current rating required");
         double cooling=ratedAmperes*ratedAmperes*0.01/100;

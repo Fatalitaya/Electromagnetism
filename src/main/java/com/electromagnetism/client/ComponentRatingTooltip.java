@@ -33,6 +33,9 @@ public final class ComponentRatingTooltip {
         event.enqueueWork(() -> {
             ALL_ENTRIES.register(CEEBlocks.DIODE.asItem(), rectifier(DIODE));
             ALL_ENTRIES.register(ModBlocks.HIGH_VOLTAGE_RECTIFIER.asItem(), rectifier(HIGH_VOLTAGE_RECTIFIER));
+            ALL_ENTRIES.register(ModBlocks.THREE_PHASE_RECTIFIER.asItem(), rectifier(HIGH_VOLTAGE_RECTIFIER));
+            ALL_ENTRIES.register(ModBlocks.DETECTOR_DIODE.asItem(), new ElectricStatSet()
+                    .add(new ElectricStatEntry(MAX_CURRENT, "electromagnetism.continuous_forward", () -> DETECTOR_AMPERES)));
             ALL_ENTRIES.register(ModBlocks.ZENER_DIODE.asItem(), new ElectricStatSet()
                     .add(new ElectricStatEntry(VOLTAGE, "electromagnetism.zener_voltage", () -> ZENER_VOLTS))
                     .add(new ElectricStatEntry(MAX_CURRENT, "electromagnetism.reverse_test_current", () -> ZENER_TEST_AMPERES))

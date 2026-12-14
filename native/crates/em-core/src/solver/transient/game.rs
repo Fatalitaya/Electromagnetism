@@ -1,6 +1,90 @@
 //! Player-visible error estimates and continuous output of a game collocation step.
 use super::*;
 use crate::solver::{SolveError, cooperative::checkpoint};
+use crate::topology::ObservationKind;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum SolvePath {
+    #[default]
+    Detailed,
+    Ports,
+    Carrier,
+    Magnetic,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SolveBudget {
+    pub(crate) accepted_steps: u32,
+    pub(super) boundary_until: f64,
+    pub(super) path: SolvePath,
+}
+
+impl TransientCircuit {
+    // A deterministic workload estimate selects predictors only. The actual
+    // deadline, residual checks and protection localization remain independent.
+    pub(crate) fn plan_window(&mut self, update: bool, end: f64, suggested: f64) {
+        // A 1 GΩ probe can carry a picosecond transient when the topology
+        // changes at nonzero flux. Resolve the peak before coarsening.
+        self.solve_budget.boundary_until = if update
+            && self.layout.game_observations.magnetic_bridge
+            && !self
+                .branches
+                .iter()
+                .any(|b| matches!(b.element, Element::Relay { .. }))
+            && self
+                .branches
+                .iter()
+                .zip(&self.accepted.operating_point.branches)
+                .any(|(b, p)| matches!(b.element, Element::Windings(_)) && p.current.abs() > 1e-8)
+        {
+            self.accepted.time_seconds + 1e-8
+        } else {
+            0.
+        };
+        let target_ms = if update { 20 } else { 5 };
+        let history = self.solve_budget.accepted_steps;
+        let estimated = ((end - self.accepted.time_seconds) / suggested).ceil() as u32;
+        let steps = history.max(estimated);
+        let cached = self.plans.get().is_some();
+        let work = u64::from(steps) * self.layout.size as u64;
+        let plan = &self.layout.game_observations;
+        let risk = self.branches.iter().enumerate().any(|(i, b)| {
+            let p = &self.accepted.operating_point.branches[i];
+            matches!(
+                b.element,
+                Element::Relay { .. } | Element::Arc(_) | Element::Impulse { .. }
+            ) || self
+                .protection_margin(i, p)
+                .is_some_and(|margin| margin >= -0.1)
+        });
+        let path = if risk || work < target_ms * if cached { 1024 } else { 512 } {
+            SolvePath::Detailed
+        } else if !plan.mixer_drives.is_empty() {
+            SolvePath::Carrier
+        } else if plan.magnetic_bridge {
+            SolvePath::Magnetic
+        } else if plan.has_rectifier {
+            SolvePath::Ports
+        } else {
+            SolvePath::Detailed
+        };
+        self.solve_budget.path = path;
+        if crate::solver::experiment::options().diagnostics {
+            eprintln!(
+                "solve_path={path:?} target_ms={target_ms} history_steps={history} predicted_steps={steps} cached={cached} protection_risk={risk}"
+            );
+        }
+    }
+}
+
+struct GameAccuracy;
+
+impl GameAccuracy {
+    const WINDOW_RELATIVE: f64 = 0.005;
+    const VOLTS: f64 = 0.01;
+    const AMPS: f64 = 1e-6;
+    const WATTS: f64 = 1e-5;
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum RetryBoundary {
@@ -36,6 +120,12 @@ fn smooth_carrier_branch(
         | Element::Resistor { .. }
         | Element::AntennaPair { .. }
         | Element::Rectifier(_) => {}
+        Element::Insulation(m) => {
+            let (lo, hi) = dense_bounds_with(rule, old.voltage, first.voltage, last.voltage);
+            if lo.abs().max(hi.abs()) >= m.withstand_volts {
+                return false;
+            }
+        }
         Element::ControlledGain { full_scale, .. } => {
             let ctrl =
                 |p: &dc::BranchOperatingPoint| (p.local_values[7] - p.local_values[9]) / full_scale;
@@ -210,7 +300,13 @@ impl TransientCircuit {
         let start = self.accepted.time_seconds;
         let mut coarse = self.collocation_trial(end, accuracy).await?;
         coarse.game_stage = true;
-        if !cfg!(feature = "refined-window-observations") || coarse.error > 1.0 {
+        let check_mode = coarse
+            .end
+            .integration_budget
+            .magnetic
+            .as_ref()
+            .is_some_and(|m| m.propagating());
+        if !(cfg!(feature = "refined-window-observations") || check_mode) || coarse.error > 1.0 {
             return Ok(coarse);
         }
 
@@ -310,6 +406,49 @@ impl TransientCircuit {
                 fine.peak_current,
                 1e-6 + 0.05 * fine.peak_current,
             );
+            if check_mode {
+                let h = end - start;
+                for (a, b, floor) in [
+                    (
+                        full.voltage_seconds,
+                        fine.voltage_seconds,
+                        GameAccuracy::VOLTS,
+                    ),
+                    (
+                        full.current_seconds,
+                        fine.current_seconds,
+                        GameAccuracy::AMPS,
+                    ),
+                    (
+                        (full.voltage_squared_seconds * h).sqrt(),
+                        (fine.voltage_squared_seconds * h).sqrt(),
+                        GameAccuracy::VOLTS,
+                    ),
+                    (
+                        (full.current_squared_seconds * h).sqrt(),
+                        (fine.current_squared_seconds * h).sqrt(),
+                        GameAccuracy::AMPS,
+                    ),
+                ] {
+                    compare(
+                        "magnetic window moments",
+                        a,
+                        b,
+                        h * floor + GameAccuracy::WINDOW_RELATIVE * b.abs(),
+                    );
+                }
+                for (a, b) in [
+                    (full.absorbed_joules, fine.absorbed_joules),
+                    (full.returned_joules, fine.returned_joules),
+                ] {
+                    compare(
+                        "magnetic work (J)",
+                        a,
+                        b,
+                        accuracy.energy + GameAccuracy::WINDOW_RELATIVE * b,
+                    );
+                }
+            }
             if let Some((thermal, row)) = branch.element.thermal_node() {
                 let a = coarse.end.operating_point.branches[i].local_values[row];
                 let b = second.end.operating_point.branches[i].local_values[row];
@@ -386,6 +525,7 @@ impl TransientCircuit {
             .into_iter()
             .enumerate()
             {
+                let credit = credit.window.get_or_insert_with(Default::default);
                 let error = credit.moments[channel].trajectory_error(
                     credit.seconds,
                     mean,
@@ -439,6 +579,35 @@ impl TransientCircuit {
             ];
             let times = [start + h * 0.5, end];
             if start < times[0] && times[0] < end {
+                if let Some(step) = choke_mode::FittedStep::new(self, h, accuracy) {
+                    let points = self
+                        .radau_stages(
+                            &self.accepted,
+                            h,
+                            times,
+                            &phases,
+                            radau::StageAssembly::Choke(&step),
+                        )
+                        .await?;
+                    let attempt = self
+                        .finish_collocation(
+                            end,
+                            accuracy,
+                            points,
+                            phases.clone(),
+                            true,
+                            Collocation::Lobatto,
+                            None,
+                            None,
+                            Some(&step),
+                        )
+                        .await;
+                    match attempt {
+                        Ok(trial) if trial.error > 1. => {}
+                        Err(e) if e.retryable() => {}
+                        other => return other,
+                    }
+                }
                 let result = self.lobatto_stages(&self.accepted, h, times, &phases).await;
                 match result {
                     Ok(points) => {
@@ -497,6 +666,7 @@ impl TransientCircuit {
                     Collocation::Radau,
                     None,
                     Some(&step),
+                    None,
                 )
                 .await;
         }
@@ -537,6 +707,7 @@ impl TransientCircuit {
                             true,
                             Collocation::Radau,
                             Some(&ripple),
+                            None,
                             None,
                         )
                         .await;
@@ -750,7 +921,7 @@ impl TransientCircuit {
         radau: bool,
         rule: Collocation,
     ) -> Result<Trial, SolveError> {
-        self.finish_collocation(end, accuracy, points, phases, radau, rule, None, None)
+        self.finish_collocation(end, accuracy, points, phases, radau, rule, None, None, None)
             .await
     }
 
@@ -764,6 +935,7 @@ impl TransientCircuit {
         rule: Collocation,
         ripple: Option<&bridge::Ripple>,
         magnetic: Option<&magnetic::Step>,
+        fitted: Option<&choke_mode::FittedStep>,
     ) -> Result<Trial, SolveError> {
         let start = self.accepted.time_seconds;
         let h = end - start;
@@ -826,11 +998,19 @@ impl TransientCircuit {
                             return false;
                         }
                         Element::Diode { .. } if !carrier => return false,
+                        Element::Insulation(model) => {
+                            let (lo, hi) =
+                                dense_bounds_with(rule, old.voltage, first.voltage, last.voltage);
+                            let margin = f64::from(factor) * accuracy.voltage + (hi - lo).abs();
+                            if lo.abs().max(hi.abs()) + margin >= model.withstand_volts {
+                                return false;
+                            }
+                        }
                         Element::Rectifier(model) => {
                             let (lo, hi) =
                                 dense_bounds_with(rule, old.voltage, first.voltage, last.voltage);
                             let margin = f64::from(factor) * accuracy.voltage + (hi - lo).abs();
-                            let reverse = -(model.knee_volts + 0.04);
+                            let reverse = -model.breakdown();
                             if lo - margin <= reverse && reverse <= hi + margin {
                                 return false;
                             }
@@ -945,6 +1125,33 @@ impl TransientCircuit {
         let curves = bridge
             .zip(ripple)
             .map(|(b, r)| b.ripple_curvature(r, self.branches.len()));
+        let driven = if lobatto
+            && accuracy.gameplay()
+            && !radau::reference_replay()
+            && crate::solver::experiment::options().predictors
+            && !cfg!(feature = "window-observations")
+            && let [mode] = self.layout.chokes.modes.as_slice()
+            && (fitted.is_some()
+                || probes
+                    .as_ref()
+                    .is_none_or(|p| !p.sampled(mode.inductor) && !p.sampled(mode.capacitor)))
+        {
+            let step = choke_mode::propagate(self, mode, &a, &b, h);
+            use crate::solver::experiment as stats;
+            stats::count(if step.is_some() {
+                &stats::DRIVEN
+            } else {
+                &stats::DRIVE_RETRY
+            });
+            step
+        } else {
+            None
+        };
+        if fitted.is_some() && driven.is_none() {
+            return Err(SolveError::Subdivide(rejected(
+                "Refine coupled choke drive",
+            )));
+        }
         let trapezoid_correction = |i: usize| {
             ripple
                 .and_then(|r| r.storage.iter().find(|item| item.branch == i))
@@ -955,8 +1162,19 @@ impl TransientCircuit {
         let mut storage_defect = |m: f64, d: f64, initial_rate: f64, storage: f64| {
             storage_defect_joules += (d - 2.0 * m) * (h * initial_rate + storage) / 6.0;
         };
+        // Standalone qualification uses the same accumulator as the refined replay.
+        // Keep instrumented branches and analytically reconstructed waves independent.
+        let game_windows = crate::solver::experiment::options().game_windows
+            && accuracy.gameplay()
+            && !radau::reference_replay()
+            // The carrier estimator tracks phase and its own decaying envelope.
+            // A signed AC prefix can lose its mean allowance at every zero crossing.
+            && !observations.has_mixer
+            && ripple.is_none()
+            && magnetic.is_none();
+        let mut directional = smallvec::SmallVec::<[(usize, [f64; 2]); 8]>::new();
         let credits = budget.branch_credits(self.branches.len());
-        let mut peaks = Vec::with_capacity(self.branches.len());
+        let mut peaks = self.layout.stage_assembly.take_peaks();
         #[cfg(feature = "window-observations")]
         let mut squared_readings = Vec::with_capacity(self.branches.len());
         let mut error = 0.0_f64;
@@ -982,13 +1200,25 @@ impl TransientCircuit {
                 let terminal = self.choke_terminal(mode);
                 let adaptive = accuracy.gameplay() && !radau::reference_replay();
                 super::choke_mode::observe(self, mode, rule, h, theta, swing, adaptive, &a, &b);
+                if crate::solver::experiment::options().predictors {
+                    let credit = credits[i].choke_mut(terminal);
+                    credit.fit_allowed = fitted.is_some()
+                        || (swing > 0.05
+                            && driven.as_ref().is_some_and(|d| {
+                                d.voltage_error
+                                    < (0.01 + 0.01 * swing) * h
+                                        / (self.accepted.integration_budget.end_seconds - start)
+                                            .max(h)
+                            }));
+                }
                 if let Some((defect, allowance)) = self.choke_propagation_error(
                     rule,
                     h,
                     theta,
                     swing,
-                    &mut credits[i].choke[terminal],
+                    credits[i].choke_mut(terminal),
                     adaptive,
+                    fitted.and_then(|_| driven.as_ref().map(|d| d.voltage_error)),
                 ) {
                     let score = defect / allowance;
                     if score > error {
@@ -1034,7 +1264,9 @@ impl TransientCircuit {
             ));
             // Subscription changes take effect immediately, even on a reused layout.
             let sampled = probes.as_ref().is_some_and(|map| map.sampled(i));
-            let internal = observations.internal_connections[i]
+            let kind = observations.kinds[i];
+            let internal = (kind == ObservationKind::Internal
+                || observations.winding_connections[i])
                 && !matches!(branch.element, Element::ThermalResistor(m)
                     if m.trip_kelvin.is_some() || m.coefficient_per_kelvin != 0.0)
                 && !sampled;
@@ -1060,10 +1292,16 @@ impl TransientCircuit {
                 h / 0.05
             };
             credit.initialized = true;
-            #[cfg(feature = "window-observations")]
-            {
-                credit.seconds += h;
-            }
+            // AC instruments can lose all signed prefix allowance at a zero
+            // crossing. Keep their independent instantaneous and sample checks.
+            let load = game_windows && !sampled && kind == ObservationKind::Load;
+            let hidden_wire = game_windows && internal && kind == ObservationKind::Internal;
+            let windowed = cfg!(feature = "window-observations") || load;
+            let mut window = windowed.then(|| {
+                let window = credit.window.get_or_insert_with(Default::default);
+                window.seconds += h;
+                window
+            });
             #[cfg(feature = "window-observations")]
             let mut square_seconds = [0.0; 2];
             for (_channel, ([mean, rms, crest], v, u, w, floor)) in [
@@ -1072,30 +1310,42 @@ impl TransientCircuit {
                     old.voltage,
                     first.voltage,
                     last.voltage,
-                    0.01 * electrical,
+                    GameAccuracy::VOLTS * electrical,
                 ),
                 (
                     ["mean current (A)", "RMS current (A)", "peak current (A)"],
                     old.current,
                     first.current,
                     last.current,
-                    1e-6 * electrical,
+                    GameAccuracy::AMPS * electrical,
                 ),
             ]
             .into_iter()
             .enumerate()
             {
-                #[cfg(feature = "window-observations")]
-                {
+                if hidden_wire && !cfg!(feature = "window-observations") {
+                    // The accepted trajectory still supplies the reading and peak.
+                    continue;
+                }
+                if let Some(credit) = window.as_deref_mut() {
                     let (estimates, square) = credit.moments[_channel].advance(
                         h,
                         credit.seconds,
                         [v, u, w],
                         floor,
-                        moment_relative,
+                        if load {
+                            GameAccuracy::WINDOW_RELATIVE
+                        } else {
+                            moment_relative
+                        },
                         rule,
                     );
-                    square_seconds[_channel] = square;
+                    #[cfg(feature = "window-observations")]
+                    {
+                        square_seconds[_channel] = square;
+                    }
+                    #[cfg(not(feature = "window-observations"))]
+                    ripple_readings.push((i, _channel, h * rule.mean(v, u, w), square));
                     for (quantity, (defect, remaining)) in [mean, rms].into_iter().zip(estimates) {
                         if remaining < 0.0 || !remaining.is_finite() {
                             compare(quantity, f64::INFINITY, 0.0, 1.0, 0.0);
@@ -1103,6 +1353,14 @@ impl TransientCircuit {
                             compare(quantity, defect, 0.0, remaining.max(f64::MIN_POSITIVE), 0.0);
                         }
                     }
+                    compare(
+                        crest,
+                        v.abs().max(w.abs()),
+                        peak(v, u, w),
+                        floor,
+                        peak_relative,
+                    );
+                    continue;
                 }
                 #[cfg(not(feature = "window-observations"))]
                 if let Some(rec) = record.filter(|rec| rec.high[_channel].peak > 0.0) {
@@ -1209,8 +1467,12 @@ impl TransientCircuit {
                 // The absolute allowance belongs to this observation window. An
                 // abrupt switch can spend it early. Carry only the unused balance
                 // through subsequent accepted intervals.
-                let allowance =
-                    credit.work[slot] + 0.03 * magnitude + absolute_share * absolute_floor;
+                let allowance = credit.work[slot]
+                    + if load && slot < 2 {
+                        GameAccuracy::WINDOW_RELATIVE * magnitude + h * GameAccuracy::WATTS
+                    } else {
+                        0.03 * magnitude + absolute_share * absolute_floor
+                    };
                 let score = compare(quantity, defect, 0.0, allowance.max(f64::MIN_POSITIVE), 0.0);
                 credit.work[slot] = (allowance - defect).max(0.0);
                 score
@@ -1279,7 +1541,33 @@ impl TransientCircuit {
                 {
                     storage_retry = Some((score, fraction));
                 }
-            } else {
+            } else if game_windows
+                && matches!(
+                    branch.element,
+                    Element::Windings(_)
+                        | Element::AcShaft { .. }
+                        | Element::SineVoltageSource { .. }
+                        | Element::DcVoltageSource { .. }
+                )
+            {
+                let [v, u, w] = [old, first, last].map(|p| p.observed_watts);
+                let low = rule.directional_work(h, [v, v + rule.node() * (w - v), w]);
+                let high = rule.directional_work(h, [v, u, w]);
+                directional.push((i, high));
+                for (slot, name) in ["absorbed work (J)", "returned work (J)"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    integral(
+                        slot,
+                        name,
+                        low[slot],
+                        high[slot],
+                        high[slot],
+                        accuracy.energy,
+                    );
+                }
+            } else if !hidden_wire {
                 for (slot, sign, quantity) in [
                     (0, 1.0, "absorbed work (J)"),
                     (1, -1.0, "returned work (J)"),
@@ -1381,11 +1669,15 @@ impl TransientCircuit {
                     let d = last.voltage - old.voltage;
                     storage_defect(m, d, initial_amps, farads * (d - 4.0 * m));
                 }
+                let charge = farads * old.voltage
+                    + 0.5 * h * (initial_amps + displacement(last)?)
+                    + trapezoid_correction(i);
                 compare(
                     "charge (C)",
-                    farads * old.voltage
-                        + 0.5 * h * (initial_amps + displacement(last)?)
-                        + trapezoid_correction(i),
+                    driven
+                        .as_ref()
+                        .filter(|m| m.capacitor == i)
+                        .map_or(charge, |m| m.charge),
                     farads * last.voltage,
                     (accuracy.charge + 0.01 * farads * recent_volts) * electrical,
                     0.01 * electrical,
@@ -1400,11 +1692,15 @@ impl TransientCircuit {
                 // Compare independent integrals of d(flux)/dt = voltage. The Radau
                 // polynomial already represents quadratic flux exactly for a voltage
                 // ramp, even when its interior current differs from a straight chord.
+                let flux = henries * old.current
+                    + h * (old.voltage + last.voltage) * 0.5
+                    + trapezoid_correction(i);
                 compare(
                     "flux (Wb)",
-                    henries * old.current
-                        + h * (old.voltage + last.voltage) * 0.5
-                        + trapezoid_correction(i),
+                    driven
+                        .as_ref()
+                        .filter(|m| m.inductor == i)
+                        .map_or(flux, |m| m.flux),
                     henries * last.current,
                     // Bound the local current floor by the corresponding change
                     // in stored energy, including the quadratic term at zero.
@@ -1635,9 +1931,11 @@ impl TransientCircuit {
                 let old = self.accepted.operating_point.branches[i].voltage;
                 let stage = a.branches[i].voltage;
                 let last = b.branches[i].voltage;
-                for (kind, boundary) in
-                    [("polarity", 0.0), ("breakdown", -(model.knee_volts + 0.04))]
-                {
+                for (kind, boundary) in [
+                    ("polarity", 0.0),
+                    ("forward", 0.7),
+                    ("breakdown", -model.breakdown()),
+                ] {
                     for (left, right, v0, v1) in [
                         (0.0, rule.node(), old, stage),
                         (rule.node(), 1.0, stage, last),
@@ -1687,6 +1985,9 @@ impl TransientCircuit {
                 .sum::<f64>()
         });
         let ripple_work = ripple_work + magnetic.map_or(0.0, |s| s.work(self, &a, &b, h));
+        if let Some(step) = fitted {
+            storage_defect_joules -= step.work(&a, &b, h);
+        }
         let [pa, pb] = phases;
         let (_, mut point) = self
             .settle_radau(
@@ -1705,6 +2006,24 @@ impl TransientCircuit {
             .await?;
         let old = self.accepted.energy;
         let mut new = point.energy;
+        for (i, [absorbed, returned]) in directional {
+            let m = &mut point.measurements.branches[i];
+            let prefix = &self.accepted.measurements.branches[i];
+            if !matches!(self.branches[i].element, Element::Windings(_)) {
+                // Both directions change by the same exchange. Preserve net
+                // work and the residual of the coupled storage equations.
+                let adjustment = returned - (m.returned_joules - prefix.returned_joules);
+                new.source_absorbed_joules += adjustment;
+                new.source_supplied_joules += adjustment;
+            }
+            m.absorbed_joules = prefix.absorbed_joules + absorbed;
+            m.returned_joules = prefix.returned_joules + returned;
+            m.total_absorbed_joules = prefix.total_absorbed_joules + absorbed;
+            m.total_returned_joules = prefix.total_returned_joules + returned;
+            if !m.fields().iter().all(|v| v.is_finite()) {
+                return Err(rejected("Non-finite directional work").into());
+            }
+        }
         if !radau {
             // Charge the BDF trajectory's entire work imbalance to its error
             // budget. The Radau quadratic storage damping identity is specific
@@ -1782,6 +2101,10 @@ impl TransientCircuit {
             return Err(rejected("Non-finite accepted energy total").into());
         }
         #[cfg(not(feature = "window-observations"))]
+        if let Some(m) = driven {
+            ripple_readings.push((m.inductor, 1, m.amp_seconds, m.square_amps_seconds));
+        }
+        #[cfg(not(feature = "window-observations"))]
         for (i, square) in current_squares {
             let total = self.accepted.measurements.branches[i].current_squared_seconds + square;
             if !total.is_finite() {
@@ -1826,6 +2149,11 @@ impl TransientCircuit {
         // The session clears its budget when it accepts the final prefix.
         // Reuse the candidate peak buffer only after publishing its true
         // maxima to the candidate measurements. Rejected trials discard it.
+        if prediction.is_none() {
+            self.layout
+                .stage_assembly
+                .recycle_peaks(std::mem::take(&mut peaks));
+        }
         budget.radio_prediction = prediction.map(|coefficients| {
             if let Some(p) = prior {
                 let decay = (-h * carrier_hz).exp();
@@ -1838,6 +2166,15 @@ impl TransientCircuit {
                 end,
                 step: h,
                 coefficients,
+                carrier_angle: if self.solve_budget.path == SolvePath::Carrier
+                    && scale_carrier
+                    && !polarity_change
+                    && crate::solver::experiment::options().predictors
+                {
+                    std::f64::consts::TAU * h * carrier_hz
+                } else {
+                    0.
+                },
                 envelope: peaks,
                 smooth: scale_carrier && !polarity_change,
             })

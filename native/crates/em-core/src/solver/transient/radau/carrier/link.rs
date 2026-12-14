@@ -96,7 +96,7 @@ impl Link {
                     input += 3;
                     drive += 2;
                 }
-                Element::Diode { .. } | Element::Rectifier(_) => {
+                Element::Diode { .. } | Element::Rectifier(_) | Element::Insulation(_) => {
                     diodes.push(port);
                     input += 1;
                     drive += 1;

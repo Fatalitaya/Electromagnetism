@@ -3,7 +3,7 @@ use crate::model::broadcast::{Role, Station};
 
 #[derive(Default)]
 pub(crate) struct Routes {
-    pub(super) carrier: std::sync::OnceLock<Option<f64>>,
+    pub(super) carrier: std::sync::OnceLock<Result<f64, envelope::Rejection>>,
     response: std::sync::OnceLock<Response>,
     receivers: Vec<(usize, Vec<(usize, f64)>)>,
 }

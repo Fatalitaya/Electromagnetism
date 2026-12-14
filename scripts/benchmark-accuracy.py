@@ -31,12 +31,17 @@ LIMITS.update(dict.fromkeys(WINDOW_FIELDS - LIMITS.keys(), LIMITS["stored_J"]))
 LIMITS["flux_Wb"] = (0.4 * LIMITS["end_A"][0], LIMITS["end_A"][1])
 
 
-def observations(output):
+def observations(output, shafts=None):
     values = {}
     window = None
     readings = events = 0
     for line in output.splitlines():
         row = json.loads(line)
+        if shafts is not None and "shaft" in row:
+            if row["shaft"] in shafts or not math.isfinite(row["omega"]):
+                raise ValueError("duplicate or invalid shaft input")
+            shafts[row["shaft"]] = row["owner"], row["omega"]
+            continue
         if "window" in row:
             outcome = row.pop("window")
             if window is not None or outcome not in ("complete", "protection_event"):
@@ -77,10 +82,12 @@ def check_energy_balance(values):
         raise ValueError(f"window energy imbalance {residual:g} J with {energy_scale:g} J exchanged")
 
 
-def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.001):
+def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.001, window_relative=.001, game=False):
     if reference.keys() != actual.keys():
         key = min(reference.keys() ^ actual.keys())
         return math.inf, f"{key} missing from {'actual' if key in reference else 'reference'}"
+    if [k for k in reference if k[0] == "event"] != [k for k in actual if k[0] == "event"]:
+        return math.inf, "protection event order changed"
     worst = (0.0, "identical")
     for key, expected in reference.items():
         value = actual[key]
@@ -89,17 +96,17 @@ def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.0
         if expected is None or value is None:
             return math.inf, f"{key} reference={expected} actual={value}"
         floor, relative = LIMITS[key[-1]]
-        if game_steady and key[0] == "reading":
+        if (game_steady or game) and key[0] == "reading":
             if key[-1] == "temperature_K":
                 floor, relative = .1, 0
             elif key[-1] in ("mean_V", "rms_V", "end_V", "mean_A", "rms_A", "end_A", "power_W"):
-                # Relative error at zero is undefined. Treat a small nonzero
-                # signal as zero only in an explicitly requested diagnostic run.
-                if expected == 0 or zero_floors and abs(expected) <= floor:
+                relative = endpoint_relative if key[-1] in ('end_V', 'end_A') else window_relative
+                if game:
+                    floor, relative = max(floor, relative * abs(expected)), 0
+                elif expected == 0 or zero_floors and abs(expected) <= floor:
                     relative = 0
                 else:
                     floor = 0
-                    relative = endpoint_relative if key[-1] in ('end_V', 'end_A') else .001
         delta = abs(value - expected)
         scale = abs(expected)
         if key[0] == "window" and key[-1] in ("damping_J", "balance_change_J"):
@@ -113,12 +120,39 @@ def difference(reference, actual, game_steady, zero_floors, endpoint_relative=.0
     return worst
 
 
-def replay(binary, options, env, timeout):
+def shaft_error(reference, actual, shafts, torque_per_base_stress):
+    # Match ShaftExchange. Sum all signed phases before rounding to integer SU.
+    groups = {}
+    for key, torque in reference.items():
+        if key[-1] != "torque_Nm" or torque is None:
+            continue
+        owner, omega = shafts[key[1]]
+        speed, phases = groups.setdefault(owner, (omega, []))
+        if speed != omega:
+            raise ValueError(f"inconsistent shaft speed for {owner}")
+        phases.append(key)
+
+    def stress(values, keys, omega):
+        torque = math.fsum(values[key] for key in keys)
+        su = torque / torque_per_base_stress * abs(omega) * 30 / math.pi
+        return math.copysign(math.floor(abs(su) + .5), su) if abs(su) <= 2147483647 else su
+
+    worst = (0., "identical")
+    for owner, (omega, keys) in groups.items():
+        expected = stress(reference, keys, omega)
+        value = stress(actual, keys, omega)
+        worst = max(worst, (abs(value - expected), f"{owner} stress_SU reference={expected} actual={value}"))
+    return worst
+
+
+def replay(binary, options, env, timeout, shafts=None):
+    if shafts is not None:
+        env = dict(env, EM_REPLAY_SHAFTS="1")
     output = subprocess.check_output([binary, *options], env=env, text=True, timeout=timeout)
-    return observations(output)
+    return observations(output, shafts)
 
 
-EXPERIMENTS = "ABCDEFGHIJKL"
+EXPERIMENTS = "ABCDEFGHIJKLMNOP"
 
 
 def check(args, label, options, env):
@@ -152,10 +186,13 @@ def check(args, label, options, env):
         name = f"{label} [{group}]" if group else label
         settings = dict(candidate_env, EM_SOLVER_EXPERIMENT=group) if group else candidate_env
         try:
-            actual = replay(args.binary, options, settings, args.timeout)
+            shafts = {} if args.game else None
+            actual = replay(args.binary, options, settings, args.timeout, shafts)
             check_energy_balance(actual)
             ratio, detail = difference(reference, actual, args.game_steady, args.zero_floors,
-                                       args.endpoint_relative)
+                                       args.endpoint_relative, args.window_relative, args.game is not None)
+            if shafts is not None and math.isfinite(ratio):
+                ratio, detail = max((ratio, detail), shaft_error(reference, actual, shafts, args.torque_per_base_stress))
             print(f"{name} {'PASS' if ratio <= 1 else 'FAIL'} tolerance_multiple={ratio:.6g} {detail}", flush=True)
             passed &= ratio <= 1
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
@@ -175,7 +212,9 @@ def main():
     parser.add_argument("--ringing-boundary", choices=("meters", "secondary-local"),
                         help="partition for the candidate ringing replay")
     parser.add_argument("--experiment", choices=[*EXPERIMENTS, "all"],
-                        help="candidate-only solver experiment, or all A-L sharing one reference per interval")
+                        help="candidate-only solver experiment, or all A-P sharing one reference per interval. "
+                             "M uses window budgets, N uses bridge and choke predictors, "
+                             "O combines M and N with magnetic prediction, P adds wired AM to N")
     parser.add_argument("--binary", type=Path, default=BINARY, help="candidate benchmark executable")
     parser.add_argument("--reference-binary", type=Path, help="reference executable (default: candidate in full-transient mode)")
     parser.add_argument("--plant-after-event", action="store_true",
@@ -188,20 +227,29 @@ def main():
                         help="use 0.1%% relative V/A/RMS/power and 0.1 K on explicitly selected steady captures")
     parser.add_argument("--zero-floors", action="store_true",
                         help="with --game-steady use absolute error below 10 mV, 1 uA or 10 uW")
-    parser.add_argument("--endpoint-relative", type=float,
-                        help="game candidate end_V/end_A relative allowance (default 0.001). "
-                             "Reference convergence, moments and protection checks are unchanged.")
+    parser.add_argument("--game", choices=("steady", "switching"),
+                        help="candidate limits with absolute floors, 0.5%% window and 1%% or 2%% endpoint")
+    parser.add_argument("--window-relative", type=float, help="candidate mean, RMS and power fraction")
+    parser.add_argument("--endpoint-relative", type=float, help="candidate endpoint voltage and current fraction")
+    parser.add_argument("--torque-per-base-stress", type=float, default=1.,
+                        help="server torque scale in Nm per base stress unit for the 1 SU game check")
     args = parser.parse_args()
-    if args.endpoint_relative is None:
-        args.endpoint_relative = .001
-    elif not args.game_steady or not math.isfinite(args.endpoint_relative) or args.endpoint_relative <= 0:
-        parser.error("--endpoint-relative requires --game-steady and a finite positive fraction")
+    if not math.isfinite(args.torque_per_base_stress) or not 1e-6 <= args.torque_per_base_stress <= 1e6:
+        parser.error("torque scale must be between 1e-6 and 1e6")
+    if args.game and args.game_steady:
+        parser.error("choose --game or legacy --game-steady")
+    for name, default in (("window_relative", .005), ("endpoint_relative", .02 if args.game == "switching" else .01)):
+        value = getattr(args, name)
+        if value is None:
+            setattr(args, name, default if args.game else .001)
+        elif not (args.game or args.game_steady) or not math.isfinite(value) or value <= 0:
+            parser.error(f"--{name.replace('_', '-')} requires game mode and a finite positive fraction")
     if args.zero_floors and not args.game_steady:
         parser.error("--zero-floors requires --game-steady")
     if args.game_steady and (not args.fixtures or args.plant_after_event):
         parser.error("--game-steady needs explicit steady captures")
     if args.game_steady:
-        print(f"game steady, 0.1% mean/RMS/power, {args.endpoint_relative:.4%} endpoint, 0.1 K, " +
+        print(f"game steady, {args.window_relative:.4%} mean/RMS/power, {args.endpoint_relative:.4%} endpoint, 0.1 K, " +
               ("absolute floors near zero" if args.zero_floors else "relative for every nonzero signal"))
     if args.ringing_boundary is not None and args.ringing_cycles is None:
         parser.error("--ringing-boundary requires --ringing-cycles")

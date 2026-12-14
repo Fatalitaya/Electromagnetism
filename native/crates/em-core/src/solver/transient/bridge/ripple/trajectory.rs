@@ -167,13 +167,20 @@ impl Integrals {
             if a + c < 0. && b + d > 0. {
                 // Only the smaller direction requires sampling. Preserve
                 // exact net work even for sign changes inside a grid cell.
-                let sign = if net < 0. { 1. } else { -1. };
-                let n = samples.len() - 1;
-                for (k, &s) in samples.iter().enumerate() {
-                    let weight = simpson_weight(k, n);
-                    exchange += weight * (sign * (v.at(s) * i.at(s) + u.at(s) * j.at(s))).max(0.);
+                if split_power() {
+                    exchange = directional_exchange(samples, net, h, |s| {
+                        v.at(s) * i.at(s) + u.at(s) * j.at(s)
+                    });
+                } else {
+                    let sign = if net < 0. { 1. } else { -1. };
+                    let n = samples.len() - 1;
+                    for (k, &s) in samples.iter().enumerate() {
+                        let weight = simpson_weight(k, n);
+                        exchange +=
+                            weight * (sign * (v.at(s) * i.at(s) + u.at(s) * j.at(s))).max(0.);
+                    }
+                    exchange *= h / (3. * n as f64);
                 }
-                exchange *= h / (3. * n as f64);
             }
         }
         (exchange + net.max(0.), exchange + (-net).max(0.))
@@ -192,6 +199,28 @@ impl TurningPoint {
         *self = Self(b, v);
         ((v - b) * (b - a) < 0.).then(|| b - 0.125 * (v - a).powi(2) / (v + a - 2. * b))
     }
+}
+
+fn split_power() -> bool {
+    crate::solver::experiment::options().game_windows && !radau::reference_replay()
+}
+
+fn directional_exchange(
+    samples: &[Sample],
+    net: f64,
+    h: f64,
+    watts: impl Fn(Sample) -> f64,
+) -> f64 {
+    let dt = 2. * h / (samples.len() - 1) as f64;
+    let direction = usize::from(net >= 0.);
+    samples
+        .windows(3)
+        .step_by(2)
+        .map(|cell| {
+            let power = [cell[0], cell[1], cell[2]].map(&watts);
+            Collocation::Lobatto.directional_work(dt, power)[direction]
+        })
+        .sum()
 }
 
 fn simpson_weight(i: usize, n: usize) -> f64 {
@@ -393,7 +422,7 @@ pub(in crate::solver::transient) fn reconstruct(
                                 work[k].advance(vertex, s);
                             }
                         }
-                        if shaft {
+                        if shaft && !split_power() {
                             let p =
                                 value * (old.voltage + t * (b.branches[i].voltage - old.voltage));
                             work[k].absorbed += weight * p.max(0.0);
@@ -454,7 +483,18 @@ pub(in crate::solver::transient) fn reconstruct(
                     // Integrate net shaft work exactly for the reconstructed
                     // trajectory. Only the smaller directional work needs
                     // quadrature across current reversals.
-                    let exchange = (work[k].absorbed.min(work[k].returned) * h * norm).max(0.0);
+                    let exchange = if split_power() {
+                        directional_exchange(&samples, net, h, |sample| {
+                            let t = sample.t;
+                            let amps = start
+                                + (end - start) * t
+                                + value_at(sample)
+                                + current_bend * t * (t - 1.);
+                            amps * (voltage[0] + t * (voltage[1] + t * voltage[2]))
+                        })
+                    } else {
+                        (work[k].absorbed.min(work[k].returned) * h * norm).max(0.)
+                    };
                     (exchange + net.max(0.0), exchange + (-net).max(0.0))
                 }));
             }

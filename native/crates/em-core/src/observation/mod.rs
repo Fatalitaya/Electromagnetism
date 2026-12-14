@@ -312,31 +312,6 @@ impl Measurements {
         Ok(())
     }
 
-    pub(crate) fn integrate_stage(
-        &mut self,
-        before: &[BranchOperatingPoint],
-        after: &[BranchOperatingPoint],
-        h: f64,
-        physical_seconds: f64,
-    ) -> Result<(), Diagnostic> {
-        if self.branches.len() != before.len()
-            || before.len() != after.len()
-            || !h.is_finite()
-            || h <= 0.0
-        {
-            return Err(rejected("Observation topology or interval mismatch"));
-        }
-        for ((moments, before), after) in self.branches.iter_mut().zip(before).zip(after) {
-            if before.id != after.id {
-                return Err(rejected(
-                    "Observation branch identity changed inside an interval",
-                ));
-            }
-            moments.integrate_stage(before, after, h, physical_seconds, None)?;
-        }
-        Ok(())
-    }
-
     pub fn readings(
         &self,
         end: f64,

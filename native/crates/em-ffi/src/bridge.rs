@@ -828,6 +828,9 @@ fn prepare_tick(
     deadline: Option<std::time::Instant>,
 ) -> Result<TickContinuation, String> {
     let mut candidate = session.tick_candidate(start).map_err(|d| d.reason)?;
+    let update = edits
+        .iter()
+        .any(|edit| !matches!(edit, Command::SetInterval(_)));
     for mut edit in edits {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err("Tick deadline expired".into());
@@ -858,12 +861,21 @@ fn prepare_tick(
         max_steps: i32::MAX as u32,
         budget_nanos: 10_000_000,
     };
-    Ok(TickContinuation::new(candidate, advance))
+    Ok(TickContinuation::with_update(candidate, advance, update))
 }
 
 /// Reconstruct the same candidate and ordered edits as the JNI tick dispatcher.
 pub fn replay_tick(snapshot: &[u8], request: &[u8]) -> Result<TickContinuation, String> {
-    let session = CircuitSession::from_snapshot(snapshot).map_err(|d| d.reason)?;
+    replay_tick_refined(snapshot, request, 0)
+}
+
+pub fn replay_tick_refined(
+    snapshot: &[u8],
+    request: &[u8],
+    level: u32,
+) -> Result<TickContinuation, String> {
+    let (session, mut removed) =
+        CircuitSession::decode_replay(snapshot, level).map_err(|d| d.reason)?;
     let Command::Tick {
         base,
         revision,
@@ -878,6 +890,73 @@ pub fn replay_tick(snapshot: &[u8], request: &[u8]) -> Result<TickContinuation, 
     };
     if base.is_some_and(|r| r != session.revision()) {
         return Err("Replay base mismatch".into());
+    }
+    let mut edits = edits;
+    let mut insulation: std::collections::HashSet<_> = session
+        .branches()
+        .iter()
+        .filter(|b| matches!(b.element, Element::Insulation(_)))
+        .map(|b| b.id)
+        .collect();
+    for edit in &mut edits {
+        if let Command::ApplyTopology { branches, .. } = edit {
+            let junctions: std::collections::HashSet<_> = branches
+                .iter()
+                .filter(|b| b.model == 30)
+                .map(|b| (b.positive, b.negative))
+                .collect();
+            removed.clear();
+            branches.retain(|b| {
+                let legacy = b.model == 3
+                    && b.parameter == 1e-11
+                    && b.positive.device == b.negative.device
+                    && junctions.contains(&(b.positive, b.negative));
+                if legacy {
+                    removed.insert(b.id);
+                }
+                !legacy
+            });
+            let storage: std::collections::HashSet<_> = branches
+                .iter()
+                .filter(|b| matches!(b.model, 3 | 4))
+                .map(|b| (b.positive, b.negative))
+                .collect();
+            insulation.clear();
+            for b in branches {
+                if b.model == 38 {
+                    insulation.insert(b.id);
+                } else if matches!(b.model, 12 | 13)
+                    && b.positive.device == b.negative.device
+                    && storage.contains(&(b.positive, b.negative))
+                {
+                    let mut p = vec![b.parameter];
+                    p.extend_from_slice(&b.auxiliary);
+                    if let Some(model) = Element::from_parameters(b.model, &p)
+                        .map_err(|d| d.reason)?
+                        .legacy_insulation()
+                    {
+                        let (tag, params) = model.parameters();
+                        b.model = tag;
+                        b.parameter = params[0];
+                        b.auxiliary = params[1..].to_vec();
+                        insulation.insert(b.id);
+                    }
+                }
+            }
+        } else if let Command::SetParameters { changes, .. } = edit {
+            for (id, tag, p) in changes.iter_mut() {
+                if insulation.contains(id)
+                    && let Some(model) = Element::from_parameters(*tag, p)
+                        .map_err(|d| d.reason)?
+                        .legacy_insulation()
+                {
+                    (*tag, *p) = model.parameters();
+                }
+            }
+            changes.retain(|(id, tag, p)| {
+                !(*tag == 3 && p.as_slice() == [1e-11] && removed.contains(id))
+            });
+        }
     }
     prepare_tick(
         &session,

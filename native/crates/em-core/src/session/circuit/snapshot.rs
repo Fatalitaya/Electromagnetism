@@ -112,12 +112,22 @@ impl CircuitSession {
 
     /// Decode and validate the entire snapshot before publishing restored state.
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, Diagnostic> {
-        decode(bytes).map_err(|s| rejected(&s))
+        decode(bytes, false)
+            .map(|(session, _)| session)
+            .map_err(|s| rejected(&s))
     }
 
     /// Each refinement level quarters all six error tolerances and preserves the minimum step.
     pub fn replay_snapshot(bytes: &[u8], level: u32) -> Result<Self, Diagnostic> {
-        let mut session = Self::from_snapshot(bytes)?;
+        Self::decode_replay(bytes, level).map(|(session, _)| session)
+    }
+
+    /// Retain removed identities only while translating edits in the same capture.
+    pub fn decode_replay(bytes: &[u8], level: u32) -> Result<(Self, HashSet<Id>), Diagnostic> {
+        let (mut session, removed) = decode(bytes, true).map_err(|s| rejected(&s))?;
+        if level == 0 {
+            return Ok((session, removed));
+        }
         let accuracy = session
             .accuracy
             .as_mut()
@@ -134,7 +144,7 @@ impl CircuitSession {
             *value *= factor;
         }
         accuracy.validate()?;
-        Ok(session)
+        Ok((session, removed))
     }
 
     /// Restore only to an empty session with the same identity, preventing rollback of live energy.
@@ -190,6 +200,9 @@ fn lifetime_work_matches(
             }
             Element::Resistor { .. }
             | Element::ThermalResistor(_)
+            | Element::Insulation(_)
+            | Element::Rectifier(_)
+            | Element::Diode { .. }
             | Element::Capacitor { .. }
             | Element::Inductor { .. } => {
                 let input = m.total_absorbed_joules - m.total_returned_joules;
@@ -215,7 +228,7 @@ fn lifetime_work_matches(
     .all(|(a, b)| close(a, b, a + b))
 }
 
-fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
+fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), String> {
     let mut r = Reader::new(bytes)?;
     let legacy = match r.u32()? {
         MAGIC => false,
@@ -302,6 +315,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     let mut adjacency: HashMap<PortId, Vec<PortId>> = HashMap::new();
     let mut kcl: HashMap<PortId, (f64, f64)> = HashMap::new();
     let mut branches = Vec::with_capacity(count);
+    let mut junctions = HashSet::new();
     let mut points = Vec::with_capacity(count);
     let mut stored = 0.0;
     let mut power_balance_watts = 0.0;
@@ -320,6 +334,8 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             16 | 17 | 29 => 2,
             5 => 2,
             6 | 18 | 30 => 3,
+            37 => 4,
+            38 => 2,
             7..=10 => 5,
             19 => 6,
             20 => 38,
@@ -392,9 +408,18 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
             }
             .into());
         }
-        let e = element
+        let mut e = element
             .evaluate(&local_values, if tag == 6 { 0.0 } else { time_seconds })
             .map_err(|d| d.reason)?;
+        if tag == 30
+            && let Element::Rectifier(m) = element
+        {
+            junctions.insert((positive, negative));
+            let (amps, slope) = m.legacy_characteristic(va - vb);
+            e.residual[2] = current - amps;
+            e.residual_jacobian[8] = -slope;
+            e.residual_jacobian[9] = slope;
+        }
         let dimension = element.unknown_count();
         let terminal_values = 2 * element.port_count() - 1;
         for row in std::iter::once(2)
@@ -634,9 +659,12 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
                 let (thermal, row) = model.thermal_node().unwrap();
                 event.action == 0
                     && event.temperature_kelvin == thermal.ambient_kelvin + point.local_values[row]
-                    && thermal
-                        .trip_kelvin
-                        .is_some_and(|trip| event.temperature_kelvin >= trip)
+                    && thermal.trip_kelvin.is_some_and(|trip| {
+                        event.temperature_kelvin >= trip
+                            || model
+                                .surge_margin(point.voltage, point.current)
+                                .is_some_and(|margin| margin >= 0.0)
+                    })
             }
             model @ Element::Relay { .. } => {
                 event.temperature_kelvin == 0.0
@@ -687,6 +715,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         source_phases,
     };
     let mut kernel = TransientCircuit {
+        solve_budget: Default::default(),
         game_interval: interval.as_ref().is_some_and(|input| {
             input.inputs.iter().any(|change| {
                 matches!(
@@ -698,6 +727,7 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
                     .is_some_and(|&i| matches!(branches[i].element, Element::AcShaft { .. }))
             })
         }),
+        opening_pulses: Vec::new(),
         broadcast: Default::default(),
         harmonic: Default::default(),
         qualification: Default::default(),
@@ -742,6 +772,77 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
         kernel.accepted.operating_point = right.accepted.operating_point;
         kernel.accepted.energy = right.accepted.energy;
     }
+    // Legacy CEE junctions own both ordered device ports. Player capacitors
+    // have distinct device identities even when the net connects them in parallel.
+    // Older terminal-only graphs declare a capacitor immediately before
+    // its junction in the same contiguous branch identity space. Require
+    // the complete pairing on all junctions before recognizing that layout.
+    let grouped = kernel
+        .branches
+        .windows(2)
+        .filter(|pair| {
+            let (cap, diode) = (&pair[0], &pair[1]);
+            matches!(cap.element, Element::Capacitor { farads: 1e-11 })
+                && matches!(diode.element, Element::Rectifier(_))
+                && cap.ports().eq(diode.ports())
+                && cap.positive.terminal == 0
+                && cap.negative.terminal == 0
+                && cap.id.0[0] == diode.id.0[0]
+                && cap.id.0[1].checked_add(1) == Some(diode.id.0[1])
+                && junctions.contains(&(diode.positive, diode.negative))
+        })
+        .map(|pair| pair[0].id)
+        .collect::<HashSet<_>>();
+    let all_paired = replay && grouped.len() >= 2 && grouped.len() == junctions.len();
+    let legacy_caps: HashSet<_> = kernel
+        .branches
+        .iter()
+        .filter(|b| {
+            matches!(b.element, Element::Capacitor { farads: 1e-11 })
+                && (b.positive.device == b.negative.device || all_paired && grouped.contains(&b.id))
+                && junctions.contains(&(b.positive, b.negative))
+        })
+        .map(|b| b.id)
+        .collect();
+    let storage: HashSet<_> = kernel
+        .branches
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.element,
+                Element::Inductor { .. } | Element::Capacitor { .. }
+            ) && !legacy_caps.contains(&b.id)
+        })
+        .map(|b| (b.positive, b.negative))
+        .collect();
+    let mut replacements = HashMap::new();
+    for branch in kernel.branches.iter() {
+        if branch.positive.device == branch.negative.device
+            && storage.contains(&(branch.positive, branch.negative))
+            && let Some(clamp) = branch.element.legacy_insulation()
+        {
+            replacements.insert(branch.id, clamp);
+        }
+    }
+    if !junctions.is_empty() || !replacements.is_empty() {
+        let retained = kernel
+            .branches
+            .iter()
+            .filter(|b| !legacy_caps.contains(&b.id))
+            .cloned()
+            .map(|mut b| {
+                if let Some(model) = replacements.remove(&b.id) {
+                    b.element = model;
+                }
+                b
+            })
+            .collect();
+        let game = kernel.game_interval;
+        kernel = kernel
+            .rebuild_boundary(retained, true, true)
+            .map_err(|d| d.reason)?;
+        kernel.game_interval = game;
+    }
     kernel
         .validate_probes(
             &kernel
@@ -753,24 +854,27 @@ fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
                 .collect::<Vec<_>>(),
         )
         .map_err(|d| d.reason)?;
-    Ok(CircuitSession {
-        localization: None,
-        reduced_anchor: None,
-        meters: Vec::new(),
-        trial: TrialCursor::default(),
-        interval,
-        external_cached: None,
-        next_event,
-        pending_events,
-        event_cached: None,
-        revision,
-        kernel,
-        max_step_seconds,
-        cached: None,
-        parameter_cached: None,
-        topology_cached: None,
-        subscription_cached: None,
-        accuracy,
-        suggested_step,
-    })
+    Ok((
+        CircuitSession {
+            localization: None,
+            reduced_anchor: None,
+            meters: Vec::new(),
+            trial: TrialCursor::default(),
+            interval,
+            external_cached: None,
+            next_event,
+            pending_events,
+            event_cached: None,
+            revision,
+            kernel,
+            max_step_seconds,
+            cached: None,
+            parameter_cached: None,
+            topology_cached: None,
+            subscription_cached: None,
+            accuracy,
+            suggested_step,
+        },
+        legacy_caps,
+    ))
 }

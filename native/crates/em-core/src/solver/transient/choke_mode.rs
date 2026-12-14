@@ -1,5 +1,5 @@
-//! Trial step prediction and replay diagnostics for shunt-damped LC paths. Compare frozen exterior inputs
-//! over one collocation step and linearly interpolated inputs over a full cycle.
+//! Trial step prediction and replay diagnostics for shunt-damped LC paths.
+//! Reconstruct linear exterior drives from solved ports over a step or cycle.
 use super::{Collocation, Element, TransientCircuit, dc};
 use crate::topology::chokes::ChokeMode;
 use std::{
@@ -231,7 +231,7 @@ impl Signal {
         self.initial + self.cosine * real + self.sine * exp * (omega * h).sin()
     }
 
-    fn rms(self, decay: f64, omega: f64, h: f64) -> f64 {
+    fn rms(self, decay: f64, omega: f64, h: f64, slope: f64) -> f64 {
         let (c, s) = harmonic_mean(decay, omega, h);
         let (c2, s2) = harmonic_mean(2.0 * decay, 2.0 * omega, h);
         let (d2, _) = harmonic_mean(2.0 * decay, 0.0, h);
@@ -241,7 +241,24 @@ impl Signal {
             + 0.5 * (self.cosine.powi(2) + self.sine.powi(2)) * d2
             + 0.5 * (self.cosine.powi(2) - self.sine.powi(2)) * c2
             + self.cosine * self.sine * s2;
-        mean_square.max(0.0).sqrt()
+        // Integrate the cross term between the ramp and damped phasor.
+        // For z = (-decay + i*omega)*h, integral_0^1 x exp(z*x) dx
+        // equals (exp(z) - integral_0^1 exp(z*x) dx) / z.
+        let x = -decay * h;
+        let y = omega * h;
+        let (tc, ts) = if x.hypot(y) < 1e-4 {
+            (0.5 + x / 3. + (x * x - y * y) / 8., y / 3. + x * y / 4.)
+        } else {
+            let (sin, cos) = y.sin_cos();
+            let re = x.exp() * cos - c;
+            let im = x.exp() * sin - s;
+            let norm = x * x + y * y;
+            ((x * re + y * im) / norm, (x * im - y * re) / norm)
+        };
+        let ramp = slope * h;
+        (mean_square + ramp * (dc + 2. * (self.cosine * tc + self.sine * ts) + ramp / 3.))
+            .max(0.)
+            .sqrt()
     }
 
     fn peak(self, decay: f64, omega: f64, h: f64) -> f64 {
@@ -333,14 +350,18 @@ impl Model {
     }
 
     fn knot(&self, c: &TransientCircuit, m: &ChokeMode) -> Knot {
-        let points = &c.accepted.operating_point.branches;
+        self.knot_at(&c.accepted.operating_point, m, c.accepted.time_seconds)
+    }
+
+    fn knot_at(&self, point: &dc::DcOperatingPoint, m: &ChokeMode, seconds: f64) -> Knot {
+        let points = &point.branches;
         let i = self.si * points[m.inductor].current;
         let vi = self.si * points[m.inductor].voltage;
         let vc = self.sv * points[m.capacitor].voltage;
         let cap_amps = self.sv * points[m.capacitor].current;
         let lead_amps = i + vi / self.rp;
         Knot {
-            seconds: c.accepted.time_seconds,
+            seconds,
             lead_ohms: self.rs,
             parallel_ohms: self.rp,
             i,
@@ -350,6 +371,11 @@ impl Model {
             port_volts: vi + self.rs * lead_amps + vc,
             port_amps: cap_amps - lead_amps,
         }
+    }
+
+    fn drive(&self, first: Knot, last: Knot, h: f64) -> (f64, f64) {
+        let di = -(last.port_amps - first.port_amps) / h;
+        (di, (last.port_volts - first.port_volts) / h - self.rs * di)
     }
 
     /// With a linear drive, equilibrium moves at a constant rate. Subtract its
@@ -369,6 +395,203 @@ impl Model {
             signal(k.vi, self.l * (a * di + b * dv), k.vi - self.l * i_slope),
         ]
     }
+}
+
+/// Propagate the two storage coordinates with a ramp at each exterior port.
+/// Only the exterior inputs come from the next stage. In particular, the
+/// second segment starts from the independently propagated midpoint.
+impl Model {
+    fn advance(&self, first: Knot, input: Knot, h: f64) -> (Knot, f64) {
+        let (di, dv) = self.drive(first, input, h);
+        let [current, capacitor, inductor] = self.signals(first, di, dv);
+        let i = current.at(self.decay, self.omega, h) + di * h;
+        let vc = capacitor.at(self.decay, self.omega, h) + dv * h;
+        let vi = inductor.at(self.decay, self.omega, h);
+        let cap_amps = input.port_amps + i + vi / self.rp;
+        let rms = current.rms(self.decay, self.omega, h, di);
+        (
+            Knot {
+                i,
+                vc,
+                vi,
+                cap_amps,
+                ..input
+            },
+            h * rms * rms,
+        )
+    }
+}
+
+/// Fit the Lobatto storage rows to the free damped mode. The correction
+/// vanishes for a ramp. The coupled system still solves the port voltages
+/// and injection currents, which are checked with two independent ramps.
+pub(super) struct FittedStep {
+    pub rows: Vec<[[f64; 2]; 2]>,
+    pub inductor: usize,
+    pub capacitor: usize,
+}
+
+impl FittedStep {
+    pub(super) fn new(c: &TransientCircuit, h: f64, accuracy: super::Accuracy) -> Option<Self> {
+        if !crate::solver::experiment::options().predictors
+            || !accuracy.gameplay()
+            || super::radau::reference_replay()
+            || cfg!(feature = "window-observations")
+        {
+            return None;
+        }
+        let [m] = c.layout.chokes.modes.as_slice() else {
+            return None;
+        };
+        let credit = c
+            .accepted
+            .integration_budget
+            .credits()
+            .get(m.inductor)?
+            .choke(c.choke_terminal(m));
+        if !credit.fit_allowed {
+            return None;
+        }
+        let model = Model::new(c, m)?;
+        if !(0.04..=0.75).contains(&(h * model.omega))
+            || [m.lead, m.parallel].iter().any(|&i| {
+                matches!(c.branches[i].element,
+                Element::ThermalResistor(r) if r.coefficient_per_kelvin != 0.)
+            })
+        {
+            return None;
+        }
+        let left = model.knot(c, m);
+        let points = [0.5 * h, h].map(|dt| model.advance(left, left, dt).0);
+        let mut rows = vec![[[0.; 2]; 2]; c.branches.len()];
+        for (s, [a, b]) in Collocation::Lobatto.weights().into_iter().enumerate() {
+            let initial = [0.5, -1.][s];
+            let defect = |start: f64, mid: f64, end: f64, rate: f64, old_rate: f64| {
+                (a * (mid - start) + b * (end - start)) / h - rate - initial * old_rate
+            };
+            rows[m.inductor][s][0] = model.si
+                * model.l
+                * defect(
+                    left.i,
+                    points[0].i,
+                    points[1].i,
+                    points[s].vi / model.l,
+                    left.vi / model.l,
+                );
+            rows[m.capacitor][s][0] = model.sv
+                * model.f
+                * defect(
+                    left.vc,
+                    points[0].vc,
+                    points[1].vc,
+                    points[s].cap_amps / model.f,
+                    left.cap_amps / model.f,
+                );
+        }
+        Some(Self {
+            rows,
+            inductor: m.inductor,
+            capacitor: m.capacitor,
+        })
+    }
+
+    pub(super) fn work(
+        &self,
+        mid: &dc::DcOperatingPoint,
+        end: &dc::DcOperatingPoint,
+        h: f64,
+    ) -> f64 {
+        let power = |point: &dc::DcOperatingPoint, s: usize| {
+            point.branches[self.inductor].current * self.rows[self.inductor][s][0]
+                + point.branches[self.capacitor].voltage * self.rows[self.capacitor][s][0]
+        };
+        h * (4. * power(mid, 0) + power(end, 1)) / 6.
+    }
+}
+
+pub(super) struct Propagation {
+    pub voltage_error: f64,
+    #[cfg(not(feature = "window-observations"))]
+    pub amp_seconds: f64,
+    pub inductor: usize,
+    pub capacitor: usize,
+    pub flux: f64,
+    pub charge: f64,
+    #[cfg(not(feature = "window-observations"))]
+    pub square_amps_seconds: f64,
+}
+
+pub(super) fn propagate(
+    c: &TransientCircuit,
+    mode: &ChokeMode,
+    mid: &dc::DcOperatingPoint,
+    end: &dc::DcOperatingPoint,
+    h: f64,
+) -> Option<Propagation> {
+    let model = Model::new(c, mode)?;
+    if !(0.01..=1.5).contains(&(model.omega * h))
+        || [mode.parallel, mode.lead].iter().any(|&i| {
+            matches!(c.branches[i].element, Element::ThermalResistor(m) if m.coefficient_per_kelvin != 0.)
+        }) {
+        return None;
+    }
+    let left = model.knot(c, mode);
+    let middle = model.knot_at(mid, mode, left.seconds + 0.5 * h);
+    let right = model.knot_at(end, mode, left.seconds + h);
+    let (coarse, _) = model.advance(left, right, h);
+    let (first, a) = model.advance(left, middle, 0.5 * h);
+    let (fine, b) = model.advance(first, right, 0.5 * h);
+    let square = a + b;
+    // Reject the reduction on curved drives, unmodelled coupling or
+    // inconsistent port recovery. The ordinary storage checks then apply.
+    let agrees = |x: Knot, y: Knot| {
+        (x.i - y.i).abs() <= 1e-7 + 0.001 * y.i.abs()
+            && (x.vc - y.vc).abs() <= 0.001 + 0.001 * y.vc.abs()
+            && (x.vi - y.vi).abs() <= 0.001 + 0.001 * y.vi.abs()
+            && (x.cap_amps - y.cap_amps).abs() <= 1e-7 + 0.001 * y.cap_amps.abs()
+    };
+    let rms = (square / h).sqrt();
+    let sampled = Collocation::Lobatto
+        .mean(left.i.powi(2), middle.i.powi(2), right.i.powi(2))
+        .sqrt();
+    let dt = 0.5 * h;
+    let (cos, sin) = harmonic_mean(model.decay, model.omega, dt);
+    let mean_current = |start, stop| {
+        let (di, dv) = model.drive(start, stop, dt);
+        let current = model.signals(start, di, dv)[0];
+        current.initial + (cos - 1.) * current.cosine + sin * current.sine + 0.5 * di * dt
+    };
+    let mean = 0.5 * (mean_current(left, middle) + mean_current(first, right));
+    let (lo, hi) = super::game::dense_bounds_with(Collocation::Lobatto, left.i, middle.i, right.i);
+    if !mean.is_finite() || rms + 1e-12 < mean.abs() || rms > lo.abs().max(hi.abs()) + 1e-10 {
+        return None;
+    }
+    let stored = 0.5 * (model.l * right.i.powi(2) + model.f * right.vc.powi(2));
+    let defect = 0.5
+        * (model.l * (fine.i - right.i) * (fine.i + right.i)
+            + model.f * (fine.vc - right.vc) * (fine.vc + right.vc));
+    if !agrees(coarse, fine)
+        || !agrees(first, middle)
+        || !agrees(fine, right)
+        || !(defect.abs() <= 1e-10 + 0.001 * stored)
+        || !(rms.is_finite() && (rms - sampled).abs() <= 1e-7 + 0.001 * sampled)
+    {
+        return None;
+    }
+    Some(Propagation {
+        #[cfg(not(feature = "window-observations"))]
+        // Return the signed moment in the original branch orientation.
+        amp_seconds: model.si * h * mean,
+        voltage_error: (coarse.vi - fine.vi).abs()
+            + (fine.vi - right.vi).abs()
+            + (model.l / model.f).sqrt() * ((coarse.i - fine.i).abs() + (fine.i - right.i).abs()),
+        inductor: mode.inductor,
+        capacitor: mode.capacitor,
+        flux: model.si * model.l * fine.i,
+        charge: model.sv * model.f * fine.vc,
+        #[cfg(not(feature = "window-observations"))]
+        square_amps_seconds: square.max(h * mean * mean),
+    })
 }
 
 /// Hold out all interior port inputs for an entire observed oscillation.
@@ -408,8 +631,7 @@ pub(crate) fn accepted(c: &TransientCircuit) {
             if h < period {
                 return;
             }
-            let i_slope = -(k.port_amps - first.port_amps) / h;
-            let vc_slope = (k.port_volts - first.port_volts) / h - model.rs * i_slope;
+            let (i_slope, vc_slope) = model.drive(first, k, h);
             let [i, vc, vi] = model.signals(first, i_slope, vc_slope);
             let mut score = 0.0_f64;
             let mut voltage_error = 0.0_f64;
@@ -502,23 +724,25 @@ pub(super) fn observe(
         let over = |amplitude| {
             let previous = c.accepted.integration_budget.credits().get(m.inductor);
             let terminal = c.choke_terminal(m);
-            let mut predicted = previous.map(|p| p.choke[terminal]).unwrap_or_default();
-            c.choke_propagation_error(rule, h, theta, amplitude, &mut predicted, adaptive)
+            let mut predicted = previous.map(|p| p.choke(terminal)).unwrap_or_default();
+            c.choke_propagation_error(rule, h, theta, amplitude, &mut predicted, adaptive, None)
                 .is_some_and(|(error, allowance)| error > allowance)
         };
         stats.propagation_over_budget += u64::from(over(swing));
         if let Some(previous) = c.accepted.integration_budget.credits().get(m.inductor) {
             stats.predicted_over_budget +=
-                u64::from(over(previous.choke[c.choke_terminal(m)].swing_volts));
+                u64::from(over(previous.choke(c.choke_terminal(m)).swing_volts));
         }
         if !(omega.is_finite() && omega > 0.0) {
             return;
         }
-        let [current, voltage, inductor_voltage] = model.signals(knot, 0.0, 0.0);
+        let right = model.knot_at(end, m, knot.seconds + h);
+        let (di, dv) = model.drive(knot, right, h);
+        let [current, voltage, inductor_voltage] = model.signals(knot, di, dv);
         let ir = si * end.branches[m.inductor].current;
         let vr = sv * end.branches[m.capacitor].voltage;
-        let predicted_i = current.at(decay, omega, h);
-        let predicted_v = voltage.at(decay, omega, h);
+        let predicted_i = current.at(decay, omega, h) + di * h;
+        let predicted_v = voltage.at(decay, omega, h) + dv * h;
         let endpoint_v =
             inductor_voltage.at(decay, omega, h) - si * end.branches[m.inductor].voltage;
         let reference_rms = rule
@@ -531,7 +755,7 @@ pub(super) fn observe(
             si * end.branches[m.inductor].voltage,
         );
         let predicted_peak = inductor_voltage.peak(decay, omega, h);
-        let rms_error = current.rms(decay, omega, h) - reference_rms;
+        let rms_error = current.rms(decay, omega, h, di) - reference_rms;
         let energy_error = 0.5
             * (l * (predicted_i - ir) * (predicted_i + ir)
                 + f * (predicted_v - vr) * (predicted_v + vr));

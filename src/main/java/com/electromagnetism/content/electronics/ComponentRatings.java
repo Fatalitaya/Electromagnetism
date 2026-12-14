@@ -9,6 +9,8 @@ public final class ComponentRatings {
     public static final Rectifier DIODE = new Rectifier(100, 5);
     public static final Rectifier HIGH_VOLTAGE_RECTIFIER = new Rectifier(4000, 10);
 
+    public static final double DETECTOR_AMPERES = 0.020;
+
     public static final double ZENER_VOLTS = 56;
     public static final double ZENER_TEST_AMPERES = 0.020;
     public static final double ZENER_DYNAMIC_OHMS = 2;

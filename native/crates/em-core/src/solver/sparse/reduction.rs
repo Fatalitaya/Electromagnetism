@@ -23,6 +23,14 @@ struct Pivot {
     tail_end: usize,
 }
 
+/// Owned by the suspended stage future, never by shared factors.
+#[derive(Default)]
+pub(crate) struct RecoveryWorkspace {
+    pub(crate) solution: Vec<f64>,
+    defect: Vec<f64>,
+    condensed: Vec<f64>,
+}
+
 pub(crate) struct Reduced {
     matrix: Matrix,
     kept: Vec<usize>,
@@ -261,8 +269,16 @@ impl Reduced {
         rhs: &[f64],
         cache: Option<&FactorCache>,
     ) -> Result<Option<Vec<f64>>, SolveError> {
-        self.solve_with(&self.matrix, original, rhs, cache, FactorUse::Current, None)
-            .await
+        self.solve_with(
+            &self.matrix,
+            original,
+            rhs,
+            cache,
+            FactorUse::Current,
+            &mut RecoveryWorkspace::default(),
+            None,
+        )
+        .await
     }
 
     // Unstable recovery often persists across adjacent solves at the same
@@ -285,6 +301,7 @@ impl Reduced {
         rhs: &[f64],
         floors: Option<&[f64]>,
         predicting: bool,
+        buffers: &mut RecoveryWorkspace,
     ) -> Result<Option<Vec<f64>>, SolveError> {
         crate::solver::progress::matrix_size(fixed.rows.len(), jacobian.entries);
         let mut boundary = BOUNDARY.take();
@@ -316,7 +333,15 @@ impl Reduced {
                         FactorUse::Previous
                     };
                     if let Some(x) = self
-                        .solve_with(&matrix, jacobian, rhs, Some(&factors), mode, floors)
+                        .solve_with(
+                            &matrix,
+                            jacobian,
+                            rhs,
+                            Some(&factors),
+                            mode,
+                            buffers,
+                            floors,
+                        )
                         .await?
                     {
                         BOUNDARY.set(boundary);
@@ -362,6 +387,7 @@ impl Reduced {
                 rhs,
                 Some(&factors),
                 FactorUse::Current,
+                buffers,
                 floors,
             )
             .await?;
@@ -379,6 +405,7 @@ impl Reduced {
         rhs: &[f64],
         cache: Option<&FactorCache>,
         mode: FactorUse,
+        buffers: &mut RecoveryWorkspace,
         floors: Option<&[f64]>,
     ) -> Result<Option<Vec<f64>>, SolveError> {
         if rhs.len() != original.rows.len() {
@@ -393,8 +420,14 @@ impl Reduced {
                 crate::solver::progress::factor_update(outcome);
             }
         };
-        let b = self.rhs_rows.iter().map(|&row| rhs[row]).collect();
-        let Some(mut x) = self.substitute(matrix, b, cache, false).await? else {
+        let RecoveryWorkspace {
+            solution: x,
+            condensed,
+            defect,
+        } = buffers;
+        x.clear();
+        x.extend(self.rhs_rows.iter().map(|&row| rhs[row]));
+        if !self.substitute(matrix, x, condensed, cache, false).await? {
             record(FactorUpdate::RejectedSubstitution);
             return Ok(None);
         };
@@ -403,11 +436,11 @@ impl Reduced {
         // Jacobian using the existing factors, checking every original row again.
         for attempt in 0..=2 {
             let Some((row, error)) =
-                Self::first_backward_error(original, rhs, &x, floors, mode == FactorUse::Predictor)
+                Self::first_backward_error(original, rhs, x, floors, mode == FactorUse::Predictor)
                     .await
             else {
                 record(FactorUpdate::Accepted);
-                return Ok(Some(x));
+                return Ok(Some(std::mem::take(x)));
             };
             if attempt == 2
                 || !error.is_finite()
@@ -427,7 +460,10 @@ impl Reduced {
             // correct their defect through the cached boundary factors. A
             // failed interior check or a second refinement uses all rows.
             let boundary_only = preconditioned && attempt == 0 && self.inverse[row] != usize::MAX;
-            let mut defect = vec![0.0; rhs.len()];
+            defect.resize(rhs.len(), 0.0);
+            if boundary_only {
+                defect.fill(0.0);
+            }
             let count = if boundary_only {
                 self.kept.len()
             } else {
@@ -443,15 +479,15 @@ impl Reduced {
                     index
                 };
                 defect[self.rhs_rows[row]] =
-                    compensated_residual(rhs[row], &original.rows[row].0, &x);
+                    compensated_residual(rhs[row], &original.rows[row].0, x);
             }
             let finite = defect.iter().all(|r| r.is_finite());
             if finite
-                && let Some(correction) = self
-                    .substitute(matrix, defect, cache, boundary_only)
+                && self
+                    .substitute(matrix, defect, condensed, cache, boundary_only)
                     .await?
             {
-                for (value, change) in x.iter_mut().zip(correction) {
+                for (value, change) in x.iter_mut().zip(defect.iter()) {
                     *value += change;
                 }
             } else {
@@ -475,10 +511,11 @@ impl Reduced {
     async fn substitute(
         &self,
         matrix: &Matrix,
-        mut b: Vec<f64>,
+        b: &mut [f64],
+        condensed_rhs: &mut Vec<f64>,
         cache: Option<&FactorCache>,
         boundary_only: bool,
-    ) -> Result<Option<Vec<f64>>, SolveError> {
+    ) -> Result<bool, SolveError> {
         // Eliminated rows have a zero RHS for a boundary correction.
         if !boundary_only {
             for chunk in self.updates.chunks(128) {
@@ -489,11 +526,12 @@ impl Reduced {
             }
         }
         crate::solver::progress::reduced_dimension(self.kept.len());
-        let condensed_rhs: Vec<_> = self.kept.iter().map(|&i| b[i]).collect();
+        condensed_rhs.clear();
+        condensed_rhs.extend(self.kept.iter().map(|&i| b[i]));
         crate::solver::progress::linear_solve();
         let solved = match matrix
             .solve_blocks(
-                &condensed_rhs,
+                condensed_rhs,
                 MAX_ENTRIES,
                 self.work,
                 &self.blocks,
@@ -503,9 +541,9 @@ impl Reduced {
             .await
         {
             Ok(values) => values,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(false),
         };
-        let mut x = b;
+        let x = b;
         for (&i, value) in self.kept.iter().zip(solved) {
             x[i] = value;
         }
@@ -526,7 +564,7 @@ impl Reduced {
                     let product: f64 = tail.iter().map(|&(j, v)| v * x[j]).sum();
                     let difference = rhs - product;
                     if difference.abs() < 0.5 * rhs.abs() {
-                        compensated_residual(rhs, tail, &x)
+                        compensated_residual(rhs, tail, x)
                     } else {
                         difference
                     }
@@ -534,7 +572,7 @@ impl Reduced {
             };
             x[pivot.column] = numerator / pivot.diagonal;
         }
-        Ok(Some(x))
+        Ok(true)
     }
 
     async fn first_backward_error(
@@ -547,11 +585,17 @@ impl Reduced {
         let _timer = crate::solver::replay_profile::Timer::start(
             crate::solver::replay_profile::Section::BackwardError,
         );
-        for (row, &value) in rhs.iter().enumerate() {
-            if row % 32 == 0 || original.rows[row].0.len() > 128 {
+        for (row, (&value, equation)) in rhs.iter().zip(&original.rows).enumerate() {
+            if row % 32 == 0 || equation.0.len() > 128 {
                 checkpoint().await;
             }
-            let (product, magnitude) = original.product_and_magnitude(row, x);
+            let mut product = 0.;
+            let mut magnitude = 0.;
+            for &(column, coefficient) in &equation.0 {
+                let term = coefficient * x[column];
+                product += term;
+                magnitude += term.abs();
+            }
             let residual = (product - value).abs();
             let scale = (value.abs() + magnitude).max(f64::MIN_POSITIVE);
             if !scale.is_finite() || !residual.is_finite() {

@@ -270,7 +270,7 @@ pub(super) async fn stage_point(
     x: &[f64],
     index_ports: bool,
 ) -> Result<DcOperatingPoint, Diagnostic> {
-    stage_readings(branches, time, layout, x, index_ports, false).await
+    stage_readings(branches, time, layout, x, index_ports, false, Vec::new()).await
 }
 
 /// After collocation heat recovery the junction currents and fixed-wire
@@ -282,6 +282,7 @@ pub(super) async fn stage_readings(
     x: &[f64],
     index_ports: bool,
     recovered_heat: bool,
+    mut results: Vec<BranchOperatingPoint>,
 ) -> Result<DcOperatingPoint, Diagnostic> {
     if !time.is_finite() || time < 0.0 {
         return Err(rejected("Invalid physical time"));
@@ -291,7 +292,8 @@ pub(super) async fn stage_readings(
     } else {
         HashMap::new()
     };
-    let mut results = Vec::with_capacity(branches.len());
+    results.clear();
+    results.reserve(branches.len());
     let mut power_balance_watts = 0.0;
     for (i, branch) in branches.iter().enumerate() {
         if i % 16 == 0 {

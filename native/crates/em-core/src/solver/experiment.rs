@@ -10,6 +10,9 @@ pub(crate) struct Options {
     pub slots: bool,
     pub mixed: bool,
     pub magnetic: bool,
+    pub game_windows: bool,
+    pub predictors: bool,
+    pub wired_envelope: bool,
     pub diagnostics: bool,
 }
 
@@ -48,7 +51,18 @@ pub fn configure(group: &str, diagnostics: bool) {
             config.mixed = group == "J";
         }
         "L" => config.magnetic = true,
-        _ => panic!("expected solver experiment A through L"),
+        "M" => config.game_windows = true,
+        "N" => config.predictors = true,
+        "O" => {
+            config.game_windows = true;
+            config.predictors = true;
+            config.magnetic = true;
+        }
+        "P" => {
+            config.wired_envelope = true;
+            config.predictors = true;
+        }
+        _ => panic!("expected solver experiment A through P"),
     }
     assert!(OPTIONS.set(config).is_ok(), "configure before replay");
 }
@@ -70,7 +84,32 @@ pub(crate) fn count(counter: &AtomicU64) {
     }
 }
 
+pub(crate) static RF_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RF_RETRIES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRIVEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DRIVE_RETRY: AtomicU64 = AtomicU64::new(0);
+pub(crate) static ACTIVE_PORTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PORT_RETRY: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FULL_RETRY: AtomicU64 = AtomicU64::new(0);
+
 pub fn report() {
+    eprintln!(
+        "active_port_hits={} port_retries={} full_retries={}",
+        ACTIVE_PORTS.load(Relaxed),
+        PORT_RETRY.load(Relaxed),
+        FULL_RETRY.load(Relaxed)
+    );
+    eprintln!(
+        "driven_choke_hits={} driven_choke_retries={}",
+        DRIVEN.load(Relaxed),
+        DRIVE_RETRY.load(Relaxed)
+    );
+    eprintln!(
+        "envelope_reconstructed={} envelope_validation_retries={}",
+        RF_HITS.load(Relaxed),
+        RF_RETRIES.load(Relaxed)
+    );
+    super::transient::envelope::report();
     eprintln!(
         "workspace_hits={} slot_assemblies={} early_direct={} relaxed={} guarded={} mixed_ok={} mixed_condition={} mixed_stalled={} corrections={} mixed_factor_ns={}",
         REUSED.load(Relaxed),

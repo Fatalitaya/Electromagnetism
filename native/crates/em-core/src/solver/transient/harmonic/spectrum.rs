@@ -9,14 +9,13 @@ pub(super) struct Spectrum {
 }
 
 impl Spectrum {
-    pub(super) fn fundamental(&self) -> &Arc<Response> {
+    pub(super) fn first_response(&self) -> &Arc<Response> {
         &self.tones[0].1
     }
 
     pub(super) async fn compile(c: &TransientCircuit) -> Result<Self, &'static str> {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("EM_LINEAR_HARMONICS").as_deref() == Ok("1")) {
-            return Err("multiple-clocks");
+        if radau::reference_replay() {
+            return Err("reference-transient");
         }
         if c.layout.size > 128
             || !c.branches.iter().all(|b| {
@@ -39,15 +38,20 @@ impl Spectrum {
             .collect();
         sources.sort_by(|a, b| a.0.total_cmp(&b.0));
         sources.dedup_by(|a, b| a.0 == b.0);
-        let base_hz = sources[0].0;
-        if base_hz <= 0.0
-            || sources.iter().any(|(hz, _)| {
-                let ratio = (hz / base_hz).round();
-                !(1.0..=8.0).contains(&ratio) || base_hz * ratio != *hz
+        // The lowest supplied frequency need not be the fundamental
+        // (e.g. 50 and 60 Hz). Require exact commensurability so that phase
+        // cannot drift across cached windows. Bound the cost of root finding.
+        let lowest = sources.first().ok_or("missing-clock")?.0;
+        let base_hz = (1..=8)
+            .map(|divisor| lowest / f64::from(divisor))
+            .find(|&base| {
+                base >= 1.0
+                    && sources.iter().all(|(hz, _)| {
+                        let order = (hz / base).round();
+                        (1.0..=8.0).contains(&order) && base * order == *hz
+                    })
             })
-        {
-            return Err("unrelated-clocks");
-        }
+            .ok_or("unrelated-clocks")?;
         let mut tones = Vec::new();
         for (hz, index) in sources {
             let response = Response::compile(c, index, hz, true, true)
@@ -95,7 +99,7 @@ impl Spectrum {
         if !self.eligible(c) {
             return Ok(None);
         }
-        let omega = self.fundamental().omega;
+        let omega = self.first_response().omega / self.tones[0].0 as f64;
         let old = &c.accepted;
         let dt = end - old.time_seconds;
         let span = dt * omega;

@@ -71,8 +71,7 @@ public final class NativeRadioLinks {
             c.capacitor("rf/tuning", 6, 7, tuningFarads);
             c.resistor("rf/bias", 6, 7, 1e9);
             c.resistor("rf/load", 7, 5, 330);
-            c.add("detector", 7, 8, "diode", Map.of("saturationAmperes", 1e-8,
-                    "thermalVolts", 0.026, "junctionFarads", 1e-11));
+            c.add("detector", 7, 8, "diode", SemiconductorParameters.detector());
             c.resistor("detector/load", 8, 5, 10000);
             c.capacitor("detector/hold", 8, 5, 3.3e-8);
             c.capacitor("audio/dc-block", 8, 9, 1e-6);

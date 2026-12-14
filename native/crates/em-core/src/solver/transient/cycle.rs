@@ -60,9 +60,12 @@ impl Moments {
         // Record which parts of the original junction law the accepted trajectory
         // visits. Nearly equal averages can hide a different commutation pattern.
         let region = match element {
-            Element::Rectifier(m) if voltage <= -(m.knee_volts + 0.04) => 4,
-            Element::Rectifier(_) | Element::Diode { .. } if voltage > 0.0 => 2,
-            Element::Rectifier(_) | Element::Diode { .. } => 1,
+            Element::Rectifier(m) => m.region(voltage),
+            Element::Insulation(m) if voltage < -m.withstand_volts => 1,
+            Element::Insulation(m) if voltage > m.withstand_volts => 4,
+            Element::Insulation(_) => 2,
+            Element::Diode { .. } if voltage > 0.0 => 2,
+            Element::Diode { .. } => 1,
             _ => return,
         };
         if self.last_region != 0 && self.last_region != region {
@@ -254,12 +257,15 @@ impl TransientCircuit {
                     }
                     Element::AcShaft { .. } | Element::SineVoltageSource { .. } => {
                         let hz = b.element.source_clock().unwrap().0.abs();
-                        if hz == 0.0 || clock.is_some_and(|c| c != (b.clock_id(), hz)) {
+                        // Independent sine generators retain their own phase clocks.
+                        // Equal frequency makes every phase offset periodic on this grid.
+                        if hz == 0.0 || clock.is_some_and(|c| c != hz) {
                             return;
                         }
-                        clock = Some((b.clock_id(), hz));
+                        clock = Some(hz);
                     }
                     Element::Resistor { .. }
+                    | Element::Insulation(_)
                     | Element::ThermalResistor(_)
                     | Element::Windings(_)
                     | Element::Capacitor { .. }
@@ -268,7 +274,7 @@ impl TransientCircuit {
                     _ => return,
                 }
             }
-            let Some((_, hz)) = clock else { return };
+            let Some(hz) = clock else { return };
             if !junction || self.layout.size > 512 {
                 return;
             }
@@ -414,7 +420,7 @@ impl TransientCircuit {
         } else {
             0
         };
-        // For fixed resistances and a single sine clock, the only electrical
+        // For fixed resistances and a single sine frequency, the only electrical
         // memory in this topology is capacitor charge. If a whole period
         // returns to the same electrical state within the absolute Newton
         // floors, its trajectory can be checked against the next prefix.

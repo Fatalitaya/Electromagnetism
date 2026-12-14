@@ -151,6 +151,16 @@ def check_winding_window(readings, before, models, fail):
                 fail(phase+" winding "+quantity+" disagrees with window integral")
 
 
+def valid_junction_heat(event):
+    # A surge may destroy a cold junction. Check actual stored heat for both paths.
+    rating = event.get("ratedWatts")
+    heat = event["storedJoules"]
+    rise = event["temperatureKelvin"] - 293.15
+    return (rating is not None and math.isfinite(rating) and rating > 0
+            and math.isfinite(heat) and heat >= 0 and rise >= 0
+            and math.isclose(heat, rating * rise / 100.0, rel_tol=1e-6, abs_tol=1e-9))
+
+
 def observe_window(run, fault, active, switch, ticks, min_tps, max_ms, name, dc, baseline=None, before=None, delivered=None):
     first = switch["tick"]
     last = None
@@ -233,12 +243,8 @@ def observe_window(run, fault, active, switch, ticks, min_tps, max_ms, name, dc,
                     and math.isfinite(event["temperatureKelvin"]) and event["temperatureKelvin"] > 0):
                 electrical("invalid protection energy or temperature "+str(event))
             rating = event.get("ratedWatts")
-            if rating is not None:
-                # The junction reaches its rating at a 100 K rise with a one-second time constant.
-                expected_joules = rating * (event["temperatureKelvin"] - 293.15) / 100.0
-                if event["temperatureKelvin"] < 393.15 - 1e-6 or not math.isclose(
-                        expected_joules, event["storedJoules"], rel_tol=1e-6, abs_tol=1e-9):
-                    electrical("rectifier damage disagrees with thermal threshold or stored heat " + str(event))
+            if rating is not None and not valid_junction_heat(event):
+                electrical("rectifier damage disagrees with stored heat " + str(event))
             events.append(event)
         owners = set(s["branchDomains"].values())
         domains = [d for d in s["domains"] if d["session"] in owners]
