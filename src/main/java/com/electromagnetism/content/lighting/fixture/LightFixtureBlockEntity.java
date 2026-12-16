@@ -1,5 +1,6 @@
 package com.electromagnetism.content.lighting.fixture;
 
+import com.electromagnetism.content.lighting.bulb.GrowthLampItem;
 import com.electromagnetism.content.lighting.bulb.ILightBulb;
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import com.simibubi.create.content.schematics.requirement.ItemRequirement;
@@ -206,8 +207,17 @@ public class LightFixtureBlockEntity extends SmartBlockEntity {
             level.addParticle(ParticleTypes.FLASH, center.x, center.y, center.z, 0, 0, 0);
             playEffect = false;
         }
-        if (level instanceof ServerLevel && getDevice() instanceof LightFixtureDevice device)
-            device.be = this;
+        if (!(level instanceof ServerLevel server))
+            return;
+        var device = getDevice();
+        if (device == null)
+            return;
+        device.be = this;
+        if (!device.nativeAvailable() || device.isBurned() || !(device.getBulbItem() instanceof GrowthLampItem lamp))
+            return;
+        BlockState state = getBlockState();
+        if (state.getValue(LightFixtureBlock.POWER) > 0)
+            lamp.tickCrops(server, worldPosition, state.getValue(LightFixtureBlock.FACING));
     }
 
     @Override

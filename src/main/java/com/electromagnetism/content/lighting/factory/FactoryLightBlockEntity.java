@@ -2,6 +2,7 @@ package com.electromagnetism.content.lighting.factory;
 
 import com.electromagnetism.registry.ModBlocks;
 import com.electromagnetism.config.ModConfigs;
+import com.electromagnetism.content.lighting.bulb.GrowthLampItem;
 import com.electromagnetism.content.lighting.bulb.ILightBulb;
 import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import com.simibubi.create.content.schematics.requirement.ItemRequirement;
@@ -205,8 +206,16 @@ public class FactoryLightBlockEntity extends SmartBlockEntity {
             level.addParticle(ParticleTypes.FLASH, center.x, center.y, center.z, 0, 0, 0);
             playEffect = false;
         }
-        if (level instanceof ServerLevel && getDevice() instanceof FactoryLightDevice device)
-            device.be = this;
+        if (!(level instanceof ServerLevel server))
+            return;
+        var device = getDevice();
+        if (device == null)
+            return;
+        device.be = this;
+        if (!device.nativeAvailable() || device.isBurned() || !(device.getBulbItem() instanceof GrowthLampItem lamp))
+            return;
+        if (getPowerLevel() > 0)
+            lamp.tickCrops(server, device.projectionTarget(), null);
     }
 
     @Override

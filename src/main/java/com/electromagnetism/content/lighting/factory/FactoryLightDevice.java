@@ -121,7 +121,7 @@ public class FactoryLightDevice extends NativeElectricalDevice implements com.el
         return true;
     }
 
-    private BlockPos projectionTarget() {
+    BlockPos projectionTarget() {
         int range = ModConfigs.server().factoryLightProjectionRange.get();
         BlockPos last = pos;
         for (int i = 1; i < range; i++) {
