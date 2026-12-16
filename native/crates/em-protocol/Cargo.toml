@@ -1,7 +1,6 @@
 [package]
 name = "em-protocol"
 description = "Transaction contracts and wire encoding for the Electromagnetism native simulation"
-version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
