@@ -267,7 +267,7 @@ final class NativeWorldCapture {
         restoreUnloadedEndpoints(ports,identities,descriptors);
         var conductors=conductorIndex.capture(infrastructure,ports,identities,descriptors,branches,wiresByBranch,stableTaps,ownedBlockers);
         if(profile)event.wires=System.nanoTime()-phase;
-        trains.capture(infrastructure,conductors,ports,descriptors,branches,identities,worldDevices.railDevices(),waveforms);
+        trains.capture(infrastructure,conductors,ports,descriptors,branches,identities,worldDevices.railDevices(),waveforms,ownedBlockers);
         catenaryBranches=conductors.catenary();
         for(var contact:worldDevices.collectors()) {
             if(!(contact instanceof CeeDeviceIdentity identity))continue;

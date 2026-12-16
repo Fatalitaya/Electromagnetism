@@ -13,9 +13,6 @@ pub struct Rectifier {
 }
 
 impl Rectifier {
-    pub(crate) const FORWARD_THERMAL_VOLTS: f64 = 0.05;
-    pub(crate) const FORWARD_SATURATION_AMPERES: f64 = 1e-9;
-
     const FORWARD_VOLTS: f64 = 0.7;
     const DETECTOR_POINTS: [(f64, f64); 4] = [
         (0.1, 6.389056099e-9),
@@ -51,8 +48,6 @@ impl Rectifier {
     pub(crate) fn leakage_only(self, highest_blocked_volts: f64) -> bool {
         !self.weak_signal() || highest_blocked_volts < 0.
     }
-
-    const BREAKDOWN_WIDTH_VOLTS: f64 = 0.04;
 
     pub(crate) const OFF_SIEMENS: f64 = 2e-8;
 
@@ -141,41 +136,6 @@ impl Rectifier {
         (start.1 + g * (u - start.0), g)
     }
 
-    // Only used to audit the algebraic constraint before migrating a save.
-    pub(crate) fn legacy_characteristic(self, u: f64) -> (f64, f64) {
-        let width = Self::BREAKDOWN_WIDTH_VOLTS;
-        let overdrive = -u - self.knee_volts;
-        let (excess, exp) = super::junction_exponent(u / Self::FORWARD_THERMAL_VOLTS);
-        // Skip breakdown only when both its gain and the zero-bias offset
-        // already round to zero in f64. The slope resistance is positive.
-        let cutoff = super::catalog::EXP_UNDERFLOW * width;
-        if overdrive <= cutoff && -self.knee_volts <= cutoff {
-            return (
-                Self::FORWARD_SATURATION_AMPERES * excess,
-                Self::FORWARD_SATURATION_AMPERES * exp / Self::FORWARD_THERMAL_VOLTS,
-            );
-        }
-        // Match current and differential conductance where breakdown meets the rated linear slope
-        // so small reverse currents remain resolvable with junction capacitance.
-        let (reverse_volts, reverse_gain) = if overdrive >= width {
-            (overdrive, 1.0)
-        } else {
-            let gain = (overdrive / width - 1.0).exp();
-            (width * gain, gain)
-        };
-        let zero_bias = super::catalog::coefficients!(
-            [self.knee_volts],
-            width * (-self.knee_volts / width - 1.0).exp(),
-            1,
-            f64
-        );
-        let amps = Self::FORWARD_SATURATION_AMPERES * excess
-            - (reverse_volts - zero_bias) / self.slope_ohms;
-        let slope = Self::FORWARD_SATURATION_AMPERES * exp / Self::FORWARD_THERMAL_VOLTS
-            + reverse_gain / self.slope_ohms;
-        (amps, slope)
-    }
-
     pub(crate) fn balance(self, x: &[f64]) -> Result<super::thermal::ThermalBalance, Diagnostic> {
         self.validate()?;
         if x.len() != 4 || x.iter().any(|value| !value.is_finite()) {
@@ -192,8 +152,7 @@ impl Rectifier {
     }
 }
 
-/// Bilateral dielectric clamp. Retain the original insulation heat capacity
-/// and cooling time across migration. Below withstand the gap is open.
+/// Bilateral dielectric clamp. Below withstand the gap is open.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Insulation {
     pub withstand_volts: f64,

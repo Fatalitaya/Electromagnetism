@@ -45,19 +45,6 @@ public final class SimulationProtocol {
         }
         public Branch {
             Objects.requireNonNull(id); Objects.requireNonNull(positive); Objects.requireNonNull(negative);
-            if (audioModel(model) && parameters.containsKey("startSeconds")) {
-                if (audio!=null) throw new IllegalArgumentException("Duplicate audio window");
-                var legacy = new HashMap<>(parameters);
-                double start = legacy.remove("startSeconds");
-                var samples = new double[800];
-                for (int j=0;j<samples.length;j++) {
-                    var sample=legacy.remove("sample"+j);
-                    if (sample==null) throw new IllegalArgumentException("Incomplete legacy audio window");
-                    samples[j]=sample;
-                }
-                audio = new IntervalValue(id,positive.device(),samples,start,null);
-                parameters = legacy;
-            }
             if (audioModel(model) != (audio != null) || audio != null && (!audio.branch().equals(id)
                     || !audio.owner().equals(positive.device()) || audio.samples == null))
                 throw new IllegalArgumentException("Audio window does not match branch");
@@ -99,7 +86,7 @@ public final class SimulationProtocol {
     public record BranchParameters(UUID id, String model, Map<String, Double> parameters, IntervalValue audio) {
         public BranchParameters(UUID id,String model,Map<String,Double> parameters) { this(id,model,parameters,null); }
         public BranchParameters {
-            if (audio!=null && (!audioModel(model) || !id.equals(audio.branch()) || audio.samples == null))
+            if (audioModel(model) != (audio != null) || audio != null && (!id.equals(audio.branch()) || audio.samples == null))
                 throw new IllegalArgumentException("Audio parameter target mismatch");
             Objects.requireNonNull(id); Objects.requireNonNull(model); parameters = Map.copyOf(parameters);
             parameters.values().forEach(SimulationProtocol::finite);
@@ -157,7 +144,7 @@ public final class SimulationProtocol {
      * Missing frequency or phase is empty. Phase is in radians at the window start. Peaks are
      * maxima of accepted integration samples.
      */
-    public enum EffectOutcome { DELIVERED, DEFERRED, RETIRED, LEGACY_SETTLED }
+    public enum EffectOutcome { DELIVERED, DEFERRED, RETIRED }
     public record EffectReceipt(UUID event, EffectOutcome outcome) {
         public EffectReceipt { Objects.requireNonNull(event); Objects.requireNonNull(outcome); }
     }
@@ -260,7 +247,7 @@ public final class SimulationProtocol {
         positive(start); positive(end);
         if (end < start) throw new IllegalArgumentException("Reversed time interval");
     }
-    private static void nonnegative(long value) { if (value < 0) throw new IllegalArgumentException("Negative identity/version"); }
+    private static void nonnegative(long value) { if (value < 0) throw new IllegalArgumentException("Negative identity or revision"); }
     private static void positive(double value) { finite(value); if (value < 0) throw new IllegalArgumentException("Negative magnitude/time"); }
     private static void finite(double value) { if (!Double.isFinite(value)) throw new IllegalArgumentException("Non-finite value"); }
     public enum ScalarInput {

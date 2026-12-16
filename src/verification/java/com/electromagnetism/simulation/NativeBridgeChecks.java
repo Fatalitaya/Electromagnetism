@@ -66,8 +66,6 @@ public final class NativeBridgeChecks {
     }
     public static void main(String[] args) throws Exception {
         NativeLinearBridge.load(Path.of(System.getProperty("electromagnetism.nativeLibrary")));
-        var info=response(bytes(header(0,0)),true);
-        require(info.getLong()==1 && !info.hasRemaining(),"native capability handshake");
         byte[] create=createRequest();
         for(int size=0;size<create.length;size++) response(Arrays.copyOf(create,size),false);
         byte[] bad=create.clone(); bad[4]=2; response(bad,false);

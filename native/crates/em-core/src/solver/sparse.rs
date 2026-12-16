@@ -835,6 +835,73 @@ impl Matrix {
         result
     }
 
+    async fn equilibrate(
+        &mut self,
+        b: &mut [f64],
+        record: &mut Option<Elimination>,
+    ) -> Result<ColumnRows, super::SolveError> {
+        let mut columns = ColumnRows::new(self.rows.len());
+        for (row, values) in self.rows.iter_mut().enumerate() {
+            if row % 16 == 0 || values.0.len() > 128 {
+                super::cooperative::checkpoint().await;
+            }
+            let scale = values.values().fold(0.0_f64, |s, v| s.max(v.abs()));
+            if scale == 0.0 {
+                return Err(rejected("Singular system: empty equation").into());
+            }
+            let scale = super::Divisor::new(scale);
+            for (col, value) in &mut values.0 {
+                *value = scale.divide(*value);
+                columns.insert(*col, row);
+            }
+            if let Some(record) = record {
+                record.scales.push(scale);
+            }
+            b[row] = scale.divide(b[row]);
+            if !b[row].is_finite() {
+                return Err(rejected("Non-finite equilibrated right-hand side").into());
+            }
+        }
+        Ok(columns)
+    }
+
+    fn pivot(
+        &mut self,
+        col: usize,
+        remaining: &[usize],
+        columns: &mut ColumnRows,
+        b: &mut [f64],
+        record: &mut Option<Elimination>,
+    ) -> Result<f64, super::SolveError> {
+        let (pivot, diagonal) = remaining
+            .iter()
+            .map(|&row| (row, self.rows[row][&col]))
+            .max_by(|(_, x), (_, y)| x.abs().total_cmp(&y.abs()))
+            .unwrap();
+        if diagonal.abs() <= 64.0 * f64::EPSILON {
+            return Err(rejected(
+                "Singular or ill-conditioned system: dependent branch constraints",
+            )
+            .into());
+        }
+        if col != pivot {
+            if let Some(record) = record {
+                record.operations.push(RowOperation::Swap(col, pivot));
+            }
+            // Subsequent pivots search only rows below col. Only the displaced
+            // equation at pivot needs its column index updated.
+            for &j in self.rows[pivot].keys() {
+                columns.remove(j, pivot);
+            }
+            for &j in self.rows[col].keys() {
+                columns.insert(j, pivot);
+            }
+            self.rows.swap(col, pivot);
+        }
+        b.swap(col, pivot);
+        Ok(diagonal)
+    }
+
     async fn eliminate(
         &self,
         rhs: &[f64],
@@ -898,28 +965,7 @@ impl Matrix {
             self.clone()
         };
         let mut b = rhs.to_vec();
-        let mut columns = ColumnRows::new(n);
-        for (row, values) in a.rows.iter_mut().enumerate() {
-            if row % 16 == 0 || values.0.len() > 128 {
-                super::cooperative::checkpoint().await;
-            }
-            let scale = values.values().fold(0.0_f64, |s, v| s.max(v.abs()));
-            if scale == 0.0 {
-                return Err(rejected("Singular system: empty equation").into());
-            }
-            let scale = super::Divisor::new(scale);
-            for (col, value) in &mut values.0 {
-                *value = scale.divide(*value);
-                columns.insert(*col, row);
-            }
-            if let Some(record) = &mut record {
-                record.scales.push(scale);
-            }
-            b[row] = scale.divide(b[row]);
-            if !b[row].is_finite() {
-                return Err(rejected("Non-finite equilibrated right-hand side").into());
-            }
-        }
+        let mut columns = a.equilibrate(&mut b, &mut record).await?;
         let mut remaining = Vec::new();
         let mut tail = Vec::new();
 
@@ -933,32 +979,7 @@ impl Matrix {
                     return Err(rejected("Singular system: empty pivot column").into());
                 }
                 spend(&mut work, remaining.len()).map_err(super::SolveError::Permanent)?;
-                let (pivot, diagonal) = remaining
-                    .iter()
-                    .map(|&row| (row, a.rows[row][&col]))
-                    .max_by(|(_, x), (_, y)| x.abs().total_cmp(&y.abs()))
-                    .unwrap();
-                if diagonal.abs() <= 64.0 * f64::EPSILON {
-                    return Err(rejected(
-                        "Singular or ill-conditioned system: dependent branch constraints",
-                    )
-                    .into());
-                }
-                if col != pivot {
-                    if let Some(record) = &mut record {
-                        record.operations.push(RowOperation::Swap(col, pivot));
-                    }
-                    // Subsequent pivots search only rows below col. Only the displaced
-                    // equation at pivot needs its column index updated.
-                    for &j in a.rows[pivot].keys() {
-                        columns.remove(j, pivot);
-                    }
-                    for &j in a.rows[col].keys() {
-                        columns.insert(j, pivot);
-                    }
-                    a.rows.swap(col, pivot);
-                }
-                b.swap(col, pivot);
+                let diagonal = a.pivot(col, &remaining, &mut columns, &mut b, &mut record)?;
                 tail.clear();
                 tail.extend(a.rows[col].range(col + 1..).map(|(&j, &v)| (j, v)));
                 // The swap may remove pivot from the rows below col, but cannot add a

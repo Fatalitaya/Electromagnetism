@@ -127,9 +127,6 @@ final class NativeWireCodec {
         private void require(int count) {
             if (count < 0 || count > input.remaining()) throw rejected("Truncated native response");
         }
-        boolean hasRemaining() {
-            return input.hasRemaining();
-        }
         int integer() { require(4); return input.getInt(); }
         long longInteger() { require(8); return input.getLong(); }
         double number() {
@@ -191,27 +188,17 @@ final class NativeWireCodec {
         r.finish();
     }
 
-    static boolean legacyMeter(UUID id) { return id.getMostSignificantBits() == 0x454d564d00008000L; }
-
     static Observations observations(Reader r) {
         return observations(r,accepted(r));
     }
     static Observations observations(Reader r,Accepted accepted) {
-        return observations(r,accepted,r.count(MAX_BRANCHES+32),true);
-    }
-    static Observations savedObservations(Reader r) {
-        var accepted=accepted(r);
-        int header=r.integer();
-        return observations(r,accepted,header<0 ? ~header : header,header<0);
-    }
-    private static Observations observations(Reader r,Accepted accepted,int count,boolean typed) {
-        if (count > MAX_BRANCHES+32) throw rejected("Too many observations");
+        int count = r.count(MAX_BRANCHES + 32);
         var readings = new ArrayList<Reading>(count);
         var branchIds = new HashSet<UUID>();
         var meterIds = new HashSet<UUID>();
         for (int i=0;i<count;i++) {
             UUID id = r.uuid();
-            var source = typed ? READING_SOURCES[r.count(1)] : legacyMeter(id) ? ReadingSource.TERMINAL_DIFFERENCE : ReadingSource.BRANCH;
+            var source = READING_SOURCES[r.count(1)];
             var ids = source==ReadingSource.BRANCH ? branchIds : meterIds;
             if (!ids.add(id) || ids.size() > (source==ReadingSource.BRANCH ? MAX_BRANCHES : 32))
                 throw rejected("Invalid observation identity or count");
@@ -265,7 +252,7 @@ final class NativeWireCodec {
                 .integer(status).string(a.diagnostic().reason())
                 .integer(work.attemptedSteps()).integer(work.acceptedSteps()).integer(work.rejectedSteps())
                 .integer(work.discardedSteps()).integer(work.localizationTrials());
-        w.integer(~observations.readings().size());for(var r:observations.readings()) {
+        w.integer(observations.readings().size());for(var r:observations.readings()) {
             w.uuid(r.branch()).integer(r.source().ordinal()).number(r.windowStart()).number(r.windowEnd()).number(r.endVoltage()).number(r.endCurrent())
                     .number(r.meanVoltage()).number(r.rmsVoltage()).number(r.peakVoltage())
                     .number(r.meanCurrent()).number(r.rmsCurrent()).number(r.peakCurrent()).number(r.activePower())
@@ -417,20 +404,7 @@ final class NativeWireCodec {
         w.integer(model(name).tag());
         double[] samples = audio == null ? null : audio.samples();
         double start = audio == null ? 0 : audio.audioStart();
-        if (SimulationProtocol.audioModel(name) && audio==null) {
-            // Extract the inline frame before checking the model's exact set of parameter names.
-            var legacy=new HashMap<>(values);
-            var initial=legacy.remove("startSeconds");
-            if (initial==null) throw rejected("Missing initial audio window");
-            start=initial;
-            samples=new double[800];
-            for (int j=0;j<samples.length;j++) {
-                var sample=legacy.remove("sample"+j);
-                if (sample==null || Math.abs(sample)>1) throw rejected("Invalid initial audio sample");
-                samples[j]=sample;
-            }
-            values=legacy;
-        }
+        if (SimulationProtocol.audioModel(name) != (samples != null)) throw rejected("Invalid initial audio window");
         var ordered = parameters(name, values);
         if (samples == null) {
             for (double value : ordered) w.number(value);

@@ -1,4 +1,6 @@
 mod carrier;
+mod correction;
+use correction::CorrectionPlan;
 mod scalar;
 mod settlement;
 use super::*;
@@ -523,6 +525,118 @@ struct CurrentBalance {
     seed_amperes: f64,
     absolute_amperes: f64,
     currents: smallvec::SmallVec<[(usize, f64); 4]>,
+}
+
+// Check the original KCL residual before replacing a row. The transformed
+// system alone cannot certify that a step satisfies the circuit equations.
+fn enforce_current_constraints(
+    centered_kcl: Option<&[Option<CurrentBalance>]>,
+    cutsets: &[crate::solver::newton::InitialVoltageRow],
+    jacobian: &mut Matrix,
+    residual: &mut [f64],
+    tolerance: &mut [f64],
+    x: &[f64],
+    delta: &[f64],
+) -> Result<bool, SolveError> {
+    let n = x.len() / 2;
+    let mut original_balances = true;
+    if let Some(rows) = centered_kcl {
+        for (r, eq) in rows.iter().enumerate() {
+            let Some(balance) = eq else { continue };
+            for offset in [0, n] {
+                let row = offset + r;
+                let allowance =
+                    tolerance[row] + 32.0 * f64::EPSILON * jacobian.row_magnitude(row, x);
+                original_balances &= residual[row].abs() <= allowance;
+                residual[row] = balance.seed_amperes
+                    + balance
+                        .currents
+                        .iter()
+                        .map(|&(col, sign)| sign * delta[offset + col])
+                        .sum::<f64>();
+            }
+        }
+    }
+    // Differentiate the regional current constraint at each stage when
+    // finite flux makes L/h too large to recover the algebraic voltage.
+    for offset in [0, n] {
+        for constraint in cutsets {
+            let row = offset + constraint.row;
+            original_balances &= residual[row].abs()
+                <= tolerance[row] + 32.0 * f64::EPSILON * jacobian.row_magnitude(row, x);
+            jacobian.clear_row(row);
+            for &(column, weight) in &constraint.coefficients {
+                jacobian.add_solver(row, offset + column, weight)?;
+            }
+            residual[row] = jacobian.row_product(row, x);
+            tolerance[row] =
+                crate::solver::newton::residual_tolerance(&crate::model::ResidualUnit::Volt);
+        }
+    }
+    Ok(original_balances)
+}
+
+fn residual_test(
+    projection: Option<&[usize]>,
+    jacobian: &Matrix,
+    residual: &[f64],
+    tolerance: &[f64],
+    x: &[f64],
+) -> (bool, f64) {
+    let within = |r: usize| {
+        let value = residual[r].abs();
+        value <= tolerance[r]
+            || value <= tolerance[r] + 32.0 * f64::EPSILON * jacobian.row_magnitude(r, x)
+    };
+    if let Some(rows) = projection {
+        (
+            rows.iter().copied().all(within),
+            rows.iter()
+                .map(|&r| residual[r].abs() / tolerance[r])
+                .fold(0.0, f64::max),
+        )
+    } else {
+        (
+            (0..residual.len()).all(within),
+            residual
+                .iter()
+                .zip(tolerance.iter())
+                .map(|(value, scale)| value.abs() / scale)
+                .fold(0.0, f64::max),
+        )
+    }
+}
+
+impl StageDevices {
+    async fn update_iterate(
+        &self,
+        x: &mut [f64],
+        delta: &mut [f64],
+        anchor: &[f64],
+        dx: &[f64],
+        residual_norm: f64,
+    ) -> bool {
+        let n = x.len() / 2;
+        let mut alpha = 1.0_f64;
+        for junction in &self.junctions {
+            checkpoint().await;
+            alpha = alpha.min(junction.damping(&x[..n], &dx[..n]));
+            alpha = alpha.min(junction.damping(&x[n..], &dx[n..]));
+        }
+
+        crate::solver::replay_profile::radau_update(alpha, residual_norm);
+        for (r, correction) in dx.iter().copied().enumerate() {
+            let change = alpha * correction;
+            delta[r] += change;
+            x[r] += change;
+            if delta[r].abs() <= x[r].abs() {
+                x[r] = anchor[r] + delta[r];
+            } else {
+                delta[r] = x[r] - anchor[r];
+            }
+        }
+        alpha == 1.0
+    }
 }
 
 impl TransientCircuit {
@@ -2084,23 +2198,18 @@ impl TransientCircuit {
             rows.sort_unstable();
             rows.dedup();
         }
-        // A radio row update and a converged predictor both bypass the Schur
-        // reduction. Defer its preparation until a correction needs it.
-        let mut reduction = None;
-        let mut prepare_reduction = !full_equations && cutsets.is_empty();
-        let fixed_matrix = &fixed;
+        let mut corrections = CorrectionPlan::new(
+            symbolic,
+            &fixed,
+            &changing,
+            h,
+            nonlinear.is_empty(),
+            !full_equations && cutsets.is_empty(),
+            matches!(mode, StageAssembly::RequirePorts),
+        )
+        .await?;
         let radio_fixed = (!devices.radio_rows.is_empty() && cutsets.is_empty()).then_some(&fixed);
         let fixed = fixed.as_ref();
-        let affine = if nonlinear.is_empty() && cutsets.is_empty() && !full_equations {
-            Some(
-                symbolic
-                    .affine_stage(&fixed, h)
-                    .await
-                    .map_err(SolveError::radau_newton)?,
-            )
-        } else {
-            None
-        };
         let mut direct = nonlinear.len() == self.branches.len();
         if let StageAssembly::PolishBridge(candidate) = mode {
             for ((v, d), (&old, &guess)) in x
@@ -2231,65 +2340,23 @@ impl TransientCircuit {
                     }
                 }
             }
-            let mut original_balances = true;
-            if let Some(rows) = &centered_kcl {
-                for (r, eq) in rows.iter().enumerate() {
-                    let Some(balance) = eq else { continue };
-                    for offset in [0, n] {
-                        let row = offset + r;
-                        let allowance =
-                            tolerance[row] + 32.0 * f64::EPSILON * jacobian.row_magnitude(row, &x);
-                        original_balances &= residual[row].abs() <= allowance;
-                        residual[row] = balance.seed_amperes
-                            + balance
-                                .currents
-                                .iter()
-                                .map(|&(col, sign)| sign * delta[offset + col])
-                                .sum::<f64>();
-                    }
-                }
-            }
-            // Differentiate the regional current constraint at each stage when
-            // finite flux makes L/h too large to recover the algebraic voltage.
-            for offset in [0, n] {
-                for constraint in cutsets {
-                    let row = offset + constraint.row;
-                    original_balances &= residual[row].abs()
-                        <= tolerance[row] + 32.0 * f64::EPSILON * jacobian.row_magnitude(row, &x);
-                    jacobian.clear_row(row);
-                    for &(column, weight) in &constraint.coefficients {
-                        jacobian.add_solver(row, offset + column, weight)?;
-                    }
-                    residual[row] = jacobian.row_product(row, &x);
-                    tolerance[row] = crate::solver::newton::residual_tolerance(
-                        &crate::model::ResidualUnit::Volt,
-                    );
-                }
-            }
+            let original_balances = enforce_current_constraints(
+                centered_kcl.as_deref(),
+                cutsets,
+                jacobian,
+                &mut residual,
+                &mut tolerance,
+                &x,
+                &delta,
+            )?;
             progress::assembled(assembly);
-            let within = |r: usize| {
-                let value = residual[r].abs();
-                value <= tolerance[r]
-                    || value <= tolerance[r] + 32.0 * f64::EPSILON * jacobian.row_magnitude(r, &x)
-            };
-            let (balanced, residual_norm) = if projected {
-                let rows = &devices.radio_rows;
-                (
-                    rows.iter().copied().all(within),
-                    rows.iter()
-                        .map(|&r| residual[r].abs() / tolerance[r])
-                        .fold(0.0, f64::max),
-                )
-            } else {
-                (
-                    (0..residual.len()).all(within),
-                    residual
-                        .iter()
-                        .zip(tolerance.iter())
-                        .map(|(value, scale)| value.abs() / scale)
-                        .fold(0.0, f64::max),
-                )
-            };
+            let (balanced, residual_norm) = residual_test(
+                projected.then_some(devices.radio_rows.as_slice()),
+                jacobian,
+                &residual,
+                &tolerance,
+                &x,
+            );
             let threshold = crate::solver::experiment::options().newton;
             let verify_early = threshold > 1 && residual_norm <= f64::from(threshold);
             if !direct && (balanced || residual_norm >= previous_norm || verify_early) {
@@ -2332,66 +2399,20 @@ impl TransientCircuit {
                 direct = true;
                 continue;
             }
-            if updated.is_none() && prepare_reduction {
-                reduction = symbolic
-                    .stage_reduction(fixed_matrix, &changing, h)
-                    .await
-                    .map_err(SolveError::radau_newton)?;
-                prepare_reduction = false;
-            }
-            let reduced = match &reduction {
-                _ if updated.is_some() => updated,
-                Some(plan) => {
-                    if plan.prefer_full_solve()
-                        && let Ok(dx) = jacobian.solve_after_reduction(&rhs, symbolic).await
-                    {
-                        Some(dx)
-                    } else {
-                        plan.solve_stage(
-                            &fixed,
+            lease.buffers.recovery.solution = match updated {
+                Some(dx) => dx,
+                None => {
+                    corrections
+                        .solve(
                             jacobian,
-                            &changing,
-                            &rhs,
-                            (!full_equations && !reference_replay() && cutsets.is_empty())
-                                .then_some(tolerance.as_slice()),
-                            !balanced,
+                            rhs,
+                            tolerance,
+                            balanced,
                             &mut lease.buffers.recovery,
                         )
-                        .await
-                        .map_err(SolveError::radau_newton)?
-                    }
+                        .await?
                 }
-                None => None,
             };
-            let dx = match reduced {
-                Some(dx) => dx,
-                None if matches!(mode, StageAssembly::RequirePorts) => {
-                    return Err(rejected(
-                        "Port stage comparison requires a successful reduced solve",
-                    )
-                    .into());
-                }
-                None if reduction.is_some() => {
-                    let _timer = crate::solver::replay_profile::Timer::start(
-                        crate::solver::replay_profile::Section::StageFallback,
-                    );
-                    jacobian
-                        .solve_after_reduction(&rhs, symbolic)
-                        .await
-                        .map_err(SolveError::radau_newton)?
-                }
-                None if affine.is_some() => affine
-                    .as_ref()
-                    .unwrap()
-                    .solve(&rhs, symbolic)
-                    .await
-                    .map_err(SolveError::radau_newton)?,
-                None => jacobian
-                    .solve_newton_async(&rhs, symbolic)
-                    .await
-                    .map_err(SolveError::radau_newton)?,
-            };
-            lease.buffers.recovery.solution = dx;
             let dx = &lease.buffers.recovery.solution;
             if balanced {
                 limiting_correction = dx
@@ -2444,24 +2465,9 @@ impl TransientCircuit {
                 return Ok([a, b]);
             }
             iterations += 1;
-            let mut alpha = 1.0_f64;
-            for junction in &devices.junctions {
-                checkpoint().await;
-                alpha = alpha.min(junction.damping(&x[..n], &dx[..n]));
-                alpha = alpha.min(junction.damping(&x[n..], &dx[n..]));
-            }
-            undamped = alpha == 1.0;
-            crate::solver::replay_profile::radau_update(alpha, residual_norm);
-            for (r, correction) in dx.iter().copied().enumerate() {
-                let change = alpha * correction;
-                delta[r] += change;
-                x[r] += change;
-                if delta[r].abs() <= x[r].abs() {
-                    x[r] = anchor[r] + delta[r];
-                } else {
-                    delta[r] = x[r] - anchor[r];
-                }
-            }
+            undamped = devices
+                .update_iterate(&mut x, &mut delta, anchor, dx, residual_norm)
+                .await;
             if undamped && !direct && project_radio {
                 restore_ohms(&mut x, &mut delta);
             }

@@ -25,6 +25,30 @@ public final class BranchIds {
         return UUID.nameUUIDFromBytes((id.instance() + "/" + id.generation() + "/" + role).getBytes(StandardCharsets.UTF_8));
     }
 
+    public static UUID fuseSlot(SimulatedDevice device, UUID identity) {
+        return branchId(device, "fuse-holder/" + identity);
+    }
+
+    public static UUID cellCharge(SimulatedDevice device, int cell) {
+        return branchId(device, "cell/" + cell + "/charge");
+    }
+
+    public static UUID synchroscopeProbe(SimulatedDevice device, int pin) {
+        return branchId(device, "sync/" + pin);
+    }
+
+    public static UUID indicator(SimulatedDevice device, int side) {
+        return branchId(device, side == 0 ? "main" : "indicator/1");
+    }
+
+    public static UUID motorDrive(SimulatedDevice device) {
+        return branchId(device, "motor/drive");
+    }
+
+    public static UUID motorInput(SimulatedDevice device) {
+        return branchId(device, "motor/input");
+    }
+
     public static UUID meterBranchId(SimulatedDevice device, int leg) {
         return branchId(device, "counter/" + ((NativeEnergyMeter) device).electromagnetism$counterIdentity() + "/" + leg);
     }

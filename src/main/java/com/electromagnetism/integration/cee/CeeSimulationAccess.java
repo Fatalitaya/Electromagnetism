@@ -8,8 +8,8 @@ public interface CeeSimulationAccess {
     com.electromagnetism.simulation.SimulationProtocol.PortId electromagnetism$terminal(com.george_vi.electroenergetics.foundation.nodes.InWorldNode node);
     Diagnostic electromagnetism$nativeStatus();
     java.util.Optional<com.electromagnetism.simulation.FaultDomainManager.TickReport> electromagnetism$nativeProgress();
-    net.minecraft.nbt.CompoundTag electromagnetism$saveNative();
-    void electromagnetism$restoreNative(net.minecraft.nbt.CompoundTag state);
+    net.minecraft.nbt.Tag electromagnetism$saveNative();
+    void electromagnetism$restoreNative(net.minecraft.nbt.Tag state);
     void electromagnetism$closeNative();
     java.util.OptionalDouble electromagnetism$displayCurrent(java.util.UUID branch);
     java.util.Optional<com.electromagnetism.simulation.SimulationProtocol.Reading> electromagnetism$reading(java.util.UUID branch);

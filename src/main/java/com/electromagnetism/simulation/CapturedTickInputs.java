@@ -14,7 +14,7 @@ final class CapturedTickInputs {
     private int[] deviceSlots;
 
     List<TickEdit> edits(Revision cursor, Frame previous, Frame frozen, boolean refresh,
-                                double time, double target, boolean liveTick, boolean blockingWorld) {
+                                double time, double target) {
         var edits=new ArrayList<TickEdit>();
         boolean ordered = sameSize(frozen, previous) && (frozen == previous || orderedBindingsMatch(frozen, previous));
         boolean bindingsMatch = ordered || sameUnorderedBindings(frozen, previous);
@@ -48,8 +48,8 @@ final class CapturedTickInputs {
                 edits.add(new WaveformSubscription(subscription,channels,audio?16000:4096,audio?2000:256,audio?1024:256));cursor=subscription;
             }
         }
-        if(time<target && (liveTick || previous!=frozen && time <= target-0.05+1e-12)) {
-            var inputs=intervalValues(frozen, blockingWorld ? time : null, ordered && previous == layoutFrame);
+        if(time<target) {
+            var inputs=intervalValues(frozen, time, ordered && previous == layoutFrame);
             if(!inputs.isEmpty()) {
                 var inputRevision=new Revision(cursor.session(),cursor.topology(),cursor.parameters(),Math.incrementExact(cursor.sequence()));
                 edits.add(new IntervalInputs(inputRevision,time,target,inputs));
@@ -118,7 +118,7 @@ final class CapturedTickInputs {
         return true;
     }
 
-    private List<IntervalValue> intervalValues(Frame frame, Double intervalStart, boolean reuseLayout) {
+    private List<IntervalValue> intervalValues(Frame frame, double intervalStart, boolean reuseLayout) {
         if (intervalFrame == frame) return intervals;
         var result = new ArrayList<IntervalValue>();
         boolean audio = false;
@@ -148,10 +148,10 @@ final class CapturedTickInputs {
                 || model.equals("coupled_windings") || SimulationProtocol.audioModel(model);
     }
 
-    private static void appendInterval(List<IntervalValue> result, Branch b, Double intervalStart) {
+    private static void appendInterval(List<IntervalValue> result, Branch b, double intervalStart) {
         if(b.audio()!=null) {
             var audio=b.audio();
-            result.add(intervalStart==null || intervalStart==audio.audioStart() ? audio
+            result.add(intervalStart==audio.audioStart() ? audio
                     : new IntervalValue(b.id(),audio.owner(),audio.samples(),intervalStart,null));
         } else if (b.model().equals("ideal_transformer")) {
             result.add(new IntervalValue(b.id(), b.positive().device(), ScalarInput.TURNS_GAIN,

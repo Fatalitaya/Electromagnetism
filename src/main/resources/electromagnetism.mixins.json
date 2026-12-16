@@ -48,7 +48,6 @@
     "NativeDeviceAccessMixin",
     "NativeDevicePersistenceMixin",
     "NativeSableTransfersMixin",
-    "NativeBrushDeviceMixin",
     "NativeBrushesAccessMixin",
     "NativeRotorAccessMixin",
     "ElectricGaugeRangeMixin",

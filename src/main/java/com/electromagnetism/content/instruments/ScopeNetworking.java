@@ -82,7 +82,7 @@ public final class ScopeNetworking {
     }
     public static void forget(UUID player) { SUBSCRIPTIONS.remove(player); }
     public static void register(RegisterPayloadHandlersEvent event) {
-        var registrar=event.registrar(net.neoforged.fml.ModList.get().getModContainerById("electromagnetism").orElseThrow().getModInfo().getVersion().toString());
+        var registrar=event.registrar(net.neoforged.fml.ModList.get().getModContainerById(ElectromagnetismMod.ID).orElseThrow().getModInfo().getVersion().toString());
         registrar.playToServer(GeneratorControl.TYPE,GeneratorControl.CODEC,(packet,context)->context.enqueueWork(()-> {
             var player=context.player(); var level=player.level();
             if(packet.action()<0 || packet.action()>9 || !level.isLoaded(packet.pos()) || distanceSquared(player,packet.pos())>64 || player.isSpectator()) return;

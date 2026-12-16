@@ -1,7 +1,7 @@
 package com.electromagnetism.simulation;
 
 import com.electromagnetism.simulation.SimulationCoordinator.Frame;
-import com.electromagnetism.simulation.SolveScheduler.Completion;
+import com.electromagnetism.simulation.SolveScheduler.Candidate;
 import static com.electromagnetism.simulation.SimulationProtocol.*;
 
 /** One decision survives a lost response, a group retry or a checkpoint. */
@@ -17,12 +17,12 @@ final class TickDecision {
         this.accept = accept;
     }
 
-    static TickDecision validate(Completion trial, Revision current, Frame live) {
+    static TickDecision validate(Candidate trial, Revision current, Frame live) {
         return new TickDecision(trial.stagedBase(), trial.observations().accepted(), current.equals(trial.stagedBase())
                 && live.blockers().isEmpty() && trial.installed().equals(live));
     }
 
-    static TickDecision discard(Completion trial) {
+    static TickDecision discard(Candidate trial) {
         return discard(trial.stagedBase(), trial.observations().accepted());
     }
 

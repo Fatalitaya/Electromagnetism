@@ -10,7 +10,7 @@ import static com.electromagnetism.simulation.NativeWireCodec.*;
 
 /**
  * Each JNI session has its own handle. Java submits immutable requests, Rust advances physical
- * state, and the handshake checks native capabilities.
+ * state. An empty request verifies that the bridge is callable.
  */
 public final class JniSimulationBackend implements SimulationBackend, AutoCloseable {
     private final boolean adaptive;
@@ -41,9 +41,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         Diagnostic status;
         try {
             loader.load();
-            Reader info = exchange(request(0, 0));
-            if (info.longInteger()!=1) throw rejected("Native capability mismatch");
-            info.finish();
+            exchange(request(0, 0)).finish();
             status = new Diagnostic(Status.READY, "JNI circuit kernel loaded; world coverage must be validated separately");
         } catch (IOException | LinkageError | RuntimeException failure) {
             status = new Diagnostic(Status.UNAVAILABLE, "Native backend unavailable: " + failure.getMessage());
@@ -146,8 +144,8 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    @Override public void applyTopology(Topology topology) {applyBoundaryEdit(topology,false);}
-    @Override public void applyBoundary(Topology topology) {applyBoundaryEdit(topology,true);}
+    public void applyTopology(Topology topology) {applyBoundaryEdit(topology,false);}
+    public void applyBoundary(Topology topology) {applyBoundaryEdit(topology,true);}
     private void applyBoundaryEdit(Topology topology,boolean parameters) {
         var s=session(topology.revision().session());
         synchronized(s) {
@@ -166,7 +164,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         return w;
     }
 
-    @Override public void setInterval(IntervalInputs inputs) {
+    public void setInterval(IntervalInputs inputs) {
         Session s=session(inputs.revision().session());
         synchronized(s) {
             requireOpen(s);
@@ -185,7 +183,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         return w;
     }
 
-    @Override public void setParameters(Parameters parameters) {
+    public void setParameters(Parameters parameters) {
         Session s=session(parameters.revision().session());
         synchronized(s) {
             requireOpen(s);
@@ -210,22 +208,6 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         exchange(writer).finish();
         s.revision=revision;
     }
-    @Override public Observations advanceTick(TickRequest tick) {
-        while (true) {
-            var result=pollTick(tick);
-            if(result.isPresent())return result.get();
-        }
-    }
-
-    @Override public Optional<Observations> pollTick(TickRequest tick) {
-        return pollTick(tick,false,Long.MAX_VALUE);
-    }
-
-    @Override public boolean stagesTicks() { return true; }
-    @Override public Optional<Observations> prepareTick(TickRequest tick) { return pollTick(tick,true,Long.MAX_VALUE); }
-    @Override public Optional<Observations> prepareTick(TickRequest tick,long deadlineNanos) { return pollTick(tick,true,deadlineNanos); }
-
-    @Override public boolean retainsTicks() { return true; }
 
     @Override public void retainTick(Revision base,Revision candidate,boolean restore) {
         Session s=session(base.session());
@@ -254,7 +236,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    private Optional<Observations> pollTick(TickRequest tick, boolean staged, long deadlineNanos) {
+    @Override public Optional<Observations> prepareTick(TickRequest tick, long deadlineNanos) {
         Revision revision=tick.revision();
         Session s=session(revision.session());
         synchronized (s) {
@@ -272,15 +254,14 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                     };
                     inputs.add(input.bytes());
                 }
-                var request=request(staged?23:22,s.handle);
-                if(staged) request.revision(tick.base());
+                var request=request(23,s.handle).revision(tick.base());
                 request.revision(revision).longInteger(tick.worldTick()).number(tick.offset())
                     .number(tick.seconds()).integer(inputs.size());
                 inputs.forEach(request::blob);
                 s.inFlightBytes=request;
                 s.inFlightTick=tick;
             } else if(!s.inFlightTick.equals(tick))throw rejected("Different input submitted during a tick continuation");
-            boolean mayHaveCandidate = staged;
+            boolean mayHaveCandidate = true;
             try {
                 Reader reader=exchange(s.inFlightBytes,resumedTick,deadlineNanos);
                 int outcome=reader.count(3);
@@ -300,9 +281,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                 if(!reader.revision().equals(revision))throw rejected("Native tick revision mismatch");
                 double start=tick.worldTick()*0.05+tick.offset();
                 var result=accepted(reader,revision,start,start+reader.number(),start+tick.seconds());
-                var observed=observations(reader,result);
-                if (!staged) { s.revision=revision; s.time=result.end(); }
-                return Optional.of(observed);
+                return Optional.of(observations(reader, result));
             } catch(RuntimeException failure) {
                 s.inFlightBytes=null;
                 s.inFlightTick=null;
@@ -315,7 +294,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    @Override public Accepted advanceTo(Advance advance) {
+    public Accepted advanceTo(Advance advance) {
         Session s=session(advance.revision().session());
         synchronized (s) {
             requireOpen(s);
@@ -331,7 +310,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    @Override public void acknowledgeEvents(Revision revision,List<UUID> eventIds) {
+    public void acknowledgeEvents(Revision revision,List<UUID> eventIds) {
         acknowledgeDestruction(revision,eventIds,List.of());
     }
     @Override public boolean exchangeEnergy(Revision revision,UUID branch,double joules,double maximumJoules,boolean commit) {
@@ -343,7 +322,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
             if(result==1 && commit)s.revision=revision;return result==1;
         }
     }
-    @Override public void acknowledgeDestruction(Revision revision,List<UUID> eventIds,List<UUID> destroyedBranches) {
+    public void acknowledgeDestruction(Revision revision,List<UUID> eventIds,List<UUID> destroyedBranches) {
         settleProtection(revision,eventIds,destroyedBranches,18);
     }
 
@@ -370,7 +349,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    @Override public Observations readObservations(Revision revision) {
+    public Observations readObservations(Revision revision) {
         Session s=session(revision.session());
         synchronized (s) {
             requireOpen(s);
@@ -381,7 +360,7 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    @Override public void subscribeWaveforms(WaveformSubscription subscription) {
+    public void subscribeWaveforms(WaveformSubscription subscription) {
         Session s=session(subscription.revision().session());
         synchronized (s) {
             requireOpen(s);
@@ -403,27 +382,42 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
             if (!revision.equals(s.revision)) throw rejected("Snapshot revision conflict");
             Reader r=exchange(request(6,s.handle));
             byte[] payload=r.blob(); r.finish();
-            if (s.protectionResponsePending && snapshotClock(payload,revision)!=s.time)
+            if (s.protectionResponsePending && inspectSnapshot(payload, revision).timeSeconds() != s.time)
                 throw rejected("Unconfirmed protection commit changed snapshot time");
             return new Snapshot(revision,s.time,payload);
         }
     }
 
-    /** Read the domain's accepted physical time from the native checkpoint. */
-    public static double snapshotClock(byte[] payload,Revision revision) {
-        var result=exchange(request(25,0).blob(payload));
-        if(!result.revision().equals(revision))throw rejected("Snapshot revision mismatch");
-        double clock=result.number();
+    private record SnapshotBoundary(double timeSeconds, List<UUID> pendingEvents) {}
+
+    private static SnapshotBoundary inspectSnapshot(byte[] payload, Revision revision) {
+        var result = exchange(request(25, 0).blob(payload));
+        if (!result.revision().equals(revision)) throw rejected("Snapshot revision mismatch");
+        double timeSeconds = result.number();
+        int count = result.count(MAX_BRANCHES);
+        var events = new ArrayList<UUID>(count);
+        for (int i = 0; i < count; i++) events.add(result.uuid());
         result.finish();
-        return clock;
+        return new SnapshotBoundary(timeSeconds, events);
     }
 
-    @Override public void restore(UUID id, Snapshot snapshot) {
+    @Override public void restoreWorld(Snapshot snapshot, List<UUID> pendingEvents) {
+        restore(snapshot.revision().session(), snapshot, Optional.of(List.copyOf(pendingEvents)));
+    }
+
+    public void restore(UUID id, Snapshot snapshot) {
+        restore(id, snapshot, Optional.empty());
+    }
+
+    private void restore(UUID id, Snapshot snapshot, Optional<List<UUID>> expectedEvents) {
         requireAvailable();
         if (!snapshot.revision().session().equals(id))
             throw rejected("Snapshot session mismatch");
-        if(snapshotClock(snapshot.payload(),snapshot.revision())!=snapshot.acceptedTime())
+        var boundary = inspectSnapshot(snapshot.payload(), snapshot.revision());
+        if (boundary.timeSeconds() != snapshot.acceptedTime())
             throw rejected("Snapshot envelope accepted time mismatch");
+        if (expectedEvents.isPresent() && !expectedEvents.get().equals(boundary.pendingEvents()))
+            throw rejected("World effects differ from pending native protection events");
         synchronized (lifecycle) {
             requireAvailable();
             boolean created=!sessions.containsKey(id);

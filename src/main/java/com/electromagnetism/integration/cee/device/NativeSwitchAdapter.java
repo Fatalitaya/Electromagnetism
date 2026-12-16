@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.device;
 
+import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.content.electrical.switching.ReversingSwitchDevice;
 import com.george_vi.electroenergetics.content.cut_off_switch.CutOffSwitchBlock;
@@ -126,7 +127,7 @@ final class NativeSwitchAdapter implements NativeDeviceAdapter {
             for (int n = 0; n < 4; n++) terminals.add(new PortId(id, n));
             for(int n=0;n<4;n++)ports.put(new InWorldNode(n,device.pos),terminals.get(n));
             for(var slot:holder.electromagnetism$slots()) {
-                UUID branch=branchId(device,"fuse-holder/"+slot.identity());
+                UUID branch=BranchIds.fuseSlot(device, slot.identity());
                 Map<String,Double> parameters=switch(slot.kind()) {
                     case "fuse" -> FuseParameters.forRating(slot.amperes());
                     case "switch" -> switchContact();

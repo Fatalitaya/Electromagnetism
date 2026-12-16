@@ -103,8 +103,7 @@ final class FaultDomainMigration {
             var members=destinations.getFirst();
             try {
                 var revision=new Revision(backend.create(),0,0,0);
-                var owner=new SimulationCoordinator(backend,workers,SimulationCoordinator.UNLIMITED_STEPS,
-                        SimulationCoordinator.UNLIMITED_NANOS,revision,0,empty);
+                var owner=new SimulationCoordinator(backend,workers,revision,0,empty);
                 domains.add(new Domain(owner,members));
             } catch(SimulationFailure failure) {
                 return failed(failure.diagnostic(),failure);
@@ -134,9 +133,8 @@ final class FaultDomainMigration {
         var frames=destinations.stream().map(g->slice(previous,g)).map(f->new SimulationCoordinator.Frame(f.devices(),f.branches(),f.blockers(),f.removalDisposition(),List.of(),f.recipients())).toList();
         var targets=frames.stream().map(f->new Partition(new Revision(UUID.randomUUID(),0,0,0),NativeWireCodec.compile(new Topology(new Revision(new UUID(0,0),0,0,0),f.devices(),f.branches(),f.removalDisposition())).stream().map(Branch::id).toList())).toList();
         var replacements=new ArrayList<Domain>();
-        double excluded=Math.max(0,sources.stream().mapToDouble(d->d.coordinator().progress().targetTime()+d.coordinator().progress().excludedSeconds()).max().orElse(time)-time);
         for(int index=0;index<destinations.size();index++)replacements.add(new Domain(
-                new SimulationCoordinator(backend,workers,SimulationCoordinator.UNLIMITED_STEPS,SimulationCoordinator.UNLIMITED_NANOS,targets.get(index).revision(),time,frames.get(index),excluded),destinations.get(index)));
+                new SimulationCoordinator(backend,workers,targets.get(index).revision(),time,frames.get(index)),destinations.get(index)));
         return new Prepared(targets,List.copyOf(replacements));
     }
 }

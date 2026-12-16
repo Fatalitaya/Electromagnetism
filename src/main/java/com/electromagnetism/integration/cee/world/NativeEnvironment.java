@@ -185,13 +185,18 @@ public final class NativeEnvironment {
     }
     public void restore(CompoundTag tag){
         if(!strikes.isEmpty())throw new IllegalStateException("Environment already initialized");
+        NativeWorldPersistence.requireFields(tag, Tag.TAG_LONG, "WeatherTick");
+        NativeWorldPersistence.requireFields(tag, Tag.TAG_DOUBLE, "CommittedTime");
         tick=tag.getLong("WeatherTick");committedTime=tag.getDouble("CommittedTime");if(!Double.isFinite(committedTime)||committedTime<0)throw new IllegalArgumentException("Invalid environment effect cursor");
-        effectCursors.clear();var cursors=tag.getList("EffectCursors",Tag.TAG_COMPOUND);if(cursors.size()>512)throw new IllegalArgumentException("Too many body effect cursors");
+        effectCursors.clear();var cursors=NativeWorldPersistence.records(tag, "EffectCursors");if(cursors.size()>512)throw new IllegalArgumentException("Too many body effect cursors");
         // An entity retains its last delivered dose after leaving contact. A save can occur
         // between issuing an effect and confirming its transaction.
-        for(var raw:cursors){var item=(CompoundTag)raw;double time=item.getDouble("End");if(!item.hasUUID("Entity")||!Double.isFinite(time)||time<0||effectCursors.putIfAbsent(item.getUUID("Entity"),time)!=null)throw new IllegalArgumentException("Invalid body effect cursor");}
-        var list=tag.getList("Strikes",Tag.TAG_COMPOUND);if(list.size()>64)throw new IllegalArgumentException("Environment snapshot exceeds event limit");var ids=new HashSet<UUID>();
+        for(var raw:cursors){var item=(CompoundTag)raw;double time=item.getDouble("End");if(!item.contains("End", Tag.TAG_DOUBLE)||!item.hasUUID("Entity")||!Double.isFinite(time)||time<0||effectCursors.putIfAbsent(item.getUUID("Entity"),time)!=null)throw new IllegalArgumentException("Invalid body effect cursor");}
+        var list=NativeWorldPersistence.records(tag, "Strikes");if(list.size()>64)throw new IllegalArgumentException("Environment snapshot exceeds event limit");var ids=new HashSet<UUID>();
         for(var value:list){var item=(CompoundTag)value;if(!item.hasUUID("Identity")||!item.hasUUID("Owner")||!ids.add(item.getUUID("Identity")))throw new IllegalArgumentException("Invalid environment event identity");
+            NativeWorldPersistence.requireFields(item, Tag.TAG_LONG, "Generation");
+            NativeWorldPersistence.requireFields(item, Tag.TAG_INT, "Terminal");
+            NativeWorldPersistence.requireFields(item, Tag.TAG_DOUBLE, "Start", "Duration", "Peak", "Rise", "Fall", "Continuing", "Gap", "Breakdown");
             strikes.add(new Strike(item.getUUID("Identity"),new PortId(new DeviceId(item.getUUID("Owner"),item.getLong("Generation")),item.getInt("Terminal")),item.getDouble("Start"),item.getDouble("Duration"),item.getDouble("Peak"),item.getDouble("Rise"),item.getDouble("Fall"),item.getDouble("Continuing"),item.getDouble("Gap"),item.getDouble("Breakdown")));
         }
     }

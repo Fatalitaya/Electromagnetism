@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.device;
 
+import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.NativeDcLink;
 
@@ -49,11 +50,11 @@ final class NativeMachineAdapter implements NativeDeviceAdapter {
             var driveOutput=new PortId(id,4);
             var supply=new PortId(id,5);
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal,winding,driveOutput,supply),Map.of()));
-            branches.add(new Branch(branchId(device,"motor/input"),p0,p1,"wattmeter_contact",
+            branches.add(new Branch(BranchIds.motorInput(device),p0,p1,"wattmeter_contact",
                     Map.of("resistanceOhms",0.001),List.of(supply)));
             branches.add(new Branch(branchId(device,"motor/core-loss"),supply,p1,"resistor",
                     Map.of("resistanceOhms",NativeInductionMotor.CORE_LOSS_OHMS)));
-            branches.add(new Branch(branchId(device,"motor/drive"),supply,p1,"ideal_transformer",
+            branches.add(new Branch(BranchIds.motorDrive(device),supply,p1,"ideal_transformer",
                     Map.of("secondaryTurnsPerPrimaryTurn",motor.electromagnetism$driveGain()),List.of(driveOutput,p1)));
             branches.add(new Branch(main,internal,p1,"shaft_boundary",Map.of("newtonMetresPerAmpere",(double)ModConfigs.server().dcMotorTorqueConstant.getF(),"radiansPerSecond",motor.electromagnetism$shaftSpeedRpm()*Math.PI/30)));
             branches.add(new Branch(branchId(device,"motor/copper"),driveOutput,winding,"thermal_fuse",thermal(ModConfigs.server().dcMotorWindingOhms.getF(),100,1,393.15)));

@@ -11,7 +11,7 @@ use crate::{
     },
     state::AcceptedState,
 };
-use em_protocol::contract::{Accepted, Advance, Diagnostic, Revision, Status};
+use em_protocol::contract::{Accepted, Advance, AdvanceWork, Diagnostic, Revision, Status};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     task::Poll,
@@ -19,6 +19,8 @@ use std::{
 };
 
 mod inputs;
+mod localization;
+use localization::{Localization, ProtectionBracket, Trajectory};
 mod observations;
 mod protection;
 mod repartition;
@@ -30,87 +32,63 @@ type ParameterRequest = (
     Vec<(em_protocol::contract::Id, crate::model::element::Element)>,
 );
 
-// Cooperative suspension may retain event-search progress. Circuit or input changes invalidate it.
-// Snapshots contain accepted state only.
-struct ProtectionBracket {
-    anchor: f64,
-    low: f64,
-    high: AcceptedState,
-    seed: Option<AcceptedState>,
-    triggers: Vec<usize>,
-    // Only trajectories that meet normal accuracy requirements tighten the bracket. A single-step
-    // probe selects the next time to validate.
-    validation_time: Option<f64>,
-    bisect: bool,
+struct AdvanceBudget<'a> {
+    started: Instant,
+    duration: Option<Duration>,
+    remaining: Option<u32>,
+    cancelled: &'a AtomicBool,
 }
 
-impl ProtectionBracket {
-    fn estimate(
-        &self,
-        circuit: &TransientCircuit,
-        low: &AcceptedState,
-        high: &AcceptedState,
-    ) -> Option<f64> {
-        let thermal = circuit.first_thermal_crossing(low, high.time_seconds);
-        circuit
-            .layout
-            .region
-            .protection_branches
-            .iter()
-            .copied()
-            .filter_map(|i| {
-                let point = &high.operating_point.branches[i];
-                if thermal.is_some() && circuit.branches[i].element.thermal_node().is_some() {
-                    return None;
-                }
-                let right = circuit.protection_margin(i, point)?;
-                let left = circuit.protection_margin(i, &low.operating_point.branches[i])?;
-                if left >= 0.0 || right < 0.0 {
-                    return None;
-                }
-                let fraction = -left / (right - left);
-                Some(low.time_seconds + (high.time_seconds - low.time_seconds) * fraction)
-            })
-            .chain(thermal)
-            .filter(|time| time.is_finite())
-            .min_by(f64::total_cmp)
+impl<'a> AdvanceBudget<'a> {
+    fn new(request: Advance, cancelled: &'a AtomicBool) -> Self {
+        let limited = !request.is_unlimited();
+        Self {
+            started: Instant::now(),
+            duration: limited.then(|| Duration::from_nanos(request.budget_nanos)),
+            remaining: limited.then_some(request.max_steps),
+            cancelled,
+        }
     }
 
-    fn first(
-        circuit: &TransientCircuit,
-        seed: Option<&AcceptedState>,
-        trial: Trial,
-    ) -> Result<Result<Self, AcceptedState>, Diagnostic> {
-        let anchor = circuit.accepted().time_seconds;
-        let mut previous = seed.cloned();
-        let states = trial
-            .intermediate
-            .into_iter()
-            .chain(std::iter::once(trial.end));
-        for mut state in states {
-            if let Some(seed) = seed {
-                // Each substep result spans the interval since the trial began, so only the
-                // original prefix needs prepending.
-                state.measurements.prepend_window(&seed.measurements)?;
-                let mut sampler = seed.sampler.clone();
-                state.sampler.commit_samples(&mut sampler);
-            }
-            let triggers = protection::triggered(circuit, &state);
-            if !triggers.is_empty() {
-                return Ok(Ok(Self {
-                    anchor,
-                    low: previous.as_ref().map_or(anchor, |s| s.time_seconds),
-                    high: state,
-                    seed: previous,
-                    triggers,
-                    validation_time: None,
-                    bisect: false,
-                }));
-            }
-            previous = Some(state);
+    fn pause_reason(&self) -> Option<&'static str> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Some("Cancelled")
+        } else if self.remaining == Some(0) {
+            Some("Step budget exhausted")
+        } else if self
+            .duration
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+        {
+            Some("Cooperative time budget exhausted")
+        } else {
+            None
         }
-        Ok(Err(previous.expect("trajectory contains an endpoint")))
     }
+
+    fn charge_poll(&mut self) {
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining.saturating_sub(1);
+        }
+    }
+}
+
+// A single bounded slice already respects signed counter limits. Whole
+// ticks and unlimited requests can exceed those limits before publication.
+fn finish_work(work: &mut AdvanceWork, clamp: bool) {
+    if clamp {
+        // Bound telemetry counts to the range of Java's signed integers.
+        let limit = i32::MAX as u32;
+        work.attempted_steps = work.attempted_steps.min(limit);
+        work.accepted_steps = work.accepted_steps.min(work.attempted_steps);
+        work.rejected_steps = work
+            .rejected_steps
+            .min(work.attempted_steps - work.accepted_steps);
+        work.localization_trials = work.localization_trials.min(limit);
+    }
+    work.discarded_steps = work
+        .attempted_steps
+        .saturating_sub(work.accepted_steps)
+        .saturating_sub(work.rejected_steps);
 }
 
 fn cooperative_pause(cancelled: &AtomicBool, reason: &str) -> Diagnostic {
@@ -152,10 +130,15 @@ impl TrialCursor {
         purpose: TrialPurpose,
         use_ports: bool,
         world_tick: bool,
-        started: Instant,
-        budget: Option<Duration>,
-        cancelled: &AtomicBool,
+        limits: &mut AdvanceBudget,
     ) -> Poll<Result<Trial, SolveError>> {
+        limits.charge_poll();
+        let AdvanceBudget {
+            started,
+            duration: budget,
+            cancelled,
+            ..
+        } = *limits;
         let anchor = seed.unwrap_or_else(|| kernel.accepted()).time_seconds;
         if !self
             .pending
@@ -272,13 +255,43 @@ pub struct TickProfile {
     pub localization_us: u128,
 }
 
+impl TickProfile {
+    fn record_slice(&mut self) {
+        let counters = crate::solver::last_advance_profile();
+        self.harmonic_trials += counters.harmonic_trials;
+        self.game_stages += counters.game_stages;
+        self.newton_iterations += counters.newton_iterations;
+        self.backtracks += counters.backtracks;
+        self.factor_hits += counters.factor_hits;
+        self.recovery_failures += counters.recovery_failures;
+        self.factorizations += counters.factorizations;
+        self.symbolic_rebuilds += counters.symbolic_rebuilds;
+        self.reduced_factorizations += counters.reduced_factorizations;
+        self.max_reduced_unknowns = self.max_reduced_unknowns.max(counters.max_reduced_unknowns);
+        for (total, count) in self
+            .factor_updates
+            .iter_mut()
+            .zip(counters.factor_update_counts())
+        {
+            *total += count;
+        }
+        self.max_unknowns = self.max_unknowns.max(counters.max_unknowns);
+        self.max_nonzeros = self.max_nonzeros.max(counters.max_nonzeros);
+        self.assembly_us += counters.assembly_us;
+        self.factor_us += counters.factor_us;
+        self.substitution_us += counters.substitution_us;
+        self.localization_us +=
+            counters.localization_validation_us + counters.localization_probe_us;
+    }
+}
+
 /// Solve against one immutable input and publish the finished prefix under the original request
 /// revision.
 pub struct TickContinuation {
     pub profile: TickProfile,
     candidate: CircuitSession,
     request: Advance,
-    work: em_protocol::contract::AdvanceWork,
+    work: AdvanceWork,
 }
 
 impl TickContinuation {
@@ -372,33 +385,7 @@ impl TickContinuation {
             true,
             start > self.request.accepted_start,
         )?;
-        let counters = crate::solver::last_advance_profile();
-        profile.harmonic_trials += counters.harmonic_trials;
-        profile.game_stages += counters.game_stages;
-        profile.newton_iterations += counters.newton_iterations;
-        profile.backtracks += counters.backtracks;
-        profile.factor_hits += counters.factor_hits;
-        profile.recovery_failures += counters.recovery_failures;
-        profile.factorizations += counters.factorizations;
-        profile.symbolic_rebuilds += counters.symbolic_rebuilds;
-        profile.reduced_factorizations += counters.reduced_factorizations;
-        profile.max_reduced_unknowns = profile
-            .max_reduced_unknowns
-            .max(counters.max_reduced_unknowns);
-        for (total, count) in profile
-            .factor_updates
-            .iter_mut()
-            .zip(counters.factor_update_counts())
-        {
-            *total += count;
-        }
-        profile.max_unknowns = profile.max_unknowns.max(counters.max_unknowns);
-        profile.max_nonzeros = profile.max_nonzeros.max(counters.max_nonzeros);
-        profile.assembly_us += counters.assembly_us;
-        profile.factor_us += counters.factor_us;
-        profile.substitution_us += counters.substitution_us;
-        profile.localization_us +=
-            counters.localization_validation_us + counters.localization_probe_us;
+        profile.record_slice();
         let total = &mut self.work;
         let work = result.work;
         total.accepted_steps = total.accepted_steps.saturating_add(work.accepted_steps);
@@ -416,16 +403,7 @@ impl TickContinuation {
             self.candidate.revision = base;
             return Ok(None);
         }
-        // Java reads signed counters. The three disposition counts must add up to the number of
-        // attempted steps.
-        let limit = i32::MAX as u32;
-        total.attempted_steps = total.attempted_steps.min(limit);
-        total.accepted_steps = total.accepted_steps.min(total.attempted_steps);
-        total.rejected_steps = total
-            .rejected_steps
-            .min(total.attempted_steps - total.accepted_steps);
-        total.discarded_steps = total.attempted_steps - total.accepted_steps - total.rejected_steps;
-        total.localization_trials = total.localization_trials.min(limit);
+        finish_work(total, true);
         result.work = *total;
         result.start = self.request.accepted_start;
         // Only now do we have the accepted integral over all slices.
@@ -956,14 +934,7 @@ impl CircuitSession {
         Ok(candidate)
     }
 
-    fn advance_with_trial(
-        &mut self,
-        request: Advance,
-        cancelled: &AtomicBool,
-        cursor: &mut TrialCursor,
-        world_tick: bool,
-        preserve_window: bool,
-    ) -> Result<Accepted, Diagnostic> {
+    fn validate_advance(&self, request: Advance) -> Result<Option<Accepted>, Diagnostic> {
         request.validate()?;
         if request.revision.session != self.revision.session
             || request.revision.topology != self.revision.topology
@@ -979,7 +950,7 @@ impl CircuitSession {
                 && request.max_steps == previous.max_steps
                 && request.budget_nanos == previous.budget_nanos
             {
-                return Ok(result.clone());
+                return Ok(Some(result.clone()));
             }
             return Err(rejected("Sequence reused with different request contents"));
         }
@@ -998,6 +969,20 @@ impl CircuitSession {
         {
             return Err(rejected("Advance exceeds supplied input interval"));
         }
+        Ok(None)
+    }
+
+    fn advance_with_trial(
+        &mut self,
+        request: Advance,
+        cancelled: &AtomicBool,
+        cursor: &mut TrialCursor,
+        world_tick: bool,
+        preserve_window: bool,
+    ) -> Result<Accepted, Diagnostic> {
+        if let Some(replay) = self.validate_advance(request)? {
+            return Ok(replay);
+        }
         if self.pending_events.is_empty() {
             let triggered = protection::triggered(&self.kernel, self.accepted());
             if !triggered.is_empty() {
@@ -1008,11 +993,7 @@ impl CircuitSession {
         if let Some(plans) = self.kernel.plans.get() {
             plans.report(self.kernel.layout.size);
         }
-        let start = Instant::now();
-        let unlimited = request.is_unlimited();
-        let budget = (!unlimited).then(|| Duration::from_nanos(request.budget_nanos));
-        let out_of_time = || budget.is_some_and(|budget| start.elapsed() >= budget);
-        let out_of_steps = |steps| !unlimited && steps >= request.max_steps;
+        let mut limits = AdvanceBudget::new(request, cancelled);
         let game_window = (world_tick && self.accuracy.is_some_and(Accuracy::gameplay))
             .then_some(request.requested_end);
         if cursor.window_end != game_window {
@@ -1041,15 +1022,14 @@ impl CircuitSession {
         if cursor.carrier_declined {
             advancing.solve_budget = Default::default();
         }
-        let mut steps = 0_u32;
-        let mut work = em_protocol::contract::AdvanceWork::default();
+        let mut work = AdvanceWork::default();
         let mut diagnostic = Diagnostic {
             status: Status::Ready,
             reason: "Requested interval accepted".into(),
         };
         let mut localized_events = None;
         let mut allow_exact_interval = reduced_anchor != Some(request.accepted_start);
-        'advance: while advancing.accepted().time_seconds < request.requested_end {
+        while advancing.accepted().time_seconds < request.requested_end {
             if !self.pending_events.is_empty() {
                 diagnostic = Diagnostic {
                     status: Status::Partial,
@@ -1057,16 +1037,7 @@ impl CircuitSession {
                 };
                 break;
             }
-            let reason = if cancelled.load(Ordering::Acquire) {
-                Some("Cancelled")
-            } else if out_of_steps(steps) {
-                Some("Step budget exhausted")
-            } else if out_of_time() {
-                Some("Cooperative time budget exhausted")
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
+            if let Some(reason) = limits.pause_reason() {
                 diagnostic = Diagnostic {
                     status: Status::Partial,
                     reason: reason.into(),
@@ -1140,13 +1111,14 @@ impl CircuitSession {
                     purpose = pending_purpose;
                 }
             }
-            let saved = self.localization.take().filter(|bracket| {
-                bracket.anchor == anchor && bracket.high.time_seconds <= request.requested_end
-            });
-            let (mut candidate, bracket) = if let Some(saved) = saved {
+            let saved = self
+                .localization
+                .take()
+                .filter(|bracket| bracket.can_resume(anchor, request.requested_end));
+            let trajectory = if let Some(saved) = saved {
                 // Resume localization using the previously solved upper candidate.
                 work.attempted_steps = work.attempted_steps.saturating_add(1);
-                (None, Some(*saved))
+                Trajectory::Crossing(*saved)
             } else {
                 if !end.is_finite() || end <= anchor {
                     diagnostic = Diagnostic {
@@ -1182,11 +1154,8 @@ impl CircuitSession {
                     purpose,
                     plan.ports,
                     world_tick,
-                    start,
-                    budget,
-                    cancelled,
+                    &mut limits,
                 );
-                steps = steps.saturating_add(1);
                 work.attempted_steps = work.attempted_steps.saturating_add(1);
                 if let Some(timer) = fallback_start {
                     crate::solver::transient::ringing::fallback_time(anchor, timer.elapsed());
@@ -1333,8 +1302,7 @@ impl CircuitSession {
                     self.suggested_step = next;
                 }
                 match ProtectionBracket::first(&advancing, None, trial) {
-                    Ok(Ok(bracket)) => (None, Some(bracket)),
-                    Ok(Err(candidate)) => (Some(candidate), None),
+                    Ok(result) => result,
                     Err(error) => {
                         diagnostic = error;
                         work.rejected_steps = work.rejected_steps.saturating_add(1);
@@ -1342,307 +1310,59 @@ impl CircuitSession {
                     }
                 }
             };
-            'localize: {
-                let Some(mut crossing) = bracket else {
-                    break 'localize;
-                };
-                loop {
-                    let high = crossing.high.time_seconds;
-                    // The allowed event-time error is local to this window. A large
-                    // world clock only limits the spacing of representable endpoints.
-                    let tolerance = 1e-10_f64.max(high - high.next_down());
-                    let committing = high - crossing.low <= tolerance;
-                    if out_of_steps(steps) || cancelled.load(Ordering::Acquire) || out_of_time() {
-                        self.localization = Some(Box::new(crossing));
-                        diagnostic = cooperative_pause(
-                            cancelled,
-                            "Protection localization suspended at cooperative boundary",
-                        );
-                        break 'advance;
-                    }
-                    let midpoint = crossing.low + (high - crossing.low) * 0.5;
-                    let seed = crossing.seed.as_ref().unwrap_or(advancing.accepted());
-                    static BISECTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let reference = *BISECTION.get_or_init(|| {
-                        std::env::var("EM_PROTECTION_SEARCH").as_deref() == Ok("bisection")
-                    });
-                    let seed_time = seed.time_seconds;
-                    let estimate_allowed = !reference
-                        && !committing
-                        && self.accuracy.is_some()
-                        && !crossing.bisect
-                        && crossing.validation_time.is_none();
-                    // With constant electrical power the probe and validation
-                    // integrate the same analytic heat balance. Validate the
-                    // farther side of the predicted crossing directly. Only
-                    // accepted trial states can narrow the verified bracket.
-                    let analytic = if estimate_allowed
-                        && !crate::solver::transient::reference_replay()
-                        && high - crossing.low > 4.0 * tolerance
-                    {
-                        advancing.first_thermal_crossing(seed, high).and_then(|t| {
-                            let time = if t - crossing.low > high - t {
-                                t - 0.25 * tolerance
-                            } else {
-                                t + 0.25 * tolerance
-                            };
-                            (time > crossing.low && time < high).then_some(time)
-                        })
-                    } else {
-                        None
-                    };
-                    let probe = estimate_allowed && analytic.is_none();
-                    let interior = |t: f64| {
-                        if high - crossing.low <= 4.0 * tolerance {
-                            midpoint
-                        } else {
-                            t.clamp(crossing.low + tolerance, high - tolerance)
-                        }
-                    };
-                    let middle = if committing {
-                        high
-                    } else if let Some(time) = analytic {
-                        time
-                    } else if probe {
-                        interior(
-                            crossing
-                                .estimate(&advancing, seed, &crossing.high)
-                                .unwrap_or(midpoint),
-                        )
-                    } else {
-                        crossing.validation_time.unwrap_or(midpoint)
-                    };
-                    let middle = if cursor.policy.backward_euler() {
-                        middle.min(seed.sampler.next_time())
-                    } else {
-                        middle
-                    };
-                    let committing = committing && middle == high;
-                    if !committing && (middle <= crossing.low || middle >= high) {
-                        diagnostic = Diagnostic {
-                            status: Status::Rejected,
-                            reason:
-                                "Protection bracket cannot be bisected at floating-point resolution"
-                                    .into(),
-                        };
-                        break 'advance;
-                    }
-                    crate::solver::progress::trial(anchor, middle, work);
-                    let timing = crate::solver::progress::localization_start();
-                    let purpose = if probe {
-                        TrialPurpose::ProtectionProbe
-                    } else {
-                        TrialPurpose::ProtectionValidation
-                    };
-                    let trial = cursor.poll(
-                        &advancing,
-                        crossing.seed.as_ref(),
-                        middle,
-                        self.accuracy,
-                        purpose,
-                        false,
-                        world_tick,
-                        start,
-                        budget,
-                        cancelled,
-                    );
-                    crate::solver::progress::localization_end(
-                        timing,
-                        probe,
-                        committing,
-                        trial.is_ready(),
-                        matches!(&trial, Poll::Ready(Err(_)))
-                            || matches!(&trial, Poll::Ready(Ok(t)) if t.error > 1.0),
-                    );
-                    steps = steps.saturating_add(1);
-                    let trial = match trial {
-                        Poll::Pending => {
-                            self.localization = Some(Box::new(crossing));
-                            diagnostic = cooperative_pause(
-                                cancelled,
-                                "Protection localization suspended at cooperative boundary",
-                            );
-                            break 'advance;
-                        }
-                        Poll::Ready(trial) => {
-                            work.localization_trials = work.localization_trials.saturating_add(1);
-                            trial
-                        }
-                    };
-                    if probe {
-                        if let Ok(approximation) = &trial
-                            && approximation.error <= 1.0
-                        {
-                            let point = &approximation.end;
-                            let prediction = if protection::triggered(&advancing, point).is_empty()
-                            {
-                                crossing.estimate(&advancing, point, &crossing.high)
-                            } else {
-                                crossing.estimate(&advancing, seed, point)
-                            };
-                            crossing.validation_time = Some(interior(prediction.unwrap_or(middle)));
-                            continue;
-                        }
-                        if trial.as_ref().is_ok_and(|trial| trial.error > 1.0)
-                            || trial.as_ref().is_err_and(|error| error.retryable())
-                        {
-                            // An inconclusive estimate leaves the verified endpoints in place.
-                            crossing.bisect = true;
-                            continue;
-                        }
-                    }
-                    if game_window.is_some()
-                        && !probe
-                        && let Some(retry_end) =
-                            cursor.policy.retry_end(seed_time, middle, trial.as_ref())
-                    {
-                        work.rejected_steps = work.rejected_steps.saturating_add(1);
-                        crossing.validation_time =
-                            Some(if retry_end < high { retry_end } else { middle });
+            let mut candidate = match trajectory {
+                Trajectory::Clear(candidate) => candidate,
+                Trajectory::Crossing(bracket) => match self.localize(
+                    &advancing,
+                    bracket,
+                    cursor,
+                    world_tick,
+                    &mut limits,
+                    &mut work,
+                ) {
+                    Ok(Localization::Retry(next)) => {
+                        self.suggested_step = next;
+                        allow_exact_interval = false;
                         continue;
                     }
-                    let failure = match &trial {
-                        Err(error) => Some((error.diagnostic().reason.clone(), error.retryable())),
-                        Ok(trial) if !trial.error.is_finite() || trial.error > 1.0 => {
-                            Some(("Protection localization accuracy failed".into(), true))
-                        }
-                        _ => None,
-                    };
-                    if let Some((reason, retryable)) = failure {
-                        crate::solver::progress::failure(&reason);
-                        work.rejected_steps = work.rejected_steps.saturating_add(1);
-                        if retryable
-                            && let Some(accuracy) = self.accuracy
-                            && let Some(next) = reduced_step(
-                                seed_time,
-                                middle,
-                                (middle - seed_time) * 0.5,
-                                accuracy.minimum_step,
-                            )
-                        {
-                            self.suggested_step = next;
-                            allow_exact_interval = false;
-                            continue 'advance;
-                        }
-                        diagnostic = Diagnostic {
-                            status: Status::Rejected,
-                            reason,
-                        };
-                        break 'advance;
+                    Ok(Localization::Prefix(prefix)) => prefix,
+                    Ok(Localization::Trip(high, triggers)) => {
+                        localized_events = Some(triggers);
+                        high
                     }
-                    let old_width = high - crossing.low;
-                    crossing.validation_time = None;
-                    let trial = trial.expect("successful localization trial");
-                    match ProtectionBracket::first(&advancing, crossing.seed.as_ref(), trial) {
-                        Ok(Ok(mut localized)) => {
-                            if crossing.low < localized.high.time_seconds {
-                                localized.low = localized.low.max(crossing.low);
-                            }
-                            let verified = committing && localized.high.time_seconds == high;
-                            crossing = localized;
-                            if verified {
-                                break;
-                            }
-                        }
-                        Ok(Err(prefix)) if committing => {
-                            // If the refined trajectory disagrees with the stored upper point,
-                            // reintegrate a shorter window from accepted state.
-                            work.rejected_steps = work.rejected_steps.saturating_add(1);
-                            let minimum = self.accuracy.map_or(0.0, |a| a.minimum_step);
-                            if let Some(next) =
-                                reduced_step(seed_time, middle, (middle - seed_time) * 0.5, minimum)
-                            {
-                                self.suggested_step = next;
-                                allow_exact_interval = false;
-                                continue 'advance;
-                            }
-                            // No shorter representable trial exists. The validated
-                            // prefix satisfies the error bound and contains no trip.
-                            // Resume the search from it, discarding the stale upper
-                            // estimate without inventing a protection event.
-                            candidate = Some(prefix);
-                            self.suggested_step = minimum.max(middle.next_up() - middle);
-                            break 'localize;
-                        }
-                        Ok(Err(prefix)) => {
-                            crossing.low = prefix.time_seconds;
-                            crossing.seed = Some(prefix);
-                        }
-                        Err(error) => {
-                            diagnostic = error;
-                            work.rejected_steps = work.rejected_steps.saturating_add(1);
-                            break 'advance;
-                        }
+                    Err(error) => {
+                        diagnostic = error;
+                        break;
                     }
-                    crossing.bisect = crossing.high.time_seconds - crossing.low > old_width * 0.75;
-                }
-                if cancelled.load(Ordering::Acquire) {
-                    diagnostic = cooperative_pause(cancelled, "Protection localization suspended");
-                    break 'advance;
-                }
-                let ProtectionBracket {
-                    mut high, triggers, ..
-                } = crossing;
-                if crate::solver::progress::tracing_trial_limits() {
-                    for &i in &triggers {
-                        let branch = &advancing.branches[i];
-                        let high_margin =
-                            advancing.protection_margin(i, &high.operating_point.branches[i]);
-                        eprintln!(
-                            "verified_protection branch={:?} direction=armed_to_triggered anchor_s={anchor:.17e} bracket_offset_s=[{:.17e},{:.17e}] margin={high_margin:?}",
-                            branch.id.0,
-                            crossing.low - anchor,
-                            high.time_seconds - anchor
-                        );
-                    }
-                }
-                if self.next_event.checked_add(triggers.len() as u64).is_none() {
-                    diagnostic = Diagnostic {
-                        status: Status::Rejected,
-                        reason: "Protection event identity exhausted".into(),
-                    };
-                    break 'advance;
-                }
-                if let Err(error) = high
-                    .measurements
-                    .prepend_window(&advancing.accepted().measurements)
-                {
-                    diagnostic = error;
-                    work.rejected_steps = work.rejected_steps.saturating_add(1);
-                    break 'advance;
-                }
-                work.accepted_steps = work.accepted_steps.saturating_add(1);
-                high.integration_budget = Default::default();
-                crate::solver::replay_profile::accepted(
-                    high.time_seconds - advancing.accepted().time_seconds,
-                );
-                advancing.commit_owned_candidate(high);
-                localized_events = Some(triggers);
-                diagnostic = Diagnostic {
-                    status: Status::Partial,
-                    reason: "Protection threshold reached; world acknowledgement required".into(),
-                };
-                break 'advance;
-            }
-            let mut candidate = candidate.expect("uninterrupted candidate");
-            if world_tick && self.accuracy.is_some_and(Accuracy::gameplay) {
+                },
+            };
+            if localized_events.is_none() && game_window.is_some() {
                 advancing.record_cycle_step(&candidate);
             }
             if let Err(error) = candidate
                 .measurements
                 .prepend_window(&advancing.accepted().measurements)
             {
+                localized_events = None;
                 diagnostic = error;
                 work.rejected_steps = work.rejected_steps.saturating_add(1);
                 break;
             }
             work.accepted_steps = work.accepted_steps.saturating_add(1);
-            if candidate.time_seconds >= request.requested_end {
+            if localized_events.is_some() || candidate.time_seconds >= request.requested_end {
                 candidate.integration_budget = Default::default();
             }
             crate::solver::replay_profile::accepted(
                 candidate.time_seconds - advancing.accepted().time_seconds,
             );
+            if localized_events.is_some() {
+                advancing.commit_owned_candidate(candidate);
+                diagnostic = Diagnostic {
+                    status: Status::Partial,
+                    reason: "Protection threshold reached; world acknowledgement required".into(),
+                };
+                break;
+            }
             if cursor
                 .port_edge
                 .is_some_and(|edge| candidate.time_seconds > edge)
@@ -1672,20 +1392,7 @@ impl CircuitSession {
                 self.kernel.record_opening_pulses();
             }
         }
-        if unlimited {
-            // Bound telemetry counts to the range of Java's signed integers.
-            let limit = i32::MAX as u32;
-            work.attempted_steps = work.attempted_steps.min(limit);
-            work.accepted_steps = work.accepted_steps.min(work.attempted_steps);
-            work.rejected_steps = work
-                .rejected_steps
-                .min(work.attempted_steps - work.accepted_steps);
-            work.localization_trials = work.localization_trials.min(limit);
-        }
-        work.discarded_steps = work
-            .attempted_steps
-            .saturating_sub(work.accepted_steps)
-            .saturating_sub(work.rejected_steps);
+        finish_work(&mut work, request.is_unlimited());
         cursor.errors = crate::solver::progress::errors();
         crate::solver::progress::complete(self.accepted().time_seconds, work, &diagnostic);
         let result = Accepted {

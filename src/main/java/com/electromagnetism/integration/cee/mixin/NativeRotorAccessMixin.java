@@ -51,7 +51,6 @@ public abstract class NativeRotorAccessMixin extends KineticBlockEntity implemen
         }
         if(load!=previousLoad)sendData();
     }
-    @Unique private CompoundTag electromagnetism$legacy = new CompoundTag();
     protected NativeRotorAccessMixin(BlockEntityType<?> type, BlockPos pos, BlockState state) { super(type, pos, state); }
     @Override public float electromagnetism$shaftSpeedRpm() { return ((KineticBlockEntity)(Object)this).getSpeed(); }
     @Inject(method = "lazyTick()V", at = @At("HEAD"), cancellable = true)
@@ -71,18 +70,14 @@ public abstract class NativeRotorAccessMixin extends KineticBlockEntity implemen
         cir.setReturnValue(load);
     }
     @Inject(method = "read", at = @At("TAIL"))
-    private void electromagnetism$preserveLegacy(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket, CallbackInfo ci) {
+    private void electromagnetism$readRotor(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket, CallbackInfo ci) {
         if(clientPacket)((KineticBlockEntityAccessor)(Object)this).electromagnetism$setLastStressApplied(tag.getFloat("NativeRotorStress"));
-        electromagnetism$legacy = new CompoundTag();
         electromagnetism$invalidIdentity=tag.contains("NativeRotorIdentity")&&!tag.hasUUID("NativeRotorIdentity")?tag.get("NativeRotorIdentity").copy():null;
         if(tag.hasUUID("NativeRotorIdentity"))electromagnetism$rotorId=tag.getUUID("NativeRotorIdentity");
-        if (tag.contains("ELECTROMAGNETISM$FractionalMagnets"))
-            electromagnetism$legacy.put("ELECTROMAGNETISM$FractionalMagnets", tag.get("ELECTROMAGNETISM$FractionalMagnets").copy());
     }
     @Inject(method = "write", at = @At("TAIL"))
-    private void electromagnetism$saveLegacy(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket, CallbackInfo ci) {
+    private void electromagnetism$writeRotor(CompoundTag tag, HolderLookup.Provider registries, boolean clientPacket, CallbackInfo ci) {
         if(clientPacket)tag.putFloat("NativeRotorStress",((KineticBlockEntityAccessor)(Object)this).electromagnetism$getLastStressApplied());
-        tag.merge(electromagnetism$legacy.copy());
         if(electromagnetism$invalidIdentity!=null)tag.put("NativeRotorIdentity",electromagnetism$invalidIdentity.copy());else tag.putUUID("NativeRotorIdentity",electromagnetism$rotorId);
     }
 }

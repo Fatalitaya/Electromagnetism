@@ -58,7 +58,82 @@ struct StageTotals {
     integration_budget: crate::state::WindowBudget,
 }
 
+fn integrate_branch_energy(
+    energy: &mut EnergyLedger,
+    branch: &DcBranch,
+    before: &dc::BranchOperatingPoint,
+    after: &dc::BranchOperatingPoint,
+    quadrature_seconds: f64,
+    backward_euler: bool,
+) {
+    energy.stored_joules += after.stored_joules;
+    energy.dissipated_joules += quadrature_seconds * after.dissipated_watts;
+    match branch.element {
+        Element::Windings(model) if backward_euler => {
+            energy.numerical_damping_joules += model.energy(
+                after.local_values[2] - before.local_values[2],
+                after.local_values[4] - before.local_values[4],
+            );
+        }
+        Element::Bipolar(_) | Element::Mosfet(_) if backward_euler => {
+            let (return_cap, output_cap) = branch.element.control_capacitances().unwrap();
+            let a = &before.local_values;
+            let b = &after.local_values;
+            energy.numerical_damping_joules +=
+                0.5 * return_cap * ((b[3] - b[1]) - (a[3] - a[1])).powi(2)
+                    + 0.5 * output_cap * ((b[3] - b[0]) - (a[3] - a[0])).powi(2);
+        }
+        Element::DcVoltageSource { .. }
+        | Element::SineVoltageSource { .. }
+        | Element::ShaftBoundary { .. }
+        | Element::AcShaft { .. }
+        | Element::FieldShaft { .. }
+        | Element::FieldAcShaft { .. } => {
+            energy.integrate_external_power(after.absorbed_watts, quadrature_seconds);
+        }
+        Element::Impulse { .. } | Element::Audio(_) | Element::Broadcast(_) => {
+            let external = after.absorbed_watts - after.dissipated_watts;
+            energy.integrate_external_power(external, quadrature_seconds);
+        }
+        Element::Capacitor { farads }
+        | Element::Diode {
+            junction_farads: farads,
+            ..
+        } if backward_euler => {
+            energy.numerical_damping_joules +=
+                0.5 * farads * (after.voltage - before.voltage).powi(2)
+        }
+        Element::Inductor { henries } if backward_euler => {
+            energy.numerical_damping_joules +=
+                0.5 * henries * (after.current - before.current).powi(2)
+        }
+        _ => {}
+    }
+}
+
 impl StageTotals {
+    fn settle_energy(
+        &mut self,
+        mut energy: EnergyLedger,
+        window_energy: bool,
+    ) -> Result<EnergyLedger, super::SolveError> {
+        let integration_budget = &mut self.integration_budget;
+        if window_energy {
+            integration_budget.work_roundoff = Default::default();
+        } else {
+            let mut lifetime = self.energy;
+            lifetime.stored_joules = energy.stored_joules;
+            integration_budget
+                .work_roundoff
+                .add_transfers(&mut lifetime, &energy);
+            energy = lifetime;
+        }
+        if !energy.is_finite() {
+            return Err(rejected("Non-finite candidate energy ledger").into());
+        }
+        Ok(energy)
+    }
+
     fn from_seed(seed: &AcceptedState) -> Self {
         Self {
             energy: seed.energy,
@@ -679,9 +754,7 @@ impl TransientCircuit {
             }
             std::sync::Arc::new(next)
         };
-        let mut opening_loss_joules = 0.0;
         let mut storage = InitialConditions::new();
-        let mut merged_tracks = std::collections::HashSet::new();
         let mut expected_storage = 0.0;
         let mut changed_storage_parameter = false;
         for branch in &branches {
@@ -693,46 +766,6 @@ impl TransientCircuit {
                         .as_slice(),
                 )
             });
-            // Combine heat from the old potentiometer's 0→1 and 1→2 segments in the tapped track,
-            // which retains the first identity.
-            if let Element::TappedWire(track) = branch.element
-                && let [wiper] = branch.additional_ports.as_slice()
-                && track.ports == 3
-                && branch.positive.device == wiper.device
-                && branch.negative.device == wiper.device
-                && (
-                    branch.positive.terminal,
-                    wiper.terminal,
-                    branch.negative.terminal,
-                ) == (0, 1, 2)
-                && let Some(&first) = self.layout.branch_indices.get(&branch.id)
-                && matches!(self.branches[first].element, Element::ThermalResistor(_))
-                && self.branches[first].positive == branch.positive
-                && self.branches[first].negative == *wiper
-            {
-                let second = self
-                    .branches
-                    .iter()
-                    .position(|old| {
-                        old.positive == *wiper
-                            && old.negative == branch.negative
-                            && matches!(old.element, Element::ThermalResistor(_))
-                            && !layout.branch_indices.contains_key(&old.id)
-                    })
-                    .ok_or_else(|| {
-                        rejected("Missing thermal segment during potentiometer migration")
-                    })?;
-                let points = &self.accepted.operating_point.branches;
-                let heat = points[first].stored_joules + points[second].stored_joules;
-                let rise = heat / track.thermal.heat_capacity_joules_per_kelvin;
-                storage.insert(
-                    branch.id,
-                    crate::state::InitialStorage::TemperatureRiseKelvin(rise),
-                );
-                expected_storage += heat;
-                merged_tracks.insert(self.branches[second].id);
-                continue;
-            }
             let charge = override_charge
                 .filter(|(id, _)| *id == branch.id)
                 .map(|(_, value)| value);
@@ -748,10 +781,7 @@ impl TransientCircuit {
         }
         let mut removed = 0.0;
         for old in &self.accepted.operating_point.branches {
-            if !layout.branch_indices.contains_key(&old.id)
-                && !merged_tracks.contains(&old.id)
-                && old.stored_joules != 0.0
-            {
+            if !layout.branch_indices.contains_key(&old.id) && old.stored_joules != 0.0 {
                 if !export_removed_energy {
                     return Err(rejected(
                         "Removing stored energy requires an explicit destination",
@@ -775,7 +805,7 @@ impl TransientCircuit {
             *rise += joules / body.heat_capacity_joules_per_kelvin;
         }
         expected_storage -= cuts.opening_loss_joules;
-        opening_loss_joules += cuts.opening_loss_joules;
+        let opening_loss_joules = cuts.opening_loss_joules;
         let mut candidate = Self::initialize_at(
             branches,
             Some(&storage),
@@ -828,11 +858,21 @@ impl TransientCircuit {
         if !candidate.accepted.energy.is_finite() {
             return Err(rejected("Non-finite circuit edit energy ledger"));
         }
+        self.transfer_observations(&mut candidate, protection, override_charge.is_some())?;
+        Ok(candidate)
+    }
+
+    fn transfer_observations(
+        &self,
+        candidate: &mut Self,
+        protection: bool,
+        charge_changed: bool,
+    ) -> Result<(), Diagnostic> {
         // Rotor speed feeds back into the speed EMFs on the tick after startup.
         // Keep measuring successive zero crossings across this mechanical update.
         // A wiring or source change still starts a new observation history.
         let mut resistance_changed = false;
-        let continuous_inputs = override_charge.is_none()
+        let continuous_inputs = !charge_changed
             && self.branches.len() == candidate.branches.len()
             && candidate.branches.iter().all(|next| {
                 self.layout.branch_indices.get(&next.id).is_some_and(|&index| {
@@ -884,7 +924,7 @@ impl TransientCircuit {
         });
         candidate.accepted.sampler = sampler;
         candidate.accepted.sampler.reset_output();
-        Ok(candidate)
+        Ok(())
     }
 
     pub(crate) fn validate_probes(
@@ -1843,49 +1883,14 @@ impl TransientCircuit {
             if index % 16 == 0 {
                 super::cooperative::checkpoint().await;
             }
-            energy.stored_joules += after.stored_joules;
-            energy.dissipated_joules += quadrature_seconds * after.dissipated_watts;
-            match branch.element {
-                Element::Windings(model) if backward_euler => {
-                    energy.numerical_damping_joules += model.energy(
-                        after.local_values[2] - before.local_values[2],
-                        after.local_values[4] - before.local_values[4],
-                    );
-                }
-                Element::Bipolar(_) | Element::Mosfet(_) if backward_euler => {
-                    let (return_cap, output_cap) = branch.element.control_capacitances().unwrap();
-                    let a = &before.local_values;
-                    let b = &after.local_values;
-                    energy.numerical_damping_joules +=
-                        0.5 * return_cap * ((b[3] - b[1]) - (a[3] - a[1])).powi(2)
-                            + 0.5 * output_cap * ((b[3] - b[0]) - (a[3] - a[0])).powi(2);
-                }
-                Element::DcVoltageSource { .. }
-                | Element::SineVoltageSource { .. }
-                | Element::ShaftBoundary { .. }
-                | Element::AcShaft { .. }
-                | Element::FieldShaft { .. }
-                | Element::FieldAcShaft { .. } => {
-                    energy.integrate_external_power(after.absorbed_watts, quadrature_seconds);
-                }
-                Element::Impulse { .. } | Element::Audio(_) | Element::Broadcast(_) => {
-                    let external = after.absorbed_watts - after.dissipated_watts;
-                    energy.integrate_external_power(external, quadrature_seconds);
-                }
-                Element::Capacitor { farads }
-                | Element::Diode {
-                    junction_farads: farads,
-                    ..
-                } if backward_euler => {
-                    energy.numerical_damping_joules +=
-                        0.5 * farads * (after.voltage - before.voltage).powi(2)
-                }
-                Element::Inductor { henries } if backward_euler => {
-                    energy.numerical_damping_joules +=
-                        0.5 * henries * (after.current - before.current).powi(2)
-                }
-                _ => {}
-            }
+            integrate_branch_energy(
+                &mut energy,
+                branch,
+                before,
+                after,
+                quadrature_seconds,
+                backward_euler,
+            );
             if before.id != after.id {
                 return Err(
                     rejected("Observation branch identity changed inside an interval").into(),
@@ -1909,20 +1914,7 @@ impl TransientCircuit {
                 return Err(rejected("Non-finite accepted shaft torque integral").into());
             }
         }
-        let integration_budget = &mut totals.integration_budget;
-        if window_energy {
-            integration_budget.work_roundoff = Default::default();
-        } else {
-            let mut lifetime = totals.energy;
-            lifetime.stored_joules = energy.stored_joules;
-            integration_budget
-                .work_roundoff
-                .add_transfers(&mut lifetime, &energy);
-            energy = lifetime;
-        }
-        if !energy.is_finite() {
-            return Err(rejected("Non-finite candidate energy ledger").into());
-        }
+        let energy = totals.settle_energy(energy, window_energy)?;
         if !dense {
             totals
                 .sampler

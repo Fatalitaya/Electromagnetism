@@ -30,7 +30,6 @@ public final class NativeAlternators {
     private final Map<ExcitationStatorDevice,PortId> fieldReturns=new IdentityHashMap<>();
     private final Map<ExcitationStatorDevice,UUID> fieldOwners=new IdentityHashMap<>();
     private final Set<AlternatorRotorBlockEntity> lastRotors=Collections.newSetFromMap(new IdentityHashMap<>());
-    public void restore(List<WorldRecipients.Assembly> saved){identities.restore(saved);}
     public void restoreIdentities(net.minecraft.nbt.ListTag saved){identities.restore(saved);}
     public net.minecraft.nbt.ListTag saveIdentities(){return identities.save();}
     public void completeCapture(){identities.capture(recipients());}

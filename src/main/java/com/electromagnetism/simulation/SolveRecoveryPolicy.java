@@ -11,6 +11,14 @@ final class SolveRecoveryPolicy {
     static final long TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MILLIS);
     private static final int MAX_BACKOFF_EXPONENT = 6;
     private Frame failedInput;
+    private double skippedSeconds;
+
+    double skippedSeconds() { return skippedSeconds; }
+
+    void accepted(double previousSeconds, double startSeconds) {
+        double gapSeconds = startSeconds - previousSeconds;
+        if (previousSeconds > 0 && gapSeconds > 1e-12) skippedSeconds += gapSeconds;
+    }
     private long retryTick;
     private int failures;
     private Diagnostic lastFault;

@@ -20,6 +20,7 @@ public final class CeeNativeWorld implements AutoCloseable {
     private JniSimulationBackend backend;
     private FaultDomainManager coordinator;
     private CompoundTag retained;
+    private Tag invalidRoot;
     private final ListTag quarantinedDomains=new ListTag();
     private final Set<UUID> quarantinedSessions=new HashSet<>();
     private Diagnostic failure;
@@ -57,15 +58,14 @@ public final class CeeNativeWorld implements AutoCloseable {
             coordinator=new FaultDomainManager(backend,null);
             if(retained!=null) {
                 NativeWorldPersistence.restoreDomains(retained,coordinator,quarantinedDomains,quarantinedSessions);
-                deferredEffects.restore(retained.getList("DeferredEffects",Tag.TAG_COMPOUND));
-                delivery.restoreEvents(retained.getList("ConfirmedEvents",Tag.TAG_COMPOUND));
-                if(retained.contains("AssemblyIdentities",Tag.TAG_LIST))alternators.restoreIdentities(retained.getList("AssemblyIdentities",Tag.TAG_COMPOUND));
+                deferredEffects.restore(NativeWorldPersistence.records(retained, "DeferredEffects"));
+                delivery.restoreEvents(NativeWorldPersistence.records(retained, "ConfirmedEvents"));
+                alternators.restoreIdentities(NativeWorldPersistence.records(retained, "AssemblyIdentities"));
             }
             delivery.retainPendingEvents(coordinator,quarantinedSessions);
             var recorded=coordinator.lastRecordedFrame();
             latest=recorded;
-            if(retained!=null)inputs.retainedCircuits.restore(retained.getList("DeviceCircuits",Tag.TAG_COMPOUND),recorded);
-            if(recorded!=null && (retained==null || !retained.contains("AssemblyIdentities",Tag.TAG_LIST)))alternators.restore(recorded.recipients().assemblies());
+            if(retained!=null)inputs.retainedCircuits.restore(NativeWorldPersistence.records(retained, "DeviceCircuits"),recorded);
         } catch(RuntimeException invalid) {
             coordinator=null;
             try {backend.close();}catch(RuntimeException cleanup){invalid.addSuppressed(cleanup);}
@@ -73,11 +73,19 @@ public final class CeeNativeWorld implements AutoCloseable {
             faults.report("Restoring electrical world "+infrastructure.level.dimension().location(),failure,invalid);
         }
     }
-    public void restore(CompoundTag tag) {
-        if(coordinator!=null || retained!=null)throw new IllegalStateException("Native world already has an owner");
+    public void restore(Tag raw) {
+        if(coordinator!=null || retained!=null || invalidRoot!=null)throw new IllegalStateException("Native world already has an owner");
+        if (!(raw instanceof CompoundTag tag)) {
+            invalidRoot = raw.copy();
+            failure = new Diagnostic(Status.UNAVAILABLE, "Malformed electrical world record, expected compound tag");
+            faults.report("Restoring electrical world " + infrastructure.level.dimension().location(), failure,
+                    new IllegalArgumentException(failure.reason()));
+            return;
+        }
         retained=tag.copy();
         try {
-            if(tag.contains("Environment",Tag.TAG_COMPOUND))environment.restore(tag.getCompound("Environment"));
+            if (!tag.contains("Environment", Tag.TAG_COMPOUND)) throw new IllegalArgumentException("Missing saved environment");
+            environment.restore(tag.getCompound("Environment"));
         } catch(IllegalArgumentException | IllegalStateException invalid) {
             failure=new Diagnostic(Status.UNAVAILABLE,"Native environment restore failed: "+invalid.getMessage());
             faults.report("Restoring electrical environment "+infrastructure.level.dimension().location(),failure,invalid);
@@ -139,7 +147,7 @@ public final class CeeNativeWorld implements AutoCloseable {
         coordinator.beginWorldTick(worldTick,captureStartedNanos);
         var frame=capture();
         long mutations=delivery.worldMutations();
-        if(coordinator.readyForDelivery())coordinator.endTick(frame,delivery);
+        if(coordinator.readyForDelivery())coordinator.resumeDelivery(frame,delivery);
         if (coordinator.deliveryBlocked()) {
             delivery.invalidateFaultedRecipients(frame, coordinator.faultedRecipients());
             infrastructure.setDirty();
@@ -195,7 +203,8 @@ public final class CeeNativeWorld implements AutoCloseable {
         }
         return touched;
     }
-    public CompoundTag save() {
+    public Tag save() {
+        if (invalidRoot != null) return invalidRoot.copy();
         if(closed)return retained==null?null:retained.copy();
         if(failure!=null || coordinator==null || backend.availability().status()!=Status.READY)return retained==null?null:retained.copy();
         var saved=coordinator.checkpoint();

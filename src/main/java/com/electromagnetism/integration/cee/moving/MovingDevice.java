@@ -125,7 +125,7 @@ final class MovingDevice {
             for (var slot : holder.electromagnetism$slots()) {
                 String key = slot.positive() == 1 ? "First" : "Second";
                 data.putString(key + "Kind", slot.kind());
-                data.putUUID(key + "Branch", BranchIds.branchId(device, "fuse-holder/" + slot.identity()));
+                data.putUUID(key + "Branch", BranchIds.fuseSlot(device, slot.identity()));
                 if (slot.kind().equals("switch")) terminals.add(new PortId(id, 4 + slot.positive()));
             }
             context.descriptors().set(0, new DeviceInput(id, "ports", terminals, Map.of()));
@@ -143,18 +143,7 @@ final class MovingDevice {
 
     static MovingDevice read(CompoundTag tag) {
         var model = JSON.fromJson(tag.getString("Model"), Model.class);
-        var data = tag.copy();
-        // Already assembled switches may still carry the original four pins.
-        if ("electromagnetism:reversing_switch".equals(data.getString("Type")) && model.pins().size() == 4) {
-            var pins = new LinkedHashMap<Integer, PortId>();
-            for (int pin = 0; pin < ReversingSwitchDevice.TERMINALS; pin++)
-                pins.put(pin, new PortId(model.id(), pin));
-            var input = new DeviceInput(model.id(), "ports", List.copyOf(pins.values()), Map.of());
-            model = new Model(model.id(), List.of(input), model.branches(), pins,
-                    model.channels(), model.shafts(), model.fuses());
-            data.putString("Model", JSON.toJson(model));
-        }
-        return new MovingDevice(model, data);
+        return new MovingDevice(model, tag.copy());
     }
 
     CompoundTag save() {
@@ -391,6 +380,8 @@ final class MovingDevice {
 
     void emit(BlockState state, List<Branch> result) {
         if (damaged) return;
+        if (state.getBlock() instanceof ReversingSwitchBlock && model.pins().size() != ReversingSwitchDevice.TERMINALS)
+            throw new IllegalArgumentException("Invalid moving reversing switch terminal layout for " + id());
         for (var branch : model.branches()) {
             branch = configured(branch);
             var start = branch.positive();

@@ -4,6 +4,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import com.electromagnetism.simulation.SimulationCoordinator.Frame;
 import com.electromagnetism.simulation.SolveScheduler.Completion;
+import com.electromagnetism.simulation.SolveScheduler.Candidate;
 import com.electromagnetism.simulation.SolveScheduler.LiveRequest;
 import static com.electromagnetism.simulation.SimulationProtocol.*;
 
@@ -16,7 +17,7 @@ final class TickTransaction {
     private record Expired(CompletableFuture<Completion> task, LiveRequest request) implements State {}
 
     private State state = Idle.INSTANCE;
-    private Completion retained;
+    private Candidate retained;
 
     boolean active() { return state instanceof Active; }
     boolean isolated() { return state instanceof Expired; }
@@ -38,6 +39,24 @@ final class TickTransaction {
         state = new Active(Objects.requireNonNull(task), request, submitted, null);
     }
 
+    /** Closing must not race a late worker or release a handle with an unresolved decision. */
+    void drain(SimulationBackend backend) {
+        if (state instanceof Expired late) {
+            late.task.handle((result, failure) -> null).join();
+            reap(backend);
+        }
+        if (active()) {
+            task().handle((result, failure) -> null).join();
+            var trial = prepared();
+            if (trial != null) {
+                if (decision() == null) decide(TickDecision.discard(trial));
+                confirm(backend);
+            }
+            finish();
+        }
+        releaseRetained(backend);
+    }
+
     void expire() {
         var active = (Active) state;
         state = new Expired(active.task, Objects.requireNonNull(active.request));
@@ -47,14 +66,14 @@ final class TickTransaction {
         var task = ((Expired) state).task;
         if (!task.isCompletedExceptionally()) {
             var late = task.join();
-            if (late.stagedBase() != null) TickDecision.discard(late).confirm(backend);
+            if (late instanceof Candidate trial) TickDecision.discard(trial).confirm(backend);
         }
         releaseRetained(backend);
         state = Idle.INSTANCE;
     }
 
-    Completion prepared() {
-        return ready() && !task().isCompletedExceptionally() ? task().join() : null;
+    Candidate prepared() {
+        return ready() && !task().isCompletedExceptionally() && task().join() instanceof Candidate trial ? trial : null;
     }
 
     TickDecision decision() {
@@ -76,10 +95,10 @@ final class TickTransaction {
         state = Idle.INSTANCE;
     }
 
-    void shorten(Completion trial, SimulationBackend backend) {
+    void shorten(Candidate trial, SimulationBackend backend) {
         if (decision() != null && decision().accept())
             throw new SimulationFailure(Status.REJECTED, "Cannot shorten a confirmed boundary");
-        if (retained == null && backend.retainsTicks()) {
+        if (retained == null) {
             backend.retainTick(trial.stagedBase(), trial.observations().accepted().revision(), false);
             retained = trial;
         } else {

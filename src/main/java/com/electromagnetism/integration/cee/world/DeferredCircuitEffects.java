@@ -231,17 +231,26 @@ final class DeferredCircuitEffects {
             var tag = (CompoundTag)value;
             UUID session = tag.getUUID("Session"), eventId = tag.getUUID("Event");
             UUID branch = tag.getUUID("Branch");
+            NativeWorldPersistence.requireFields(tag, Tag.TAG_DOUBLE, "Time", "Temperature", "StoredJoules");
             var effect = new ProtectionEvent(eventId,branch,tag.getDouble("Time"),tag.getDouble("Temperature"),
                     tag.getDouble("StoredJoules"),EventAction.valueOf(tag.getString("Action")));
             PendingEffect damage;
-            if (tag.contains("First", Tag.TAG_LONG)) {
+            if (tag.contains("First") == tag.contains("Instance"))
+                throw new IllegalArgumentException("Ambiguous deferred protection target");
+            if (tag.contains("First")) {
+                NativeWorldPersistence.requireFields(tag, Tag.TAG_LONG, "First", "Second");
+                NativeWorldPersistence.requireFields(tag, Tag.TAG_INT, "FirstTerminal", "SecondTerminal");
+                NativeWorldPersistence.requireFields(tag, Tag.TAG_BYTE, "Catenary");
                 var wire = new WorldRecipients.Wire(tag.getLong("First"), tag.getInt("FirstTerminal"),
                         tag.getLong("Second"), tag.getInt("SecondTerminal"), tag.getBoolean("Catenary"));
                 var strands = new HashSet<UUID>();
-                for (var strand : tag.getList("Strands", Tag.TAG_INT_ARRAY)) strands.add(NbtUtils.loadUUID(strand));
+                for (var strand : tag.getList("Strands", Tag.TAG_INT_ARRAY))
+                    if (!strands.add(NbtUtils.loadUUID(strand))) throw new IllegalArgumentException("Duplicate damaged conductor");
                 if (!strands.contains(branch)) throw new IllegalArgumentException("Missing damaged conductor");
                 damage = new PendingEffect(new EventKey(session,eventId,null), branch, null, 0, false, effect, wire, Set.copyOf(strands));
             } else {
+                NativeWorldPersistence.requireFields(tag, Tag.TAG_LONG, "Generation", "Position");
+                NativeWorldPersistence.requireFields(tag, Tag.TAG_BYTE, "WholeDevice");
                 var owner = new DeviceId(tag.getUUID("Instance"), tag.getLong("Generation"));
                 damage = new PendingEffect(new EventKey(session,eventId,owner), branch, owner, tag.getLong("Position"), tag.getBoolean("WholeDevice"), effect, null, effect.action()==EventAction.DAMAGE ? Set.of(branch) : Set.of());
             }

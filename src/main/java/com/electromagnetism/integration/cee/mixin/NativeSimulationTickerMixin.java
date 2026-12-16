@@ -40,8 +40,8 @@ public abstract class NativeSimulationTickerMixin implements CeeSimulationAccess
     @Override public CeeInputInventory electromagnetism$inspectInputs() {
         var capture=electromagnetism$captureInputs();return new CeeInputInventory(capture.devices(),capture.blockers());
     }
-    @Override public net.minecraft.nbt.CompoundTag electromagnetism$saveNative(){return electromagnetism$world().save();}
-    @Override public void electromagnetism$restoreNative(net.minecraft.nbt.CompoundTag state){electromagnetism$world().restore(state);}
+    @Override public net.minecraft.nbt.Tag electromagnetism$saveNative(){return electromagnetism$world().save();}
+    @Override public void electromagnetism$restoreNative(net.minecraft.nbt.Tag state){electromagnetism$world().restore(state);}
     @Override public void electromagnetism$closeNative(){electromagnetism$world().close();}
     @Override public java.util.OptionalDouble electromagnetism$displayCurrent(java.util.UUID branch){return electromagnetism$world().displayCurrent(branch);}
     @Override public java.util.Optional<com.electromagnetism.simulation.SimulationProtocol.Reading> electromagnetism$reading(java.util.UUID branch){return electromagnetism$world().reading(branch);}

@@ -7,9 +7,29 @@ import static com.electromagnetism.simulation.SimulationProtocol.*;
 
 final class NativeWorldPersistence {
     private NativeWorldPersistence() {}
+    static void requireFields(CompoundTag tag, int type, String... keys) {
+        for (String key : keys) {
+            if (!tag.contains(key, type))
+                throw new IllegalArgumentException("Missing or invalid electrical field: " + key);
+        }
+    }
+
+    static ListTag records(CompoundTag tag, String key) {
+        if (!(tag.get(key) instanceof ListTag list) || (!list.isEmpty() && list.getElementType() != Tag.TAG_COMPOUND))
+            throw new IllegalArgumentException("Missing or invalid electrical records: " + key);
+        return list;
+    }
+
+    static Revision revision(CompoundTag tag) {
+        requireFields(tag, Tag.TAG_LONG, "Topology", "Parameters", "Sequence");
+        if (!tag.hasUUID("Session"))
+            throw new IllegalArgumentException("Incomplete electrical revision");
+        return new Revision(tag.getUUID("Session"), tag.getLong("Topology"), tag.getLong("Parameters"), tag.getLong("Sequence"));
+    }
+
     static void restoreDomains(CompoundTag retained,FaultDomainManager coordinator,
                                ListTag quarantinedDomains,Set<UUID> quarantinedSessions) {
-        var records=retained.getList("Domains",Tag.TAG_COMPOUND);
+        var records=records(retained, "Domains");
         if(records.isEmpty())throw new IllegalArgumentException("Invalid saved fault domains");
         var sessionCounts=new HashMap<UUID,Integer>();
         var memberCounts=new HashMap<DeviceId,Integer>();
@@ -18,8 +38,10 @@ final class NativeWorldPersistence {
             if(record.hasUUID("Session"))sessionCounts.merge(record.getUUID("Session"),1,Integer::sum);
             try {
                 var members=NativeWorldPersistence.members(record);
-                if(members!=null)members.forEach(id->memberCounts.merge(id,1,Integer::sum));
-            } catch(RuntimeException invalid) {   }
+                members.forEach(id->memberCounts.merge(id,1,Integer::sum));
+            } catch (RuntimeException invalid) {
+                // Quarantine the original record during the restore pass below.
+            }
         }
         for(var value:records) {
             var record=(CompoundTag)value;
@@ -27,7 +49,7 @@ final class NativeWorldPersistence {
             try {
                 members=NativeWorldPersistence.members(record);
                 if(record.hasUUID("Session") && sessionCounts.get(record.getUUID("Session"))==1
-                        && (members==null || members.stream().noneMatch(id->memberCounts.get(id)>1))) {
+                        && members.stream().noneMatch(id->memberCounts.get(id)>1)) {
                     coordinator.restore(NativeWorldPersistence.decodeDomain(record,members));
                     continue;
                 }
@@ -41,10 +63,11 @@ final class NativeWorldPersistence {
     }
 
     private static Set<DeviceId> members(CompoundTag domain) {
-        if(!(domain.get("Members") instanceof ListTag list) || (!list.isEmpty() && list.getElementType()!=Tag.TAG_COMPOUND))return null;
         var members=new HashSet<DeviceId>();
-        for(var member:domain.getList("Members",Tag.TAG_COMPOUND)) {
+        for(var member:records(domain, "Members")) {
             var id=(CompoundTag)member;
+            if (!id.hasUUID("Instance") || !id.contains("Generation", Tag.TAG_LONG))
+                throw new IllegalArgumentException("Incomplete saved device identity");
             if(!members.add(new DeviceId(id.getUUID("Instance"),id.getLong("Generation"))))
                 throw new IllegalArgumentException("Duplicate saved fault-domain member");
         }
@@ -52,30 +75,29 @@ final class NativeWorldPersistence {
     }
 
     static FaultDomainManager.SavedDomain decodeDomain(CompoundTag domain,Set<DeviceId> members) {
-        var revision=new Revision(domain.getUUID("Session"),domain.getLong("Topology"),domain.getLong("Parameters"),domain.getLong("Sequence"));
-        var payload=domain.getByteArray("State");
-        double clock=com.electromagnetism.simulation.JniSimulationBackend.snapshotClock(payload,revision);
-        if(domain.contains("AcceptedTime") && domain.getDouble("AcceptedTime")!=clock)
-            throw new IllegalArgumentException("Inconsistent saved physical clock");
-        boolean boundary=domain.contains("TickBoundary",Tag.TAG_BYTE_ARRAY);
-        return new FaultDomainManager.SavedDomain(new Snapshot(revision,clock,payload),
-                domain.getByteArray(boundary?"TickBoundary":"InputHistory"),boundary,members);
+        var revision = revision(domain);
+        requireFields(domain, Tag.TAG_DOUBLE, "AcceptedTime");
+        requireFields(domain, Tag.TAG_BYTE_ARRAY, "State", "TickBoundary");
+        var snapshot = new Snapshot(revision, domain.getDouble("AcceptedTime"), domain.getByteArray("State"));
+        // JNI restore validates the revision and accepted time against the native payload.
+        return new FaultDomainManager.SavedDomain(snapshot, domain.getByteArray("TickBoundary"), members);
     }
+
     static CompoundTag encodeDomains(FaultDomainManager.Saved saved) {
         var tag=new CompoundTag();var domains=new ListTag();
         for(var savedDomain:saved.domains()) {
             var snapshot=savedDomain.snapshot();var revision=snapshot.revision();var domain=new CompoundTag();
             domain.putUUID("Session",revision.session());domain.putLong("Topology",revision.topology());domain.putLong("Parameters",revision.parameters());domain.putLong("Sequence",revision.sequence());
-            if(savedDomain.members()!=null) {
-                var members=new ListTag();
-                for(var member:savedDomain.members()) {
-                    var id=new CompoundTag();
-                    id.putUUID("Instance",member.instance());id.putLong("Generation",member.generation());members.add(id);
-                }
-                domain.put("Members",members);
+            var members = new ListTag();
+            for (var member : savedDomain.members()) {
+                var id = new CompoundTag();
+                id.putUUID("Instance", member.instance());
+                id.putLong("Generation", member.generation());
+                members.add(id);
             }
+            domain.put("Members", members);
             domain.putDouble("AcceptedTime",snapshot.acceptedTime());
-            domain.putByteArray("State",snapshot.payload());domain.putByteArray(savedDomain.tickBoundary()?"TickBoundary":"InputHistory",savedDomain.history());domains.add(domain);
+            domain.putByteArray("State",snapshot.payload());domain.putByteArray("TickBoundary",savedDomain.boundary());domains.add(domain);
         }
         tag.put("Domains",domains);
         return tag;

@@ -30,9 +30,7 @@ pub(crate) struct SolveBudget {
     pub(super) mode: OperatingMode,
     pub(crate) accepted_steps: u32,
     pub(super) boundary_until: f64,
-    // Only the first trial after reconciliation can see the fast relaxation
-    // caused by retiring legacy junction charge or replacing a clamp.
-    pub(crate) reconciled_at: Option<f64>,
+    pub(crate) nonlinear_restart_at: Option<f64>,
     pub(super) update_at: Option<f64>,
     // Right-hand operating point already reconciled for a motor drive input.
     pub(crate) motor_input_at: Option<f64>,

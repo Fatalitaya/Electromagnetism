@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.world;
 
+import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.integration.cee.device.NativeFuseHolder;
 import com.electromagnetism.integration.cee.device.NativeLamp;
 import com.electromagnetism.integration.cee.display.NativeBulbDisplay;
@@ -37,7 +38,7 @@ final class DeviceProtection {
 
     static boolean apply(InfrastructureSavedData infrastructure, SimulatedDevice device, ProtectionEvent event) {
         if(device instanceof NativeFuseHolder holder) {
-            var owned=holder.electromagnetism$slots().stream().filter(part->event.branch().equals(branchId(device,"fuse-holder/"+part.identity())))
+            var owned=holder.electromagnetism$slots().stream().filter(part->event.branch().equals(BranchIds.fuseSlot(device, part.identity())))
                     .findFirst();
             if(owned.isEmpty())return false;
             holder.electromagnetism$slotBurn(owned.get().identity());

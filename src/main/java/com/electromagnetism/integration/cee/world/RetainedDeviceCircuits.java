@@ -98,11 +98,15 @@ final class RetainedDeviceCircuits {
         frame.branches().forEach(b -> branches.put(b.id(),b));
         for (var value : records) {
             var tag = (CompoundTag)value;
+            NativeWorldPersistence.requireFields(tag, Tag.TAG_LONG, "Generation");
+            NativeWorldPersistence.requireFields(tag, Tag.TAG_INT_ARRAY, "Pins");
+            if (!(tag.get("Branches") instanceof ListTag saved) || (!saved.isEmpty() && saved.getElementType() != Tag.TAG_INT_ARRAY))
+                throw new IllegalArgumentException("Invalid saved device circuit branches");
             var id = new DeviceId(tag.getUUID("Owner"),tag.getLong("Generation"));
             var input = devices.get(id);
             if (input == null) continue;
             var members = new ArrayList<Branch>();
-            for (var branch : tag.getList("Branches",Tag.TAG_INT_ARRAY)) members.add(branches.get(NbtUtils.loadUUID(branch)));
+            for (var branch : saved) members.add(branches.get(NbtUtils.loadUUID(branch)));
             if (members.contains(null)) continue;
             var pins = Arrays.stream(tag.getIntArray("Pins")).boxed().toList();
             if (pins.stream().anyMatch(pin -> !input.ports().contains(new PortId(id,pin)))) continue;

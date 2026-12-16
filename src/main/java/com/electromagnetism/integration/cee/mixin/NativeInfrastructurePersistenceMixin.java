@@ -15,7 +15,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 /** Save wire identities and the native checkpoint at the same infrastructure save boundary. */
 @Mixin(value=InfrastructureSavedData.class,remap=false)
 public abstract class NativeInfrastructurePersistenceMixin {
-    @org.spongepowered.asm.mixin.Unique private CompoundTag electromagnetism$frozen;
+    @org.spongepowered.asm.mixin.Unique private Tag electromagnetism$frozen;
     @Inject(method="registerOrUpdateNodes", at=@At("RETURN"))
     private void electromagnetism$nodeBindings(net.minecraft.core.BlockPos pos,java.util.List<Integer> nodes,
             org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
@@ -41,14 +41,14 @@ public abstract class NativeInfrastructurePersistenceMixin {
     private void electromagnetism$save(CompoundTag tag,HolderLookup.Provider provider,CallbackInfoReturnable<CompoundTag> cir) {
         var sd=(InfrastructureSavedData)(Object)this;var result=cir.getReturnValue();
         wireIdentities(sd,result,false);
-        CompoundTag state=electromagnetism$frozen;
+        Tag state=electromagnetism$frozen;
         if (state!=null) result.put("ElectromagnetismCircuit",state);
     }
     @Inject(method="load(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/nbt/CompoundTag;)Lcom/george_vi/electroenergetics/simulation/infrastructure/InfrastructureSavedData;",at=@At("RETURN"))
     private static void electromagnetism$load(ServerLevel level,CompoundTag tag,CallbackInfoReturnable<InfrastructureSavedData> cir) {
         var sd=cir.getReturnValue();wireIdentities(sd,tag,true);
-        if(tag.contains("ElectromagnetismCircuit",Tag.TAG_COMPOUND))
-            ((CeeSimulationAccess)sd.ticker).electromagnetism$restoreNative(tag.getCompound("ElectromagnetismCircuit"));
+        if(tag.contains("ElectromagnetismCircuit"))
+            ((CeeSimulationAccess)sd.ticker).electromagnetism$restoreNative(tag.get("ElectromagnetismCircuit"));
         com.electromagnetism.integration.cee.world.RetiredScopes.detach(sd);
     }
     @Inject(method="setConnectionData(Lcom/george_vi/electroenergetics/foundation/nodes/InWorldNodeConnection;Lcom/george_vi/electroenergetics/simulation/infrastructure/WireData;)V",at=@At("HEAD"))

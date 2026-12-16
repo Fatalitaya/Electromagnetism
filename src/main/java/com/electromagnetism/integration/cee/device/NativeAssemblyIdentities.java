@@ -7,7 +7,6 @@ import java.util.*;
 final class NativeAssemblyIdentities {
     private List<WorldRecipients.Assembly> captured=List.of();
 
-    void restore(List<WorldRecipients.Assembly> saved) {captured=List.copyOf(saved);}
 
     Map<UUID,WorldRecipients.Assembly> plan(List<List<UUID>> components) {
         var candidates=new HashMap<UUID,WorldRecipients.Assembly>();

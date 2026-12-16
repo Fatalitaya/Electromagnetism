@@ -3,32 +3,13 @@ package com.electromagnetism.integration.cee.world;
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.CeeSimulationAccess;
 import com.electromagnetism.integration.cee.device.NativeAlternators;
-import com.electromagnetism.integration.cee.device.NativeConverterBoundary;
-import com.electromagnetism.integration.cee.device.NativeFuseHolder;
-import com.electromagnetism.integration.cee.device.NativeLamp;
-import com.electromagnetism.integration.cee.device.NativeMotorBoundary;
 import com.electromagnetism.integration.cee.device.NativePanels;
-import com.electromagnetism.integration.cee.device.NativePumpBoundary;
 import com.electromagnetism.integration.cee.device.NativeRotorBoundary;
-import com.electromagnetism.integration.cee.display.NativeBulbDisplay;
-import com.electromagnetism.integration.cee.display.NativeBuzzerDisplay;
-import com.electromagnetism.integration.cee.display.NativeCellDisplay;
-import com.electromagnetism.integration.cee.display.NativeEnergyDisplay;
-import com.electromagnetism.integration.cee.display.NativeFrequencyDisplay;
-import com.electromagnetism.integration.cee.display.NativeGauge;
-import com.electromagnetism.integration.cee.display.NativeHeaterDisplay;
-import com.electromagnetism.integration.cee.display.NativeHvDisplay;
-import com.electromagnetism.integration.cee.display.NativeIndicatorDisplay;
-import com.electromagnetism.integration.cee.display.NativeRegulatorDisplay;
-import com.electromagnetism.integration.cee.display.NativeSynchroscopeDisplay;
-import com.electromagnetism.integration.cee.display.NativeTransformerDisplay;
 import com.electromagnetism.integration.cee.train.NativeTrains;
 import com.electromagnetism.integration.cee.wire.NativeConductors;
 
 import com.electromagnetism.simulation.*;
 import com.electromagnetism.integration.cee.display.RmsDisplayWindow;
-import com.electromagnetism.content.electromechanics.AcMotorBlockEntity;
-import com.electromagnetism.content.thermal.heater.HeatingCoilDevice;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.*;
 import com.george_vi.electroenergetics.simulation.infrastructure.*;
@@ -115,8 +96,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             var id=entry.getKey();
             if(!Objects.equals(entry.getValue(),frame.recipients().mechanicalNetworks().get(id))) {
                 var device=resolve(latest.recipients(),id);
-                if(device!=null && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor)motor.electromagnetism$motor(0,0,0,0,false);
-                if(device!=null && infrastructure.level.getBlockEntity(device.pos) instanceof AcMotorBlockEntity motor)motor.stopElectricalDrive();
+                if (device != null) MotorDelivery.invalidate(infrastructure.level.getBlockEntity(device.pos));
             }
         }
         // Preserve accepted observations across later input changes, including speed changes after
@@ -132,30 +112,13 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         for(var device:infrastructure.deviceSD.getDevices()) {
             if(faulted!=null && (!(device instanceof CeeDeviceIdentity identity) || !faulted.contains(identity.electromagnetism$nativeIdentity())))continue;
             if(!infrastructure.level.getChunkSource().hasChunk(device.pos.getX()>>4,device.pos.getZ()>>4))continue;
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeConverterBoundary converter)converter.electromagnetism$displayPower(0);
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativePumpBoundary pump)pump.electromagnetism$displayPower(OptionalDouble.empty());
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeRegulatorDisplay regulator)regulator.electromagnetism$displayRegulator(0,0,0);
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.content.electromechanics.excitation.ExcitationStatorBlockEntity field)field.nativeUnavailable();
-            if(device instanceof NativeFuseHolder holder)holder.electromagnetism$slotsUnavailable();
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeCellDisplay cell)cell.electromagnetism$cellsUnavailable();
-            if(revokeMechanical && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor)motor.electromagnetism$motor(0,0,0,0,false);
-            if(revokeMechanical && infrastructure.level.getBlockEntity(device.pos) instanceof AcMotorBlockEntity motor)motor.stopElectricalDrive();
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeHvDisplay hv)hv.electromagnetism$arc(0,false);
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeSynchroscopeDisplay sync)sync.electromagnetism$synchroscope(Double.NaN,false);
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeFrequencyDisplay frequency)frequency.electromagnetism$frequency(java.util.OptionalDouble.empty());
-            if(device instanceof NativeLamp lamp)lamp.nativeUnavailable();
-            else if(device instanceof HeatingCoilDevice heater)heater.nativeUnavailable();
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.content.acoustics.bell.ElectricBellBlockEntity bell)bell.nativeUnavailable();
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeIndicatorDisplay indicator)indicator.electromagnetism$indicators(0,0,false);
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeBuzzerDisplay buzzer)buzzer.electromagnetism$buzzer(0,false);
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeBulbDisplay bulb)bulb.electromagnetism$setNativeLight(0,false);
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeHeaterDisplay heater)heater.electromagnetism$heatUnavailable();
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeGauge gauge)gauge.electromagnetism$gaugeUnavailable();
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeTransformerDisplay transformer)transformer.electromagnetism$transformerUnavailable();
-            if(infrastructure.level.getBlockEntity(device.pos) instanceof NativeEnergyDisplay meter)meter.electromagnetism$energyUnavailable();
-            // Invalidate instantaneous displays when an input boundary changes. Existing waveform
-            // history and accepted audio remain usable.
-            if(clearInstrumentHistory && infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.content.instruments.InstrumentBlockEntity instrument)instrument.nativeUnavailable();
+            var entity = infrastructure.level.getBlockEntity(device.pos);
+            StorageDelivery.invalidate(entity);
+            MachineDelivery.invalidate(entity);
+            SwitchDelivery.invalidate(entity, device);
+            if (revokeMechanical) MotorDelivery.invalidate(entity);
+            LoadDelivery.invalidate(entity, device);
+            InstrumentDelivery.invalidate(entity, clearInstrumentHistory);
         }
     }
     private SimulatedDevice resolve(WorldRecipients recipients,DeviceId id) {
@@ -190,8 +153,8 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         for (var event : observations.events()) {
             var receipt = confirmedEvents.get(new EventKey(boundary.revision().session(), event.id()));
             if (receipt != null) {
-                if (receipt.revision() != null && (!receipt.revision().equals(boundary.revision())
-                        || receipt.time() != boundary.end()))
+                if (!receipt.revision().equals(boundary.revision())
+                        || receipt.time() != boundary.end())
                     throw new IllegalStateException("Saved world effect belongs to a different accepted boundary");
                 continue;
             }
@@ -224,15 +187,22 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                 panels.accept(reading,this::displaySample);
                 if(wiresByBranch.containsKey(reading.branch()))displaySample(reading);
                 readings.put(reading.branch(),reading);
-                BranchDisplayDelivery.apply(infrastructure, devicesByBranch.get(reading.branch()), reading,
-                        historical, damageAssemblies, this::displaySample);
+                var owner = devicesByBranch.get(reading.branch());
+                if (owner == null) continue;
+                var entity = infrastructure.level.getBlockEntity(owner.pos);
+                SwitchDelivery.apply(infrastructure, entity, owner, reading, historical, damageAssemblies);
+                LoadDelivery.apply(entity, owner, reading);
+                InstrumentDelivery.apply(entity, owner, reading, this::displaySample);
             }
         }
         var devices = new HashSet<>(devicesByBranch.values());
         for (var device : devices) {
             if (infrastructure.deviceSD.getDevice(device.pos) != device) continue;
-            DeviceDisplayDelivery.apply(infrastructure, device, readings, damageAssemblies,
-                    this::displaySample, observations.accepted());
+            var entity = infrastructure.level.getBlockEntity(device.pos);
+            StorageDelivery.apply(entity, device, readings);
+            MachineDelivery.apply(infrastructure, entity, device, readings, damageAssemblies, this::displaySample);
+            LoadDelivery.apply(entity, device, readings);
+            InstrumentDelivery.apply(entity, device, readings, boundary);
         }
         if (observations.accepted().end() > observations.accepted().start()) {
             for (var device : devices) {
@@ -325,13 +295,10 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         for(var value:events) {
             var tag=(CompoundTag)value;
             var key=new EventKey(tag.getUUID("Session"),tag.getUUID("Event"));
-            var outcome=tag.contains("Outcome") ? EffectOutcome.valueOf(tag.getString("Outcome")) : EffectOutcome.LEGACY_SETTLED;
-            Revision revision=null;
-            if (tag.contains("Topology")) {
-                if (!tag.contains("Parameters") || !tag.contains("Sequence") || !tag.contains("Time"))
-                    throw new IllegalArgumentException("Incomplete saved protection boundary");
-                revision=new Revision(key.session(),tag.getLong("Topology"),tag.getLong("Parameters"),tag.getLong("Sequence"));
-            }
+            var outcome = EffectOutcome.valueOf(tag.getString("Outcome"));
+            var revision = NativeWorldPersistence.revision(tag);
+            if (!tag.contains("Time", Tag.TAG_DOUBLE) || !Double.isFinite(tag.getDouble("Time")) || tag.getDouble("Time") < 0)
+                throw new IllegalArgumentException("Invalid saved protection time");
             if (restored.putIfAbsent(key,new Confirmation(revision,tag.getDouble("Time"),outcome))!=null) throw new IllegalArgumentException("Duplicate saved protection receipt");
         }
         confirmedEvents.clear();confirmedEvents.putAll(restored);
@@ -348,12 +315,10 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             event.putString("Outcome",receipt.outcome().name());
             event.putUUID("Session",key.session());
             event.putUUID("Event",key.event());
-            if (receipt.revision()!=null) {
-                event.putLong("Topology",receipt.revision().topology());
-                event.putLong("Parameters",receipt.revision().parameters());
-                event.putLong("Sequence",receipt.revision().sequence());
-                event.putDouble("Time",receipt.time());
-            }
+            event.putLong("Topology",receipt.revision().topology());
+            event.putLong("Parameters",receipt.revision().parameters());
+            event.putLong("Sequence",receipt.revision().sequence());
+            event.putDouble("Time",receipt.time());
             events.add(event);
         });
         return events;

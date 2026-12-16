@@ -222,7 +222,7 @@ public final class MovingCircuit {
     }
 
     public void capture(Contraption body, List<DeviceInput> inputs, List<Branch> branches,
-                        Set<DeviceId> identities, List<WaveformChannel> channels) {
+                        Set<DeviceId> identities, List<WaveformChannel> channels, Map<DeviceId, List<String>> blockers) {
         owners.clear();
         var bound = new HashSet<BlockPos>();
         var localPorts = new HashSet<PortId>();
@@ -243,7 +243,13 @@ public final class MovingCircuit {
             for (var channel : part.channels())
                 if (localPorts.contains(channel.positive()) && localPorts.contains(channel.negative())) channels.add(channel);
             int start = branches.size();
-            part.emit(info.state(), branches);
+            try {
+                part.emit(info.state(), branches);
+            } catch (IllegalArgumentException invalid) {
+                branches.subList(start, branches.size()).clear();
+                blockers.put(part.id(), List.of("Invalid moving device at " + pos + ": " + invalid.getMessage()));
+                continue;
+            }
             branches.subList(start, branches.size()).removeIf(branch -> !localPorts.contains(branch.positive())
                     || !localPorts.contains(branch.negative()) || !localPorts.containsAll(branch.additionalPorts()));
             for (int i = start; i < branches.size(); i++) owners.put(branches.get(i).id(), pos);
@@ -291,7 +297,7 @@ public final class MovingCircuit {
             var info = entity.getContraption().getBlocks().get(pos);
             if (info != null && info.state().getBlock() instanceof com.george_vi.electroenergetics.content.bulb.BulbBlock) {
                 var light = com.george_vi.electroenergetics.content.bulb.BulbBlock.LIGHT;
-                int value = (int) Math.round(Math.clamp((sample.temperatureKelvin().orElse(293.15) - 293.15) / 300, 0, 1) * 15);
+                int value = (int) Math.round(Math.clamp(com.electromagnetism.integration.cee.display.NativeBulbDisplay.brightness(sample), 0, 1) * 15);
                 if (info.state().getValue(light) != value)
                     entity.setBlock(pos, new StructureBlockInfo(pos, info.state().setValue(light, value), info.nbt()));
             }

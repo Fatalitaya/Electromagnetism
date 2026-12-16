@@ -60,12 +60,12 @@ public record WorldRecipients(Map<DeviceId,Long> positions,Map<UUID,DeviceId> br
             assemblies.add(new Assembly(id,anchor,members,phases,displays));
         }
         var groups=new HashMap<DeviceId,List<DeviceId>>();count=r.count(4096);
-        for(int i=0;i<count;i++){var id=device(r);var members=new ArrayList<DeviceId>();int n=r.count(4096);for(int j=0;j<n;j++)members.add(device(r));groups.put(id,members);}
-        var networks=new HashMap<DeviceId,Long>();count=r.count(4096);for(int i=0;i<count;i++)networks.put(device(r),r.longInteger());
-        var wires=new HashMap<UUID,Wire>();count=r.count(4096);for(int i=0;i<count;i++)wires.put(r.uuid(),new Wire(r.longInteger(),r.integer(),r.longInteger(),r.integer(),r.count(1)==1));
-        var effects=new HashMap<UUID,UUID>();count=r.count(4096);for(int i=0;i<count;i++)effects.put(r.uuid(),r.uuid());
+        for(int i=0;i<count;i++){var id=device(r);var members=new ArrayList<DeviceId>();int n=r.count(4096);for(int j=0;j<n;j++)members.add(device(r));if(groups.put(id,members)!=null)throw new IllegalArgumentException("Duplicate groups entry");}
+        var networks=new HashMap<DeviceId,Long>();count=r.count(4096);for(int i=0;i<count;i++)if(networks.put(device(r),r.longInteger())!=null)throw new IllegalArgumentException("Duplicate networks entry");
+        var wires=new HashMap<UUID,Wire>();count=r.count(4096);for(int i=0;i<count;i++)if(wires.put(r.uuid(),new Wire(r.longInteger(),r.integer(),r.longInteger(),r.integer(),r.count(1)==1))!=null)throw new IllegalArgumentException("Duplicate wires entry");
+        var effects=new HashMap<UUID,UUID>();count=r.count(4096);for(int i=0;i<count;i++)if(effects.put(r.uuid(),r.uuid())!=null)throw new IllegalArgumentException("Duplicate effects entry");
         var blockers=new HashMap<DeviceId,List<String>>();count=r.count(4096);
-        for(int i=0;i<count;i++){var id=device(r);int n=r.count(4096);var reasons=new ArrayList<String>();for(int j=0;j<n;j++)reasons.add(r.string());blockers.put(id,reasons);}
+        for(int i=0;i<count;i++){var id=device(r);int n=r.count(4096);var reasons=new ArrayList<String>();for(int j=0;j<n;j++)reasons.add(r.string());if(blockers.put(id,reasons)!=null)throw new IllegalArgumentException("Duplicate blockers entry");}
         return new WorldRecipients(positions,branches,assemblies,groups,networks,effects,blockers,wires);
     }
     private static void device(NativeWireCodec.Writer w,DeviceId id){w.uuid(id.instance()).longInteger(id.generation());}

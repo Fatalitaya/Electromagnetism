@@ -12,7 +12,6 @@ use em_protocol::{
 use std::collections::{HashMap, HashSet};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"EMCK");
-const LEGACY_MAGIC: u32 = u32::from_le_bytes(*b"EMSP");
 
 impl CircuitSession {
     pub fn revision(&self) -> Revision {
@@ -112,21 +111,14 @@ impl CircuitSession {
 
     /// Decode and validate the entire snapshot before publishing restored state.
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, Diagnostic> {
-        decode(bytes, false)
-            .map(|(session, _)| session)
-            .map_err(|s| rejected(&s))
+        decode(bytes).map_err(|s| rejected(&s))
     }
 
     /// Each refinement level quarters all six error tolerances and preserves the minimum step.
     pub fn replay_snapshot(bytes: &[u8], level: u32) -> Result<Self, Diagnostic> {
-        Self::decode_replay(bytes, level).map(|(session, _)| session)
-    }
-
-    /// Retain removed identities only while translating edits in the same capture.
-    pub fn decode_replay(bytes: &[u8], level: u32) -> Result<(Self, HashSet<Id>), Diagnostic> {
-        let (mut session, removed) = decode(bytes, true).map_err(|s| rejected(&s))?;
+        let mut session = Self::from_snapshot(bytes)?;
         if level == 0 {
-            return Ok((session, removed));
+            return Ok(session);
         }
         let accuracy = session
             .accuracy
@@ -144,7 +136,7 @@ impl CircuitSession {
             *value *= factor;
         }
         accuracy.validate()?;
-        Ok((session, removed))
+        Ok(session)
     }
 
     /// Restore only to an empty session with the same identity, preventing rollback of live energy.
@@ -228,19 +220,11 @@ fn lifetime_work_matches(
     .all(|(a, b)| close(a, b, a + b))
 }
 
-fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), String> {
+fn decode(bytes: &[u8]) -> Result<CircuitSession, String> {
     let mut r = Reader::new(bytes)?;
-    let legacy = match r.u32()? {
-        MAGIC => false,
-        LEGACY_MAGIC => {
-            r.string()?;
-            true
-        }
-        _ => return Err("Unknown snapshot format".into()),
-    };
-    // Legacy snapshots can pair the next shaft speed with the preceding terminal voltage.
-    // Defer these residual checks until the saved interval can confirm each speed change.
-    let mut pending_shaft_inputs = HashSet::new();
+    if r.u32()? != MAGIC {
+        return Err("Unknown snapshot format".into());
+    }
     let revision = r.revision()?;
     let max_step_seconds = r.f64()?;
     let suggested_step = r.f64()?;
@@ -315,7 +299,6 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
     let mut adjacency: HashMap<PortId, Vec<PortId>> = HashMap::new();
     let mut kcl: HashMap<PortId, (f64, f64)> = HashMap::new();
     let mut branches = Vec::with_capacity(count);
-    let mut junctions = HashSet::new();
     let mut points = Vec::with_capacity(count);
     let mut stored = 0.0;
     let mut power_balance_watts = 0.0;
@@ -327,37 +310,7 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
             return Err("Duplicate/collapsed snapshot branch".into());
         }
         let tag = r.u32()?;
-        let parameter = r.f64()?;
-        let mut parameters = vec![parameter];
-        let extra = match tag {
-            15 => 1,
-            16 | 17 | 29 => 2,
-            5 => 2,
-            6 | 18 | 30 => 3,
-            37 => 4,
-            38 => 2,
-            7..=10 => 5,
-            19 => 6,
-            20 => 38,
-            21 => 8,
-            22 => 3,
-            23 => 6,
-            24 => 803,
-            25 => 2,
-            26 => 805,
-            31 | 32 => 3,
-            33 => 807,
-            34 => 2,
-            35 => 1,
-            27 => 1,
-            28 => 3,
-            11 | 12 => 4,
-            13 => 5,
-            _ => 0,
-        };
-        for _ in 0..extra {
-            parameters.push(r.f64()?);
-        }
+        let parameters = em_protocol::wire::read_parameters(&mut r, tag)?;
         let element = Element::from_parameters(tag, &parameters).map_err(|d| d.reason)?;
         element.validate().map_err(|d| d.reason)?;
         let mut additional_ports = Vec::new();
@@ -408,18 +361,9 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
             }
             .into());
         }
-        let mut e = element
+        let e = element
             .evaluate(&local_values, if tag == 6 { 0.0 } else { time_seconds })
             .map_err(|d| d.reason)?;
-        if tag == 30
-            && let Element::Rectifier(m) = element
-        {
-            junctions.insert((positive, negative));
-            let (amps, slope) = m.legacy_characteristic(va - vb);
-            e.residual[2] = current - amps;
-            e.residual_jacobian[8] = -slope;
-            e.residual_jacobian[9] = slope;
-        }
         let dimension = element.unknown_count();
         let terminal_values = 2 * element.port_count() - 1;
         for row in std::iter::once(2)
@@ -460,16 +404,6 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
                 _ => absolute,
             };
             if !close_with_tolerance(e.residual[row], 0.0, scale, absolute) {
-                if legacy
-                    && row == 2
-                    && matches!(
-                        element,
-                        Element::ShaftBoundary { .. } | Element::FieldShaft { .. }
-                    )
-                {
-                    pending_shaft_inputs.insert(id);
-                    continue;
-                }
                 return Err(format!(
                     "Snapshot violates algebraic branch constraint: branch={id:?}, model={tag}, row={row}, residual={:e}, tolerance={:e}",
                     e.residual[row],
@@ -617,16 +551,6 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
                     .map(|(j, x)| (j * x).abs())
                     .sum();
                 if !close_with_tolerance(candidate.residual[row], 0.0, scale, 1e-10) {
-                    if legacy
-                        && row == 2
-                        && matches!(
-                            branch.element,
-                            Element::AcShaft { .. } | Element::FieldAcShaft { .. }
-                        )
-                    {
-                        pending_shaft_inputs.insert(branch.id);
-                        continue;
-                    }
                     return Err("Inconsistent accepted source-clock state".into());
                 }
             }
@@ -720,6 +644,8 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
         sampler,
         source_phases,
     };
+    // A restored nonlinear circuit has no prior step history. Resolve fast
+    // leakage and excitation transients on the first physical boundary.
     let mut kernel = TransientCircuit {
         solve_budget: Default::default(),
         game_interval: interval.as_ref().is_some_and(|input| {
@@ -745,115 +671,12 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
         layout,
         accepted,
     };
-    let restore_shaft_boundary = !pending_shaft_inputs.is_empty();
-    if restore_shaft_boundary {
-        let inputs = interval
-            .as_ref()
-            .filter(|v| v.start == time_seconds && pending_events.is_empty())
-            .ok_or("Inconsistent shaft voltage outside an input boundary")?;
-        for input in &inputs.inputs {
-            let Some(&index) = kernel.layout.branch_indices.get(&input.branch) else {
-                continue;
-            };
-            let branch = &kernel.branches[index];
-            let speed = match branch.element {
-                Element::ShaftBoundary {
-                    radians_per_second, ..
-                } => radians_per_second,
-                Element::FieldShaft { omega, .. }
-                | Element::AcShaft { omega, .. }
-                | Element::FieldAcShaft { omega, .. } => omega,
-                _ => continue,
-            };
-            if input.owner == branch.positive.device
-                && input.value == em_protocol::contract::IntervalValue::ShaftSpeed(speed)
-            {
-                pending_shaft_inputs.remove(&branch.id);
-            }
-        }
-        if !pending_shaft_inputs.is_empty() {
-            return Err("Missing matching saved shaft input".into());
-        }
-    }
-    // Legacy CEE junctions own both ordered device ports. Player capacitors
-    // have distinct device identities even when the net connects them in parallel.
-    // Older terminal-only graphs declare a capacitor immediately before
-    // its junction in the same contiguous branch identity space. Require
-    // the complete pairing on all junctions before recognizing that layout.
-    let grouped = kernel
-        .branches
-        .windows(2)
-        .filter(|pair| {
-            let (cap, diode) = (&pair[0], &pair[1]);
-            matches!(cap.element, Element::Capacitor { farads: 1e-11 })
-                && matches!(diode.element, Element::Rectifier(_))
-                && cap.ports().eq(diode.ports())
-                && cap.positive.terminal == 0
-                && cap.negative.terminal == 0
-                && cap.id.0[0] == diode.id.0[0]
-                && cap.id.0[1].checked_add(1) == Some(diode.id.0[1])
-                && junctions.contains(&(diode.positive, diode.negative))
-        })
-        .map(|pair| pair[0].id)
-        .collect::<HashSet<_>>();
-    let all_paired = replay && grouped.len() >= 2 && grouped.len() == junctions.len();
-    let legacy_caps: HashSet<_> = kernel
+    if kernel
         .branches
         .iter()
-        .filter(|b| {
-            matches!(b.element, Element::Capacitor { farads: 1e-11 })
-                && (b.positive.device == b.negative.device || all_paired && grouped.contains(&b.id))
-                && junctions.contains(&(b.positive, b.negative))
-        })
-        .map(|b| b.id)
-        .collect();
-    let storage: HashSet<_> = kernel
-        .branches
-        .iter()
-        .filter(|b| {
-            matches!(
-                b.element,
-                Element::Inductor { .. } | Element::Capacitor { .. }
-            ) && !legacy_caps.contains(&b.id)
-        })
-        .map(|b| (b.positive, b.negative))
-        .collect();
-    let mut replacements = HashMap::new();
-    for branch in kernel.branches.iter() {
-        if branch.positive.device == branch.negative.device
-            && storage.contains(&(branch.positive, branch.negative))
-            && let Some(clamp) = branch.element.legacy_insulation()
-        {
-            replacements.insert(branch.id, clamp);
-        }
-    }
-    // Reconcile all legacy constraints at one physical boundary. The junction
-    // law itself changed, even for a device with no legacy shunt capacitor.
-    if !junctions.is_empty() || !replacements.is_empty() {
-        let retained = kernel
-            .branches
-            .iter()
-            .filter(|b| !legacy_caps.contains(&b.id))
-            .cloned()
-            .map(|mut b| {
-                if let Some(model) = replacements.remove(&b.id) {
-                    b.element = model;
-                }
-                b
-            })
-            .collect();
-        let game = kernel.game_interval;
-        kernel = kernel
-            .rebuild_boundary(retained, true, true)
-            .map_err(|d| d.reason)?;
-        kernel.game_interval = game;
-        kernel.solve_budget.reconciled_at = Some(kernel.accepted.time_seconds);
-    } else if restore_shaft_boundary {
-        let right = kernel
-            .rebuild_boundary(kernel.branches.as_ref().clone(), false, false)
-            .map_err(|d| d.reason)?;
-        kernel.accepted.operating_point = right.accepted.operating_point;
-        kernel.accepted.energy = right.accepted.energy;
+        .any(|b| matches!(b.element, Element::Rectifier(_) | Element::Insulation(_)))
+    {
+        kernel.solve_budget.nonlinear_restart_at = Some(time_seconds);
     }
     kernel
         .validate_probes(
@@ -866,27 +689,24 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
                 .collect::<Vec<_>>(),
         )
         .map_err(|d| d.reason)?;
-    Ok((
-        CircuitSession {
-            localization: None,
-            reduced_anchor: None,
-            meters: Vec::new(),
-            trial: None,
-            interval,
-            external_cached: None,
-            next_event,
-            pending_events,
-            event_cached: None,
-            revision,
-            kernel,
-            max_step_seconds,
-            cached: None,
-            parameter_cached: None,
-            topology_cached: None,
-            subscription_cached: None,
-            accuracy,
-            suggested_step,
-        },
-        legacy_caps,
-    ))
+    Ok(CircuitSession {
+        localization: None,
+        reduced_anchor: None,
+        meters: Vec::new(),
+        trial: None,
+        interval,
+        external_cached: None,
+        next_event,
+        pending_events,
+        event_cached: None,
+        revision,
+        kernel,
+        max_step_seconds,
+        cached: None,
+        parameter_cached: None,
+        topology_cached: None,
+        subscription_cached: None,
+        accuracy,
+        suggested_step,
+    })
 }

@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.device;
 
+import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.integration.cee.NativeEnergyMeter;
 
 import com.electromagnetism.simulation.*;
@@ -88,7 +89,7 @@ final class NativeInstrumentAdapter implements NativeDeviceAdapter {
             double loss=rating*rating/1e6;
             for(int pin=0;pin<6;pin++) {
                 ports.put(new InWorldNode(pin,device.pos),terminals.get(pin));
-                UUID probe=branchId(device,"sync/"+pin);devicesByBranch.put(probe,device);
+                UUID probe=BranchIds.synchroscopeProbe(device, pin);devicesByBranch.put(probe,device);
                 int next=pin/3*3+(pin+1)%3;
                 branches.add(new Branch(probe,terminals.get(pin),terminals.get(next),"thermal_fuse",NativeProtection.instrument(1e6,loss)));
             }

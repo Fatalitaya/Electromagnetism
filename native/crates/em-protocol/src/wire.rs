@@ -56,8 +56,7 @@ pub enum Command {
         accept: bool,
     },
     Tick {
-        staged: bool,
-        base: Option<Revision>,
+        base: Revision,
         revision: Revision,
         world_tick: u64,
         offset: f64,
@@ -172,6 +171,30 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Tags and field order match NativeWireCodec. Creation interleaves the
+// initial state after the primary value, edits and snapshots do not.
+fn parameter_count(model: u32) -> Result<usize, String> {
+    Ok(match model {
+        1..=4 | 14 | 36 => 1,
+        15 | 27 | 35 => 2,
+        5 | 16 | 17 | 25 | 29 | 34 | 38 => 3,
+        6 | 18 | 22 | 28 | 31 | 32 => 4,
+        11 | 12 | 37 => 5,
+        7..=10 | 13 => 6,
+        19 | 23 => 7,
+        21 => 9,
+        20 => 39,
+        24 => 804,
+        26 => 806,
+        33 => 808,
+        _ => return Err("Unknown model tag".into()),
+    })
+}
+
+pub fn read_parameters(r: &mut Reader<'_>, model: u32) -> Result<Vec<f64>, String> {
+    (0..parameter_count(model)?).map(|_| r.f64()).collect()
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Request, String> {
     decode_request(bytes, None)
 }
@@ -264,9 +287,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 let positive = r.port()?;
                 let negative = r.port()?;
                 let model = r.u32()?;
-                if !(1..=38).contains(&model) {
-                    return Err("Unsupported model tag".into());
-                }
+                let count = parameter_count(model)?;
                 let parameter = r.f64()?;
                 let initial = r.f64()?;
                 if model != 2
@@ -300,33 +321,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 {
                     return Err("Unexpected initial storage".into());
                 }
-                let mut auxiliary = Vec::new();
-                for _ in 0..match model {
-                    15 => 1,
-                    16 | 17 | 29 => 2,
-                    5 => 2,
-                    6 | 18 | 30 => 3,
-                    37 => 4,
-                    38 => 2,
-                    7..=10 => 5,
-                    19 => 6,
-                    20 => 38,
-                    21 => 8,
-                    22 => 3,
-                    23 => 6,
-                    24 => 803,
-                    25 => 2,
-                    26 => 805,
-                    31 | 32 => 3,
-                    33 => 807,
-                    34 => 2,
-                    35 => 1,
-                    27 => 1,
-                    28 => 3,
-                    11 | 12 => 4,
-                    13 => 5,
-                    _ => 0,
-                } {
+                let mut auxiliary = Vec::with_capacity(count - 1);
+                for _ in 1..count {
                     auxiliary.push(r.f64()?);
                 }
                 let mut additional_ports = Vec::new();
@@ -427,9 +423,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 _ => return Err("Invalid tick disposition".into()),
             },
         },
-        22 | 23 => {
-            let staged = operation == 23;
-            let base = if staged { Some(r.revision()?) } else { None };
+        23 => {
+            let base = r.revision()?;
             let revision = r.revision()?;
             let world_tick = r.u64()?;
             let offset = r.f64()?;
@@ -450,7 +445,6 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 edits.push(decode_request(&r.blob()?, Some(handle))?.command);
             }
             Command::Tick {
-                staged,
                 base,
                 revision,
                 world_tick,
@@ -550,37 +544,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
             for _ in 0..count {
                 let id = r.id()?;
                 let model = r.u32()?;
-                let parameter_count = match model {
-                    1..=4 | 14 | 36 => 1,
-                    15 => 2,
-                    16 | 17 | 29 => 3,
-                    5 => 3,
-                    6 | 18 | 30 => 4,
-                    37 => 5,
-                    38 => 3,
-                    7..=10 => 6,
-                    19 => 7,
-                    20 => 39,
-                    21 => 9,
-                    22 => 4,
-                    23 => 7,
-                    24 => 804,
-                    25 => 3,
-                    26 => 806,
-                    31 | 32 => 4,
-                    33 => 808,
-                    34 => 3,
-                    35 => 2,
-                    27 => 2,
-                    28 => 4,
-                    11 | 12 => 5,
-                    13 => 6,
-                    _ => return Err("Unknown parameter model".into()),
-                };
-                let mut parameters = Vec::with_capacity(parameter_count);
-                for _ in 0..parameter_count {
-                    parameters.push(r.f64()?);
-                }
+                let parameters = read_parameters(&mut r, model)?;
                 changes.push((id, model, parameters));
             }
             Command::SetParameters {
@@ -602,36 +566,10 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
                 let positive = r.port()?;
                 let negative = r.port()?;
                 let model = r.u32()?;
-                let auxiliary_count = match model {
-                    1..=4 | 14 | 36 => 0,
-                    15 => 1,
-                    16 | 17 | 29 => 2,
-                    5 => 2,
-                    6 | 18 | 30 => 3,
-                    37 => 4,
-                    38 => 2,
-                    7..=10 => 5,
-                    19 => 6,
-                    20 => 38,
-                    21 => 8,
-                    22 => 3,
-                    23 => 6,
-                    24 => 803,
-                    25 => 2,
-                    26 => 805,
-                    31 | 32 => 3,
-                    33 => 807,
-                    34 => 2,
-                    35 => 1,
-                    27 => 1,
-                    28 => 3,
-                    11 | 12 => 4,
-                    13 => 5,
-                    _ => return Err("Unknown topology model".into()),
-                };
+                let count = parameter_count(model)?;
                 let parameter = r.f64()?;
-                let mut auxiliary = Vec::with_capacity(auxiliary_count);
-                for _ in 0..auxiliary_count {
+                let mut auxiliary = Vec::with_capacity(count - 1);
+                for _ in 1..count {
                     auxiliary.push(r.f64()?);
                 }
                 let mut additional_ports = Vec::new();

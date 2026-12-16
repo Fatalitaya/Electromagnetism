@@ -124,11 +124,12 @@ public final class NativeTrains {
 
     public void capture(InfrastructureSavedData sd, NativeConductors.Capture conductors, Map<InWorldNode, PortId> ports,
                         List<DeviceInput> devices, List<Branch> branches, Set<DeviceId> identities,
-                        Iterable<? extends SimulatedDevice> trackDevices, List<WaveformChannel> channels) {
+                        Iterable<? extends SimulatedDevice> trackDevices, List<WaveformChannel> channels,
+                        Map<DeviceId, List<String>> blockers) {
         var rails = new NativeRunningRails(sd, ports, devices, branches, identities, railCache, trackDevices);
         active.forEach((entity, circuit) -> {
             var body = entity.getContraption();
-            circuit.capture(body, devices, branches, identities, channels);
+            circuit.capture(body, devices, branches, identities, channels, blockers);
             if (!(entity instanceof CarriageContraptionEntity car) || !(body instanceof CarriageContraption carriage)) return;
             var vehicle = car.getCarriage();
             if (vehicle == null || vehicle.train == null || vehicle.train.derailed || vehicle.train.graph == null) return;

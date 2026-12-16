@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.world;
 
+import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.integration.cee.device.*;
 import com.electromagnetism.simulation.*;
 import com.electromagnetism.config.ModConfigs;
@@ -18,6 +19,11 @@ import static com.electromagnetism.integration.cee.BranchIds.branchId;
 final class MotorDelivery {
     private MotorDelivery() {}
 
+    static void invalidate(net.minecraft.world.level.block.entity.BlockEntity entity) {
+        if (entity instanceof NativeMotorBoundary motor) motor.electromagnetism$motor(0, 0, 0, 0, false);
+        if (entity instanceof AcMotorBlockEntity motor) motor.stopElectricalDrive();
+    }
+
     static void apply(InfrastructureSavedData infrastructure, SimulatedDevice device, Map<UUID, Reading> readings,
                       SimulationCoordinator.Frame historical, SimulationCoordinator.Frame live) {
         if (device.type == AC_MOTOR_TERMINALS.get()
@@ -26,11 +32,11 @@ final class MotorDelivery {
         if (device instanceof ElectricMotorDevice
                 && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor
                 && SimulationCoordinator.currentMechanicalBranch(live, historical, branchId(device, "main"))) {
-            var driveId = branchId(device, "motor/drive");
+            var driveId = BranchIds.motorDrive(device);
             if (!SimulationCoordinator.currentMechanicalBranch(live, historical, driveId)) return;
             var drive = readings.get(driveId);
             var exchange = ShaftExchange.from(historical, List.of(branchId(device, "main")), readings);
-            var input = readings.get(branchId(device, "motor/input"));
+            var input = readings.get(BranchIds.motorInput(device));
             if (drive == null || exchange.isEmpty() || input == null) {
                 motor.electromagnetism$motor(0, 0, 0, 0, false);
             } else {

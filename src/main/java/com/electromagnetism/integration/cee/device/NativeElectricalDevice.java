@@ -8,17 +8,13 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.Level;
 
-/**
- * Preserve unknown NBT fields across device saves. Subclasses write current settings after
- * the merge. CEE tick callbacks would run a second simulation and must stay disabled.
- */
+/** Subclasses own their settings. CEE callbacks would run a second simulation. */
 public abstract class NativeElectricalDevice extends SimpleElectricalDevice {
-    private CompoundTag legacyState = new CompoundTag();
     protected NativeElectricalDevice(Level level, BlockPos pos, DevicesSavedData sd, SimulatedDeviceType<?> type) {
         super(level, pos, sd, type);
     }
     @Override public final void preTick(BridgeCollector bridges) { throw NativeSimulation.legacyCall("preTick"); }
     @Override public final void postTick(SimulationResults results) { throw NativeSimulation.legacyCall("postTick"); }
-    @Override public void read(CompoundTag tag) { legacyState = tag.copy(); }
-    @Override public void write(CompoundTag tag) { tag.merge(legacyState.copy()); }
+    @Override public void read(CompoundTag tag) {}
+    @Override public void write(CompoundTag tag) {}
 }

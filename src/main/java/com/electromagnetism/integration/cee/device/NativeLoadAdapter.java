@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.device;
 
+import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.simulation.*;
 import com.electromagnetism.config.ModConfigs;
 import com.electromagnetism.content.thermal.heater.HeatingCoilDevice;
@@ -39,7 +40,7 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
             var terminals=java.util.stream.IntStream.range(0,4).mapToObj(n->new PortId(id,n)).toList();
             descriptors.add(new DeviceInput(id,"ports",terminals,Map.of()));for(int n=0;n<4;n++)ports.put(new InWorldNode(n,device.pos),terminals.get(n));
             for(int side=0;side<2;side++)if(indicator.side==2 || indicator.side==side) {
-                UUID branch=side==0?main:branchId(device,"indicator/1");devicesByBranch.put(branch,device);
+                UUID branch=BranchIds.indicator(device, side);devicesByBranch.put(branch,device);
                 branches.add(new Branch(branch,terminals.get(2*side),terminals.get(2*side+1),"thermal_fuse",NativeProtection.indicator()));
             }
         } else         if(device instanceof com.george_vi.electroenergetics.content.bulb.BulbDevice bulb) {

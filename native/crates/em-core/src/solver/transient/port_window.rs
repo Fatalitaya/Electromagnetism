@@ -390,9 +390,9 @@ impl TransientCircuit {
             }
         }
         let power_grid = !radio && region.power_grid;
-        let reconciled = self.solve_budget.reconciled_at == Some(start);
+        let nonlinear_restart = self.solve_budget.nonlinear_restart_at == Some(start);
         let magnetic_edge = self.layout.game_observations.magnetic_bridge
-            && (reconciled && power_grid
+            && (nonlinear_restart && power_grid
                 || start < self.solve_budget.boundary_until
                 || readings.iter().any(|&(v, _)| v.abs() > 1e5));
         if magnetic_edge && !power_grid {
@@ -671,7 +671,10 @@ impl TransientCircuit {
             // Resolve its peak even when the previous window was smooth.
             (base_h / 5e-12).log2().ceil().clamp(0., LEVELS as f64) as usize
         } else if excitation
-            && (reconciled || edited || start == 0. || readings.iter().any(|&(v, _)| v.abs() > 1e5))
+            && (nonlinear_restart
+                || edited
+                || start == 0.
+                || readings.iter().any(|&(v, _)| v.abs() > 1e5))
         {
             (base_h / 2e-11).log2().ceil().clamp(0., LEVELS as f64) as usize
         } else if excitation && self.solve_budget.motor_start_at == Some(start) {
@@ -679,7 +682,7 @@ impl TransientCircuit {
             // charging pulse through the low-resistance end of a tap.
             (base_h / 1e-10).log2().ceil().clamp(21., LEVELS as f64) as usize
         } else if !edited
-            && !reconciled
+            && !nonlinear_restart
             && (self.solve_budget.accepted_steps > 0
                 || excitation && self.solve_budget.motor_input_at == Some(start))
             && self.opening_pulses.is_empty()

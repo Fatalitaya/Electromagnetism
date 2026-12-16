@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.device;
 
+import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.content.electronics.RatedPassiveDevice;
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.NativeDcLink;
@@ -62,7 +63,7 @@ final class NativeStorageAdapter implements NativeDeviceAdapter {
                 branches.add(new Branch(branchId(device,"cell/"+cell+"/gate"),polarization,chemical,"battery_contact",Map.of("resistanceOhms",0.001,"fullVolts",full,"taperVolts",full*0.05),List.of(negative)));
                 branches.add(new Branch(branchId(device,"cell/"+cell+"/polarization-r"),copper,polarization,"resistor",Map.of("resistanceOhms",0.05)));
                 branches.add(new Branch(branchId(device,"cell/"+cell+"/polarization-c"),copper,polarization,"capacitor",Map.of("capacitanceFarads",0.2)));
-                branches.add(new Branch(branchId(device,"cell/"+cell+"/charge"),chemical,negative,"capacitor",Map.of("capacitanceFarads",ModConfigs.server().nativeCellCapacityCoulombs.getF()/full)));
+                branches.add(new Branch(BranchIds.cellCharge(device, cell),chemical,negative,"capacitor",Map.of("capacitanceFarads",ModConfigs.server().nativeCellCapacityCoulombs.getF()/full)));
                 devicesByBranch.put(loss,device);
             }
             descriptors.add(new DeviceInput(id,"ports",declared,Map.of()));return true;

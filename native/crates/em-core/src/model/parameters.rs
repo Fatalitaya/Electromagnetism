@@ -150,26 +150,6 @@ impl Element {
         }
     }
 
-    /// Called only for old shunts parallel to the same device's storage ports.
-    pub fn legacy_insulation(&self) -> Option<Self> {
-        let Self::ThermalResistor(m) = self else {
-            return None;
-        };
-        if m.ambient_ohms != 1e9
-            || m.coefficient_per_kelvin != 0.0
-            || m.ambient_kelvin != 293.15
-            || m.heat_capacity_joules_per_kelvin != m.conductance_watts_per_kelvin
-            || m.trip_kelvin.is_some_and(|trip| trip != 393.15)
-        {
-            return None;
-        }
-        Some(Self::Insulation(super::rectifier::Insulation {
-            withstand_volts: (m.conductance_watts_per_kelvin * 1e11).sqrt(),
-            dynamic_ohms: 1.0,
-            damage: m.trip_kelvin.is_some(),
-        }))
-    }
-
     pub fn from_parameters(tag: u32, p: &[f64]) -> Result<Self, Diagnostic> {
         let element = match (tag, p) {
             (34, &[full_scale, bias, span]) => Self::ControlledGain {
@@ -187,10 +167,6 @@ impl Element {
             (36, &[gain]) => Self::IdealTransformer { gain },
             (35, &[siemens, coupling]) => Self::AntennaPair { siemens, coupling },
             (31..=33, _) => Self::Broadcast(super::broadcast::Station::decode(tag, p)?),
-            (30, &[knee, slope, watts, damage]) => {
-                let rated = if knee == 4800.0 { 10.0 } else { 5.0 };
-                Self::from_parameters(37, &[knee, slope, watts, damage, rated])?
-            }
             (37, &[knee_volts, slope_ohms, watts, damage, forward_amperes])
                 if damage == 0.0 || damage == 1.0 =>
             {

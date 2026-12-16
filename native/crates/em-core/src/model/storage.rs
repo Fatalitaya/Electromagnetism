@@ -197,14 +197,14 @@ impl Element {
                     || old.mutual_henries != model.mutual_henries;
                 // A tap change preserves instantaneous winding currents. Recompute flux linkages
                 // at the new turns ratio and book the energy difference as switching work.
-                let retapped = model.tap.is_some_and(|tap| match old.tap {
-                    Some(previous) => {
+                let retapped = match (old.tap, model.tap) {
+                    (Some(previous), Some(tap)) => {
                         previous.secondary_turns_per_primary_turn
                             != tap.secondary_turns_per_primary_turn
                     }
-                    // Restore a retained winding whose snapshot lacks tap data.
-                    None => old.mutual_henries != model.mutual_henries,
-                });
+                    (None, None) => false,
+                    _ => return Err(rejected("Retained winding changed tap model")),
+                };
                 let linkage_model = if retapped { model } else { old };
                 (linkage_model.fluxes(x[2], x[4]), changed)
             } else {
@@ -246,9 +246,7 @@ impl Element {
             )));
         }
         let (charge, flux, changed) = if let Some((old, x)) = previous {
-            if !old.same_kind(self)
-                && !matches!((old, self), (Self::Diode { junction_farads, .. }, Self::Capacitor { farads }) if junction_farads == farads)
-            {
+            if !old.same_kind(self) {
                 return Err(rejected(
                     "Retained branch changed model or storage parameters",
                 ));
