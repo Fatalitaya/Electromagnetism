@@ -48,7 +48,7 @@ public final class ComponentRatingTooltip {
             ALL_ENTRIES.register(CEEBlocks.THREE_PHASE_ALTERNATOR_BRUSHES.asItem(), brushes());
             ALL_ENTRIES.register(CEEBlocks.DIODE.asItem(), rectifier(DIODE));
             ALL_ENTRIES.register(ModBlocks.HIGH_VOLTAGE_RECTIFIER.asItem(), rectifier(HIGH_VOLTAGE_RECTIFIER));
-            ALL_ENTRIES.register(ModBlocks.THREE_PHASE_RECTIFIER.asItem(), rectifier(HIGH_VOLTAGE_RECTIFIER));
+            ALL_ENTRIES.register(ModBlocks.THREE_PHASE_RECTIFIER.asItem(), rectifier(BRIDGE_LEG));
             ALL_ENTRIES.register(ModBlocks.DETECTOR_DIODE.asItem(), new ElectricStatSet()
                     .addMaxCurrent(() -> DETECTOR_AMPERES));
             ALL_ENTRIES.register(ModBlocks.ZENER_DIODE.asItem(), new ElectricStatSet()

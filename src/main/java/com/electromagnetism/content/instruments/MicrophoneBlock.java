@@ -53,12 +53,9 @@ public boolean isNailongBell() {
 
     @Override
     public BlockState getStateForPlacement(BlockPlaceContext ctx) {
-        /* Radio disabled.
         Direction face = ctx.getClickedFace();
         Direction facing = face.getAxis().isHorizontal() ? face : ctx.getHorizontalDirection().getOpposite();
         return defaultBlockState().setValue(HORIZONTAL_FACING, facing);
-        */
-        return null; // Keep existing blocks readable, but prevent new placements.
     }
 
     @Override

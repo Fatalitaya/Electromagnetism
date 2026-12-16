@@ -78,7 +78,6 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
         if (!(level instanceof ServerLevel server) || !server.getServer().isSameThread())
             throw new IllegalStateException("Waveform publication requires the server thread");
         if (frame.samples().size() > 1024) throw new IllegalArgumentException("Waveform batch exceeds subscription limit");
-        /* Radio disabled.
         if(getBlockState().getBlock() instanceof RadioBlock radio && !radio.transmitter() && !frame.samples().isEmpty()){
             var audio=audioChannels.computeIfAbsent(frame.channel(),id->new AudioDelivery());
             if(audioChannels.size()>32)audioChannels.pollFirstEntry();
@@ -93,7 +92,6 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
                 audio.listeners.clear();
             }
         }
-        */
         nativeAvailable=true;
         if (!epoch.equals(frame.channel())) sentThrough.clear();
         var samples=new ArrayList<>(frame.samples().stream().map(sample -> new WaveformBuffer.Sample(
@@ -113,7 +111,7 @@ public class InstrumentBlockEntity extends SmartBlockEntity implements com.elect
     }
     private void stopPlayback(ServerLevel server) {
         if (playbackInstance==null) return;
-        // AudioNetworking.stopOutput(server,worldPosition,playbackInstance,playbackRecipients);
+        AudioNetworking.stopOutput(server,worldPosition,playbackInstance,playbackRecipients);
         playbackRecipients.clear();
         playbackInstance=null;
     }

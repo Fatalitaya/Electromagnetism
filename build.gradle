@@ -69,10 +69,6 @@ sourceSets.main.resources {
     srcDir 'src/generated/resources'
     exclude '**/oscilloscope.json'
 }
-// Radio gameplay is parked outside main. Keep its block IDs for existing worlds.
-// sourceSets.main.java.srcDir 'src/radio/java'
-// sourceSets.main.resources.srcDir 'src/radio/resources'
-
 
 dependencies {
     implementation 'curse.maven:create-328085:7963363'

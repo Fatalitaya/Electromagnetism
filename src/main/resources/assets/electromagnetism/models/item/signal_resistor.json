@@ -1,3 +1,3 @@
 {
-  "parent": "electroenergetics:item/resistor"
+  "parent": "electromagnetism:block/signal_resistor"
 }

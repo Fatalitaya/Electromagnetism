@@ -1,5 +1,6 @@
 package com.electromagnetism.registry;
 
+import com.electromagnetism.content.electronics.ComponentPackage;
 import com.electromagnetism.content.electronics.ComponentRatings;
 import com.electromagnetism.content.electronics.RatedPassiveBlock;
 import com.electromagnetism.content.electronics.RatedDiodeBlock;
@@ -40,17 +41,17 @@ public class ModBlocks {
     }
 
     public static final BlockEntry<RatedDiodeBlock> HIGH_VOLTAGE_RECTIFIER = REGISTRATE
-            .block("high_voltage_rectifier", p -> new RatedDiodeBlock(p, ModDeviceTypes.HIGH_VOLTAGE_RECTIFIER))
+            .block("high_voltage_rectifier", p -> new RatedDiodeBlock(p, ComponentPackage.STUD, ModDeviceTypes.HIGH_VOLTAGE_RECTIFIER))
             .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
             .transform(pickaxeOnly()).simpleItem().register();
 
     public static final BlockEntry<RatedDiodeBlock> ZENER_DIODE = REGISTRATE
-            .block("zener_diode", p -> new RatedDiodeBlock(p, ModDeviceTypes.ZENER_DIODE))
+            .block("zener_diode", p -> new RatedDiodeBlock(p, ComponentPackage.ZENER, ModDeviceTypes.ZENER_DIODE))
             .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
             .transform(pickaxeOnly()).simpleItem().register();
 
     public static final BlockEntry<RatedDiodeBlock> DETECTOR_DIODE = REGISTRATE
-            .block("detector_diode", p -> new RatedDiodeBlock(p, ModDeviceTypes.DETECTOR_DIODE))
+            .block("detector_diode", p -> new RatedDiodeBlock(p, ComponentPackage.DETECTOR, ModDeviceTypes.DETECTOR_DIODE))
             .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
             .transform(pickaxeOnly()).simpleItem().register();
 
@@ -59,16 +60,16 @@ public class ModBlocks {
             .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
             .transform(pickaxeOnly()).simpleItem().register();
 
-    public static final BlockEntry<RatedPassiveBlock> POWER_CHOKE = passive(ComponentRatings.POWER_CHOKE);
-    public static final BlockEntry<RatedPassiveBlock> POWER_RESISTOR = passive(ComponentRatings.POWER_RESISTOR);
-    public static final BlockEntry<RatedPassiveBlock> DC_LINK_CAPACITOR = passive(ComponentRatings.DC_LINK_CAPACITOR);
-    public static final BlockEntry<RatedPassiveBlock> SIGNAL_RESISTOR = passive(ComponentRatings.SIGNAL_RESISTOR);
-    public static final BlockEntry<RatedPassiveBlock> SIGNAL_CAPACITOR = passive(ComponentRatings.SIGNAL_CAPACITOR);
-    public static final BlockEntry<RatedPassiveBlock> SIGNAL_INDUCTOR = passive(ComponentRatings.SIGNAL_INDUCTOR);
+    public static final BlockEntry<RatedPassiveBlock> POWER_CHOKE = passive(ComponentRatings.POWER_CHOKE, ComponentPackage.POWER_CHOKE);
+    public static final BlockEntry<RatedPassiveBlock> POWER_RESISTOR = passive(ComponentRatings.POWER_RESISTOR, ComponentPackage.POWER_RESISTOR);
+    public static final BlockEntry<RatedPassiveBlock> DC_LINK_CAPACITOR = passive(ComponentRatings.DC_LINK_CAPACITOR, ComponentPackage.DC_LINK);
+    public static final BlockEntry<RatedPassiveBlock> SIGNAL_RESISTOR = passive(ComponentRatings.SIGNAL_RESISTOR, ComponentPackage.SIGNAL_RESISTOR);
+    public static final BlockEntry<RatedPassiveBlock> SIGNAL_CAPACITOR = passive(ComponentRatings.SIGNAL_CAPACITOR, ComponentPackage.SIGNAL_CAPACITOR);
+    public static final BlockEntry<RatedPassiveBlock> SIGNAL_INDUCTOR = passive(ComponentRatings.SIGNAL_INDUCTOR, ComponentPackage.SIGNAL_INDUCTOR);
 
-    private static BlockEntry<RatedPassiveBlock> passive(ComponentRatings.Passive rating) {
+    private static BlockEntry<RatedPassiveBlock> passive(ComponentRatings.Passive rating, ComponentPackage housing) {
         var type = ModDeviceTypes.passive(rating);
-        return REGISTRATE.block(rating.id(), p -> new RatedPassiveBlock(p, rating, type))
+        return REGISTRATE.block(rating.id(), p -> new RatedPassiveBlock(p, rating, housing, type))
                 .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
                 .transform(pickaxeOnly()).simpleItem().register();
     }
@@ -180,7 +181,7 @@ public class ModBlocks {
             .properties(p -> p.mapColor(MapColor.COLOR_GRAY).noOcclusion())
             .transform(pickaxeOnly())
             .item()
-            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/transistor")))
+            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/" + c.getName())))
             .build()
             .register();
 
@@ -189,7 +190,7 @@ public class ModBlocks {
             .properties(p -> p.mapColor(MapColor.COLOR_ORANGE).noOcclusion())
             .transform(pickaxeOnly())
             .item()
-            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/transistor")))
+            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/" + c.getName())))
             .build()
             .register();
 
@@ -198,7 +199,7 @@ public class ModBlocks {
             .properties(p -> p.mapColor(MapColor.COLOR_LIGHT_GRAY).noOcclusion())
             .transform(pickaxeOnly())
             .item()
-            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/mosfet")))
+            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/" + c.getName())))
             .build()
             .register();
 
@@ -207,7 +208,7 @@ public class ModBlocks {
             .properties(p -> p.mapColor(MapColor.COLOR_CYAN).noOcclusion())
             .transform(pickaxeOnly())
             .item()
-            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/mosfet")))
+            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/" + c.getName())))
             .build()
             .register();
 

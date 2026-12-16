@@ -30,6 +30,8 @@
     "NativeWireIdentityMixin",
     "NativeWireChangesMixin",
     "NativeComponentSettingsMixin",
+    "AdjustableComponentShapeMixin",
+    "StorageDialMixin",
     "NativeBlockChangesMixin",
     "NativeBundledWireNodesMixin",
     "NativeBundledWireItemMixin",
@@ -67,6 +69,8 @@
     "SynchroscopeBlockEntityAccessor"
   ],
   "client": [
+    "NativeSoundBufferMixin",
+    "NativeSoundCaptureMixin",
     "CeeCreativeScreenMixin",
     "ElectricStatSetAccessor",
     "MovingWireRendererMixin",

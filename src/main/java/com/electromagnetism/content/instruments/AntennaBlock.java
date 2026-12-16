@@ -75,12 +75,9 @@ public class AntennaBlock extends SimpleElectricalDeviceBlock<AntennaDevice> imp
 
     @Override
     public BlockState getStateForPlacement(BlockPlaceContext ctx) {
-        /* Radio disabled.
         Direction face = ctx.getClickedFace();
         Direction facing = face.getAxis().isHorizontal() ? face : ctx.getHorizontalDirection().getOpposite();
         return defaultBlockState().setValue(HORIZONTAL_FACING, facing);
-        */
-        return null; // Keep existing blocks readable, but prevent new placements.
     }
 
     @Override
@@ -115,18 +112,18 @@ public class AntennaBlock extends SimpleElectricalDeviceBlock<AntennaDevice> imp
 
     @Override protected net.minecraft.world.InteractionResult useWithoutItem(BlockState state,Level level,BlockPos pos,
             net.minecraft.world.entity.player.Player player,net.minecraft.world.phys.BlockHitResult hit) {
-        /* Radio disabled.
         if(!player.getMainHandItem().isEmpty()||!player.getOffhandItem().isEmpty())return net.minecraft.world.InteractionResult.PASS;
         if(!level.isClientSide&&level instanceof net.minecraft.server.level.ServerLevel server) {
             var device=com.george_vi.electroenergetics.devices.device.DevicesSavedData.load(server).getDevice(pos);
             if(device instanceof AntennaDevice antenna) {
-                if(player.isShiftKeyDown())antenna.couplingCapacitance=antenna.couplingCapacitance>=1e-3?1e-6:antenna.couplingCapacitance*10;
+                if (player.isShiftKeyDown()) {
+                    antenna.couplingCapacitance = antenna.couplingCapacitance >= 1e-3 ? 1e-6 : antenna.couplingCapacitance * 10;
+                    com.george_vi.electroenergetics.devices.device.DevicesSavedData.load(server).setDirty();
+                }
                 player.displayClientMessage(Component.translatable("electromagnetism.antenna.settings",antenna.radiationResistance,antenna.couplingCapacitance),true);
             }
         }
         return net.minecraft.world.InteractionResult.sidedSuccess(level.isClientSide);
-        */
-        return net.minecraft.world.InteractionResult.PASS;
     }
     @Override
     public Class<InstrumentBlockEntity> getBlockEntityClass() {

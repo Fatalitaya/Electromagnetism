@@ -1,5 +1,7 @@
 package com.electromagnetism.integration.cee.world;
 
+import com.electromagnetism.content.instruments.RadioDevice;
+import com.electromagnetism.integration.cee.CeeWaveformConsumer;
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.CeeSimulationAccess;
 import com.electromagnetism.integration.cee.device.NativeAlternators;
@@ -219,6 +221,17 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             mechanicalReadings.put(reading.branch(), reading);
         }
         trains.apply(infrastructure, mechanicalReadings, boundary);
+        for (var wave : observations.waveforms()) {
+            // Subscription UUIDs change on rebind. Match both captured terminals and the live owner.
+            var owner = wave.positive().device();
+            if (!(resolve(historical.recipients(), owner) instanceof RadioDevice radio) || radio.transmitter
+                    || resolve(live.recipients(), owner) != radio) continue;
+            boolean subscribed = historical.waveforms().stream().anyMatch(channel -> !channel.voltmeter()
+                    && channel.positive().equals(wave.positive()) && channel.negative().equals(wave.negative())
+                    && live.waveforms().contains(channel));
+            if (subscribed && infrastructure.level.getBlockEntity(radio.pos) instanceof CeeWaveformConsumer consumer)
+                consumer.electromagnetism$publishWaveform(wave);
+        }
         for (var event : observations.events()) {
             var key = new EventKey(observations.accepted().revision().session(),event.id());
             var receipt = confirmedEvents.get(key);

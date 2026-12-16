@@ -59,7 +59,7 @@ def plant_window(args, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: non-radio captures)")
+    parser.add_argument("fixtures", nargs="*", type=Path, help="capture paths (default: all captures)")
     parser.add_argument("--reduced-bridge", action="store_true", help="enable loaded six-pulse bridge reduction")
     parser.add_argument("--binary", type=Path, default=ROOT / "native/target/release/examples" /
                         ("scale_benchmark.exe" if os.name == "nt" else "scale_benchmark"))
@@ -77,7 +77,7 @@ def main():
     args = parser.parse_args()
     if not args.binary.is_file() or min(args.timeout, args.repeat, args.windows) <= 0:
         parser.error("Provide an existing release benchmark and positive timeout and repeat counts")
-    captures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick") and not p.name.startswith("radio-"))
+    captures = args.fixtures or sorted(p for p in FIXTURES.iterdir() if p.suffix in (".bin", ".tick"))
     if args.windows > 1 and any(capture.suffix != ".bin" for capture in captures):
         parser.error("--windows > 1 requires explicit snapshot captures")
     if args.experiment == "all":

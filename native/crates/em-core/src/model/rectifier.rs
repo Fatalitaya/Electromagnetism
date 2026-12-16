@@ -10,6 +10,8 @@ pub struct Rectifier {
     pub watts: f64,
     pub damage: bool,
     pub forward_amperes: f64,
+    /// Forward line intercept (V) and slope resistance (ohms) for stud packages.
+    pub stud_forward: Option<(f64, f64)>,
 }
 
 impl Rectifier {
@@ -22,13 +24,21 @@ impl Rectifier {
     ];
 
     fn weak_signal(self) -> bool {
-        self.knee_volts == 120.0
+        self.stud_forward.is_none() && self.knee_volts == 120.0
+    }
+
+    fn forward_boundary(self) -> f64 {
+        match self.stud_forward {
+            // Intersect the affine on-state line with finite off-state leakage.
+            Some((v, r)) => v / (1.0 - r * Self::OFF_SIEMENS),
+            None => Self::FORWARD_VOLTS,
+        }
     }
 
     pub(crate) fn boundaries(self) -> [(&'static str, f64); 3] {
         [
             ("polarity", 0.0),
-            ("forward", Self::FORWARD_VOLTS),
+            ("forward", self.forward_boundary()),
             ("breakdown", -self.breakdown()),
         ]
     }
@@ -38,7 +48,7 @@ impl Rectifier {
     pub(crate) fn conduction(self, volts: f64) -> i8 {
         if volts <= -self.breakdown() {
             -1
-        } else if volts >= Self::FORWARD_VOLTS {
+        } else if volts >= self.forward_boundary() {
             1
         } else {
             0
@@ -93,6 +103,15 @@ impl Rectifier {
         {
             return Err(rejected("Invalid rectifier rating"));
         }
+        if let Some((v, r)) = self.stud_forward
+            && (!v.is_finite()
+                || v <= 0.0
+                || !r.is_finite()
+                || r <= 0.0
+                || r * Self::OFF_SIEMENS >= 1.0)
+        {
+            return Err(rejected("Invalid stud forward characteristic"));
+        }
         if self.forward_amperes < 0.01
             || self.forward_amperes > 1e6
             || self.knee_volts < 0.05
@@ -110,6 +129,12 @@ impl Rectifier {
         if u <= -knee {
             let g = self.slope_ohms.recip();
             return ((u + self.knee_volts) * g, g);
+        }
+        if let Some((v, r)) = self.stud_forward {
+            if u >= self.forward_boundary() {
+                return ((u - v) / r, r.recip());
+            }
+            return (u * Self::OFF_SIEMENS, Self::OFF_SIEMENS);
         }
         if u < 0.0 {
             return (u * Self::OFF_SIEMENS, Self::OFF_SIEMENS);

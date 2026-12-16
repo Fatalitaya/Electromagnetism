@@ -1,16 +1,16 @@
 {
   "variants": {
-    "facing=up,roll=false": { "model": "electroenergetics:block/electronics/resistor" },
-    "facing=up,roll=true": { "model": "electroenergetics:block/electronics/resistor_roll" },
-    "facing=down,roll=false": { "model": "electroenergetics:block/electronics/resistor", "x": 180 },
-    "facing=down,roll=true": { "model": "electroenergetics:block/electronics/resistor_roll", "x": 180 },
-    "facing=east,roll=false": { "model": "electroenergetics:block/electronics/resistor", "x": 270, "y": 270 },
-    "facing=east,roll=true": { "model": "electroenergetics:block/electronics/resistor_roll", "x": 270, "y": 270 },
-    "facing=south,roll=false": { "model": "electroenergetics:block/electronics/resistor", "x": 270 },
-    "facing=south,roll=true": { "model": "electroenergetics:block/electronics/resistor_roll", "x": 270 },
-    "facing=west,roll=false": { "model": "electroenergetics:block/electronics/resistor", "x": 270, "y": 90 },
-    "facing=west,roll=true": { "model": "electroenergetics:block/electronics/resistor_roll", "x": 270, "y": 90 },
-    "facing=north,roll=false": { "model": "electroenergetics:block/electronics/resistor", "x": 270, "y": 180 },
-    "facing=north,roll=true": { "model": "electroenergetics:block/electronics/resistor_roll", "x": 270, "y": 180 }
+    "facing=up,roll=false": { "model": "electromagnetism:block/signal_resistor" },
+    "facing=up,roll=true": { "model": "electromagnetism:block/signal_resistor_roll" },
+    "facing=down,roll=false": { "model": "electromagnetism:block/signal_resistor", "x": 180 },
+    "facing=down,roll=true": { "model": "electromagnetism:block/signal_resistor_roll", "x": 180 },
+    "facing=east,roll=false": { "model": "electromagnetism:block/signal_resistor", "x": 270, "y": 270 },
+    "facing=east,roll=true": { "model": "electromagnetism:block/signal_resistor_roll", "x": 270, "y": 270 },
+    "facing=south,roll=false": { "model": "electromagnetism:block/signal_resistor", "x": 270 },
+    "facing=south,roll=true": { "model": "electromagnetism:block/signal_resistor_roll", "x": 270 },
+    "facing=west,roll=false": { "model": "electromagnetism:block/signal_resistor", "x": 270, "y": 90 },
+    "facing=west,roll=true": { "model": "electromagnetism:block/signal_resistor_roll", "x": 270, "y": 90 },
+    "facing=north,roll=false": { "model": "electromagnetism:block/signal_resistor", "x": 270, "y": 180 },
+    "facing=north,roll=true": { "model": "electromagnetism:block/signal_resistor_roll", "x": 270, "y": 180 }
   }
 }

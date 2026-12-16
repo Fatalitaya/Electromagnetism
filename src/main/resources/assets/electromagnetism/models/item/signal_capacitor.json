@@ -1,3 +1,3 @@
 {
-  "parent": "electroenergetics:item/capacitor"
+  "parent": "electromagnetism:block/signal_capacitor"
 }

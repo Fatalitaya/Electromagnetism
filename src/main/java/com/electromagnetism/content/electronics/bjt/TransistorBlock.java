@@ -30,9 +30,9 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  */
 public class TransistorBlock extends DirectionalRolledDeviceBlock<TransistorDevice> implements IBE<TransistorBlockEntity> {
     private static final VoxelShaper SHAPE = new com.simibubi.create.AllShapes.Builder(
-            net.minecraft.world.phys.shapes.Shapes.box(3 / 16d, 0, 7 / 16d, 13 / 16d, 13 / 16d, 9 / 16d)).forDirectional();
+            net.minecraft.world.phys.shapes.Shapes.box(4.5 / 16d, 0, 6 / 16d, 11.5 / 16d, 8 / 16d, 10 / 16d)).forDirectional();
     private static final VoxelShaper SHAPE_ROLL = new com.simibubi.create.AllShapes.Builder(
-            net.minecraft.world.phys.shapes.Shapes.box(7 / 16d, 0, 3 / 16d, 9 / 16d, 13 / 16d, 13 / 16d)).forDirectional();
+            net.minecraft.world.phys.shapes.Shapes.box(6 / 16d, 0, 4.5 / 16d, 10 / 16d, 8 / 16d, 11.5 / 16d)).forDirectional();
 
     /** Pin centres lie at model x = 5, 8 and 11 pixels. Wire anchors rotate with the model. */
     private static final NodeConfigurator NODES = new NodeConfigurator.Builder()

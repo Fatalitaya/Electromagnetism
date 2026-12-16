@@ -1,0 +1,33 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "material": "electromagnetism:block/component_materials",
+    "particle": "electromagnetism:block/component_materials"
+  },
+  "display": {
+    "gui": {
+      "rotation": [
+        30,
+        225,
+        0
+      ],
+      "translation": [
+        0,
+        4,
+        0
+      ],
+      "scale": [
+        1.4,
+        1.4,
+        1.4
+      ]
+    }
+  },
+  "elements": [
+    {"from":[4.5,0,7.5],"to":[5.5,2,8.5],"faces":{"north":{"texture":"#material","uv":[0,0,2,2]},"east":{"texture":"#material","uv":[0,0,2,2]},"south":{"texture":"#material","uv":[0,0,2,2]},"west":{"texture":"#material","uv":[0,0,2,2]},"up":{"texture":"#material","uv":[0,0,2,2]},"down":{"texture":"#material","uv":[0,0,2,2]}}},
+    {"from":[7.5,0,7.5],"to":[8.5,2,8.5],"faces":{"north":{"texture":"#material","uv":[0,0,2,2]},"east":{"texture":"#material","uv":[0,0,2,2]},"south":{"texture":"#material","uv":[0,0,2,2]},"west":{"texture":"#material","uv":[0,0,2,2]},"up":{"texture":"#material","uv":[0,0,2,2]},"down":{"texture":"#material","uv":[0,0,2,2]}}},
+    {"from":[10.5,0,7.5],"to":[11.5,2,8.5],"faces":{"north":{"texture":"#material","uv":[0,0,2,2]},"east":{"texture":"#material","uv":[0,0,2,2]},"south":{"texture":"#material","uv":[0,0,2,2]},"west":{"texture":"#material","uv":[0,0,2,2]},"up":{"texture":"#material","uv":[0,0,2,2]},"down":{"texture":"#material","uv":[0,0,2,2]}}},
+    {"from":[5,2,7],"to":[11,8,10],"faces":{"north":{"texture":"#material","uv":[6,0,8,2]},"east":{"texture":"#material","uv":[6,0,8,2]},"south":{"texture":"#material","uv":[0,4,2,6]},"west":{"texture":"#material","uv":[6,0,8,2]},"up":{"texture":"#material","uv":[6,0,8,2]},"down":{"texture":"#material","uv":[6,0,8,2]}}},
+    {"from":[6,2,6],"to":[10,8,7],"faces":{"north":{"texture":"#material","uv":[0,4,2,6]},"east":{"texture":"#material","uv":[6,0,8,2]},"south":{"texture":"#material","uv":[6,0,8,2]},"west":{"texture":"#material","uv":[6,0,8,2]},"up":{"texture":"#material","uv":[6,0,8,2]},"down":{"texture":"#material","uv":[6,0,8,2]}}}
+  ]
+}

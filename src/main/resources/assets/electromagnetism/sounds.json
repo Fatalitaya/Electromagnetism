@@ -1,4 +1,5 @@
 {
+  "native_receiver": {"sounds": [{"name": "electromagnetism:alarm_bell", "stream": true}]},
   "alarm_bell": {
     "subtitle": "subtitles.electromagnetism.alarm_bell",
     "sounds": [

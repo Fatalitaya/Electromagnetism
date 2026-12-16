@@ -15,7 +15,7 @@ import net.neoforged.neoforge.registries.DeferredRegister;
 public class ModSounds {
     public static final DeferredRegister<SoundEvent> SOUND_EVENTS =
             DeferredRegister.create(Registries.SOUND_EVENT, ElectromagnetismMod.ID);
-    // public static final DeferredHolder<SoundEvent,SoundEvent> NATIVE_RECEIVER=SOUND_EVENTS.register("native_receiver",()->SoundEvent.createVariableRangeEvent(ElectromagnetismMod.rl("native_receiver")));
+    public static final DeferredHolder<SoundEvent,SoundEvent> NATIVE_RECEIVER=SOUND_EVENTS.register("native_receiver",()->SoundEvent.createVariableRangeEvent(ElectromagnetismMod.rl("native_receiver")));
 
     public static final DeferredHolder<SoundEvent, SoundEvent> ALARM_BELL =
             SOUND_EVENTS.register("alarm_bell", () -> SoundEvent.createVariableRangeEvent(ElectromagnetismMod.rl("alarm_bell")));

@@ -84,9 +84,9 @@ public class TransistorBlockEntity extends SmartBlockEntity {
      */
     private static final NodeConfigurator SLOTS =
             new NodeConfigurator.Builder()
-                    .add(8f, 11f, 9.75f)
-                    .add(5f, 6f, 9.75f)
-                    .add(11f, 6f, 9.75f)
+                    .add(8f, 6.75f, 10.25f)
+                    .add(6f, 3.5f, 10.25f)
+                    .add(10f, 3.5f, 10.25f)
                     .simple(Direction.UP);
 
     private static class ParamSlot extends ValueBoxTransform {
@@ -94,6 +94,11 @@ public class TransistorBlockEntity extends SmartBlockEntity {
 
         ParamSlot(int index) {
             this.index = index;
+        }
+
+        @Override
+        public float getScale() {
+            return 0.22f;
         }
 
         @Override

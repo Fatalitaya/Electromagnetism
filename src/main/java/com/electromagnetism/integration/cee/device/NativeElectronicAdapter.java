@@ -28,7 +28,7 @@ final class NativeElectronicAdapter implements NativeDeviceAdapter {
             var pins = java.util.stream.IntStream.range(0, 5).mapToObj(n -> new PortId(id, n)).toList();
             descriptors.add(new DeviceInput(id, "ports", pins, Map.of()));
             for (int n = 0; n < pins.size(); n++) ports.put(new InWorldNode(n, device.pos), pins.get(n));
-            var law = rectifier(ComponentRatings.HIGH_VOLTAGE_RECTIFIER, false, ModConfigs.server().componentDamage.get());
+            var law = rectifier(ComponentRatings.BRIDGE_LEG, false, ModConfigs.server().componentDamage.get());
             for (int phase = 0; phase < 3; phase++) {
                 UUID upper = branchId(device, "upper/" + phase);
                 UUID lower = branchId(device, "lower/" + phase);
@@ -54,7 +54,15 @@ final class NativeElectronicAdapter implements NativeDeviceAdapter {
             boolean damage = device.type.id().getNamespace().equals("electroenergetics")
                     ? CEEConfigs.server().componentDamage.get() : ModConfigs.server().componentDamage.get();
             main = branchId(device, "junction");
-            branches.add(new Branch(main, p1, p0, "rated_rectifier", rectifier(rating, zener, damage)));
+            if (highVoltage) {
+                branches.add(new Branch(main, p1, p0, "stud_rectifier", Map.of(
+                        "breakdownVolts", 1.2 * rating.peakReverseVolts(), "dynamicOhms", 1.0,
+                        "damageEnabled", damage ? 1.0 : 0.0, "forwardAmperes", rating.continuousForwardAmperes(),
+                        "thresholdVolts", ComponentRatings.STUD_THRESHOLD_VOLTS,
+                        "forwardOhms", ComponentRatings.STUD_FORWARD_OHMS)));
+            } else {
+                branches.add(new Branch(main, p1, p0, "rated_rectifier", rectifier(rating, zener, damage)));
+            }
         } else if (device instanceof com.electromagnetism.content.electronics.bjt.TransistorDevice transistor) {
             var lead=new PortId(id,3);
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal,lead),Map.of()));

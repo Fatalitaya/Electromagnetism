@@ -1,0 +1,35 @@
+{
+  "parent": "minecraft:block/block",
+  "textures": {
+    "material": "electromagnetism:block/component_materials",
+    "particle": "electromagnetism:block/component_materials"
+  },
+  "display": {
+    "gui": {
+      "rotation": [
+        30,
+        225,
+        0
+      ],
+      "translation": [
+        0,
+        6,
+        0
+      ],
+      "scale": [
+        1.25,
+        1.25,
+        1.25
+      ]
+    }
+  },
+  "elements": [
+    {"from":[2,1,7],"to":[4,3,9],"faces":{"west":{"texture":"#material","uv":[0,0,2,2]},"north":{"texture":"#material","uv":[0,0,2,2]},"east":{"texture":"#material","uv":[0,0,2,2]},"south":{"texture":"#material","uv":[0,0,2,2]},"up":{"texture":"#material","uv":[0,0,2,2],"rotation":270},"down":{"texture":"#material","uv":[0,0,2,2]}}},
+    {"from":[4,0,6],"to":[4.5,4,10],"faces":{"west":{"texture":"#material","uv":[2,2,4,4]},"north":{"texture":"#material","uv":[2,2,4,4]},"east":{"texture":"#material","uv":[2,2,4,4]},"south":{"texture":"#material","uv":[2,2,4,4]},"up":{"texture":"#material","uv":[2,2,4,4],"rotation":270},"down":{"texture":"#material","uv":[2,2,4,4]}}},
+    {"from":[4.5,0,6],"to":[5.5,4,10],"faces":{"west":{"texture":"#material","uv":[8,2,10,4]},"north":{"texture":"#material","uv":[8,2,10,4]},"east":{"texture":"#material","uv":[8,2,10,4]},"south":{"texture":"#material","uv":[8,2,10,4]},"up":{"texture":"#material","uv":[8,2,10,4],"rotation":270},"down":{"texture":"#material","uv":[8,2,10,4]}}},
+    {"from":[5.5,0,6],"to":[6,4,10],"faces":{"west":{"texture":"#material","uv":[2,2,4,4]},"north":{"texture":"#material","uv":[2,2,4,4]},"east":{"texture":"#material","uv":[2,2,4,4]},"south":{"texture":"#material","uv":[2,2,4,4]},"up":{"texture":"#material","uv":[2,2,4,4],"rotation":270},"down":{"texture":"#material","uv":[2,2,4,4]}}},
+    {"from":[6,0,6],"to":[6.5,4,10],"faces":{"west":{"texture":"#material","uv":[12,2,14,4]},"north":{"texture":"#material","uv":[12,2,14,4]},"east":{"texture":"#material","uv":[12,2,14,4]},"south":{"texture":"#material","uv":[12,2,14,4]},"up":{"texture":"#material","uv":[12,2,14,4],"rotation":270},"down":{"texture":"#material","uv":[12,2,14,4]}}},
+    {"from":[6.5,0,6],"to":[12,4,10],"faces":{"west":{"texture":"#material","uv":[2,2,4,4]},"north":{"texture":"#material","uv":[2,2,4,4]},"east":{"texture":"#material","uv":[2,2,4,4]},"south":{"texture":"#material","uv":[2,2,4,4]},"up":{"texture":"#material","uv":[2,2,4,4],"rotation":270},"down":{"texture":"#material","uv":[2,2,4,4]}}},
+    {"from":[12,1,7],"to":[14,3,9],"faces":{"west":{"texture":"#material","uv":[0,0,2,2]},"north":{"texture":"#material","uv":[0,0,2,2]},"east":{"texture":"#material","uv":[0,0,2,2]},"south":{"texture":"#material","uv":[0,0,2,2]},"up":{"texture":"#material","uv":[0,0,2,2],"rotation":270},"down":{"texture":"#material","uv":[0,0,2,2]}}}
+  ]
+}

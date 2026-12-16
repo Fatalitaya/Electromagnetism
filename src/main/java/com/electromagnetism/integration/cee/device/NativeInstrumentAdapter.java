@@ -1,5 +1,7 @@
 package com.electromagnetism.integration.cee.device;
 
+import com.electromagnetism.content.instruments.AudioNetworking;
+import com.electromagnetism.content.instruments.MicrophoneDevice;
 import com.electromagnetism.integration.cee.BranchIds;
 import com.electromagnetism.integration.cee.NativeEnergyMeter;
 
@@ -18,46 +20,32 @@ import static com.electromagnetism.integration.cee.BranchIds.meterBranchId;
 import static com.electromagnetism.integration.cee.device.NativeModelParameters.*;
 
 final class NativeInstrumentAdapter implements NativeDeviceAdapter {
-    static boolean isDormantRadio(SimulatedDevice device) {
-        return device instanceof RadioDevice || device instanceof AntennaDevice
-                || device instanceof com.electromagnetism.content.instruments.MicrophoneDevice;
-    }
-
     @Override public boolean capture(NativeCaptureContext context,SimulatedDevice device,DeviceId id) {
         var infrastructure=context.infrastructure();
         var devicesByBranch=context.devicesByBranch();
-        // var captureTime=context.captureTime();
         var descriptors=context.descriptors();
         var branches=context.branches();
         var ports=context.ports();
         UUID main=branchId(device,"main");
-        var p0=new PortId(id,0);var p1=new PortId(id,1);var internal=new PortId(id,2);
-        /* Radio disabled.
-        if (device instanceof RadioDevice || device instanceof AntennaDevice) {
-            if (device instanceof RadioDevice radio) NativeRadioLinks.station(radio, branches, waveforms);
-            if (device instanceof AntennaDevice antenna && (!(antenna.radiationResistance > 0)
-                    || !Double.isFinite(antenna.radiationResistance) || !(antenna.couplingCapacitance > 0)
-                    || !Double.isFinite(antenna.couplingCapacitance)))
-                throw new IllegalArgumentException("Invalid antenna resistance or coupling capacitance");
-            NativeRadioLinks.declare(device,descriptors,ports);devicesByBranch.put(main,device);return true;
-        } else if (device instanceof com.electromagnetism.content.instruments.MicrophoneDevice microphone) {
-            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
-            branches.add(new Branch(main,p0,p1,"audio_source",Map.of("sampleSeconds",1.0/16000,"peakVolts",1.0,"resistanceOhms",600.0),List.of(),com.electromagnetism.content.instruments.AudioNetworking.input(infrastructure.level,microphone,main,captureTime)));devicesByBranch.put(main,device);
-        }
-        */
-        // Preserve external wire endpoints on saved devices as independent open circuits.
-        if (isDormantRadio(device)) {
-            int count = device instanceof RadioDevice ? 6 : 2;
-            var terminals = new ArrayList<PortId>(count);
-            for (int pin = 0; pin < count; pin++) {
-                var port = new PortId(id, pin);
-                terminals.add(port);
-                ports.put(new InWorldNode(pin, device.pos), port);
-            }
-            descriptors.add(new DeviceInput(id, "ports", terminals, Map.of()));
+        var p0=new PortId(id,0);var p1=new PortId(id,1);
+        if (device instanceof RadioDevice radio) {
+            NativeRadioLinks.station(radio, branches, context.waveforms());
+            NativeRadioLinks.declare(device, descriptors, ports);
+            devicesByBranch.put(main, device);
             return true;
-        }
-        if(device instanceof com.electromagnetism.content.instruments.SignalGeneratorDevice) {
+        } else if (device instanceof AntennaDevice antenna) {
+            if (!(antenna.radiationResistance > 0) || !Double.isFinite(antenna.radiationResistance)
+                    || !(antenna.couplingCapacitance > 0) || !Double.isFinite(antenna.couplingCapacitance))
+                throw new IllegalArgumentException("Invalid antenna resistance or coupling capacitance");
+            NativeRadioLinks.declare(device, descriptors, ports);
+            devicesByBranch.put(main, device);
+            return true;
+        } else if (device instanceof MicrophoneDevice microphone) {
+            descriptors.add(new DeviceInput(id, "ports", List.of(p0, p1), Map.of()));
+            branches.add(new Branch(main, p0, p1, "audio_source",
+                    Map.of("sampleSeconds", 1.0 / 16000, "peakVolts", 1.0, "resistanceOhms", 600.0),
+                    List.of(), AudioNetworking.input(infrastructure.level, microphone, main, context.captureTime())));
+        } else if (device instanceof com.electromagnetism.content.instruments.SignalGeneratorDevice) {
             if(!(infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.content.instruments.SignalGeneratorBlockEntity generator))throw new IllegalStateException("Missing signal generator settings at "+device.pos);
             var settings=generator.settings();
             GeneratorCircuit.emit(settings, id, role -> branchId(device, role), descriptors, branches);

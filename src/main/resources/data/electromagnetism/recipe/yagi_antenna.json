@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "ICI",
+    "IAI",
+    "ICI"
+  ],
+  "key": {
+    "I": {
+      "item": "minecraft:iron_nugget"
+    },
+    "C": {
+      "item": "minecraft:copper_ingot"
+    },
+    "A": {
+      "item": "electromagnetism:antenna"
+    }
+  },
+  "result": {
+    "id": "electromagnetism:yagi_antenna",
+    "count": 1
+  }
+}

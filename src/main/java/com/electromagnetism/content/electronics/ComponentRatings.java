@@ -7,7 +7,10 @@ public final class ComponentRatings {
     public record Rectifier(double peakReverseVolts, double continuousForwardAmperes) {}
 
     public static final Rectifier DIODE = new Rectifier(100, 5);
-    public static final Rectifier HIGH_VOLTAGE_RECTIFIER = new Rectifier(4000, 10);
+    public static final Rectifier BRIDGE_LEG = new Rectifier(4000, 10);
+    public static final Rectifier HIGH_VOLTAGE_RECTIFIER = new Rectifier(4000, 25);
+    public static final double STUD_THRESHOLD_VOLTS = 1.0;
+    public static final double STUD_FORWARD_OHMS = 0.020;
 
     public static final double DETECTOR_AMPERES = 0.020;
 
@@ -39,9 +42,9 @@ public final class ComponentRatings {
 
     public static final Resistor POWER_RESISTOR = new Resistor("power_resistor", 10, 1000, 60);
     public static final Capacitor DC_LINK_CAPACITOR = new Capacitor("dc_link_capacitor", 4.7e-3, 450,
-            new SeriesLoss(0.03, 10, 600));
-    public static final Inductor POWER_CHOKE = new Inductor("power_choke", 0.4, 500,
-            new SeriesLoss(0.4, 10, 100));
+            new SeriesLoss(0.019, 20.7, 600));
+    public static final Inductor POWER_CHOKE = new Inductor("power_choke", 2.5e-3, 500,
+            new SeriesLoss(0.047, 10, 100));
 
     public static final Resistor SIGNAL_RESISTOR = new Resistor("signal_resistor", 1000, 0.25, 10);
     public static final Capacitor SIGNAL_CAPACITOR = new Capacitor("signal_capacitor", 1e-6, 50,

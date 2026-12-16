@@ -582,7 +582,6 @@
             })});
     }
 
-/* Radio disabled.
     // Origin is the position of the broadcast antenna in the overworld. All offsets are in blocks.
     // connect on a later tick after setup. start selects the 50 Hz generator; input-normal selects the mic.
     // wired selects a direct RF cable; wireless selects antenna feeds. open/close switch the TX feed.
@@ -607,7 +606,7 @@
             receive:part(em+'antenna',8,0,2), rx:part(em+'radio_receiver',8,-3,6),
             rxPower:part(battery,11,-3,2),
             detector:part('electroenergetics:diode',8,-6,2), cap:part('electroenergetics:capacitor',11,-6,2),
-            load:part('electroenergetics:creative_resistor',11,-9,2), scope:part(em+'oscilloscope',8,-9,2)
+            load:part('electroenergetics:creative_resistor',11,-9,2)
         };
         // Common-emitter microphone preamplifier with switchable base bias.
         var cee='electroenergetics:';
@@ -706,7 +705,6 @@
         link('amp','outputCap',1,'tx',2);
         link('amp','txPower',1,'tx',3);
         pair('load','load',0,'cap',0);
-        pair('load','scope',0,'cap',0);
         link('load','rx',5,'cap',1);
         link('forward','rx',4,'detector',1);
         link('forward','detector',0,'cap',0);
@@ -802,22 +800,18 @@
             }
             if (j===count) report.pilotPeakVolts=2*Math.sqrt(real*real+imag*imag)/count;
         }
-        var detector=level.getBlockEntity(items.scope.at), trace=detector.samples(), sum=0;
-        report.detectorMeanVolts=null;
-        if (!detector.observationsStale() && trace.size()>=count) {
-            var valid=true;
-            for (var k=trace.size()-count;k<trace.size();k++) {
-                var point=trace.get(k).value(); if (!point.isPresent()) { valid=false; break; }
-                sum+=point.getAsDouble();
-            }
-            if (valid && report.windowEnd===Number(trace.get(trace.size()-1).timeSeconds())) report.detectorMeanVolts=sum/count;
-        }
+        // Measure the detector load directly in the receiver's accepted window.
+        var ids = Java.loadClass('com.electromagnetism.integration.cee.BranchIds');
+        var load = data.ticker.electromagnetism$reading(ids.branchId(device('load'), 'main'));
+        report.detectorMeanVolts = null;
+        if (report.windowEnd !== null && load.isPresent() &&
+                Math.abs(Number(load.get().windowEnd()) - report.windowEnd) <= 1/16000 + 1e-8)
+            report.detectorMeanVolts = Number(load.get().meanVoltage());
         report.status=String(data.ticker.electromagnetism$nativeStatus());
         report.blockers=String(data.ticker.electromagnetism$inspectInputs().blockers());
         return JSON.stringify(report);
     }
 
-*/
     var Pos = Java.loadClass('net.minecraft.core.BlockPos');
     var Registry = Java.loadClass('net.minecraft.core.registries.BuiltInRegistries');
     var Id = Java.loadClass('net.minecraft.resources.ResourceLocation');
@@ -834,7 +828,7 @@
     switch (ceeScene) {
         case 'devices': return devicesScene();
         case 'machines': return machinesScene();
-        // case 'radio': return radioScene();
+        case 'radio': return radioScene();
         default: throw new Error('Unknown scene: ' + ceeScene);
     }
 })();

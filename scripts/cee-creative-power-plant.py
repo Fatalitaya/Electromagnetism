@@ -488,6 +488,10 @@ var ceeWiringSamples, ceeLiftedWires;
                 }
                 if(owner && String(b.model())==='rated_rectifier'){
                     rectifierRatings[String(b.id())]=Number(b.parameters().get('ratedWatts'));
+                } else if(owner && String(b.model())==='stud_rectifier'){
+                    var stud=b.parameters(), amps=Number(stud.get('forwardAmperes'));
+                    rectifierRatings[String(b.id())]=amps*(Number(stud.get('thresholdVolts'))+
+                        amps*Number(stud.get('forwardOhms')));
                 }
                 if(owner && !dc && String(b.model())==='tapped_transformer'){
                     var model=b.parameters();

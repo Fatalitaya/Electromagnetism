@@ -313,6 +313,8 @@ final class NativeWireCodec {
             case "capacitor" -> new Model(3, "capacitanceFarads");
             case "inductor" -> new Model(4, "inductanceHenries");
             case "insulation" -> new Model(38, "withstandVolts", "dynamicOhms", "damageEnabled");
+            case "stud_rectifier" -> new Model(39, "breakdownVolts", "dynamicOhms", "damageEnabled",
+                    "forwardAmperes", "thresholdVolts", "forwardOhms");
             case "rated_rectifier" -> new Model(37, "breakdownVolts", "dynamicOhms", "ratedWatts", "damageEnabled", "forwardAmperes");
             case "diode" -> new Model(5, "saturationAmperes", "thermalVolts", "junctionFarads");
             case "sine_voltage_source" -> new Model(6, "offsetVolts", "peakVolts", "frequencyHz", "phaseRadians");
@@ -349,6 +351,17 @@ final class NativeWireCodec {
     static double[] parameters(String name, Map<String, Double> values) {
         Model model = model(name);
         if (!values.keySet().equals(model.names())) throw rejected("Unexpected/missing SI parameters for " + name);
+        if (name.equals("stud_rectifier")) {
+            double knee = values.get("breakdownVolts"), reverse = values.get("dynamicOhms");
+            double amps = values.get("forwardAmperes"), damage = values.get("damageEnabled");
+            double threshold = values.get("thresholdVolts"), forward = values.get("forwardOhms");
+            if (values.values().stream().anyMatch(v -> !Double.isFinite(v))
+                    || knee < 0.05 || reverse <= 0 || reverse * 2e-8 >= 1
+                    || amps < 0.01 || amps > 1e6 || (damage != 0 && damage != 1)
+                    || threshold <= 0 || forward <= 0 || forward * 2e-8 >= 1
+                    || !Double.isFinite(amps * (threshold + amps * forward)))
+                throw rejected("Invalid stud rectifier calibration");
+        }
         if(name.equals("shaft_boundary") || name.equals("ac_shaft")) {
             double k=values.get("newtonMetresPerAmpere"),omega=values.get("radiansPerSecond");
             if(!Double.isFinite(k) || k<0 || k>1e6 || !Double.isFinite(omega) || Math.abs(omega)>1e6)

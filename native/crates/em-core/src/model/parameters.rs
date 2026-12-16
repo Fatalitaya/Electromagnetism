@@ -47,6 +47,24 @@ impl Element {
                 23,
                 vec![start, peak, rise, fall, ohms, continuing, duration],
             ),
+            // Stud diode: reverse knee (V), reverse resistance (ohms), damage flag,
+            // rated current (A), forward intercept (V), forward resistance (ohms).
+            Self::Rectifier(
+                m @ super::rectifier::Rectifier {
+                    stud_forward: Some((threshold, resistance)),
+                    ..
+                },
+            ) => (
+                39,
+                vec![
+                    m.knee_volts,
+                    m.slope_ohms,
+                    f64::from(u8::from(m.damage)),
+                    m.forward_amperes,
+                    threshold,
+                    resistance,
+                ],
+            ),
             // Parameter order is reverse knee (V), reverse slope resistance (Ω), thermal rating
             // (W), damage enable and continuous forward current (A).
             Self::Rectifier(m) => (
@@ -167,6 +185,24 @@ impl Element {
             (36, &[gain]) => Self::IdealTransformer { gain },
             (35, &[siemens, coupling]) => Self::AntennaPair { siemens, coupling },
             (31..=33, _) => Self::Broadcast(super::broadcast::Station::decode(tag, p)?),
+            (
+                39,
+                &[
+                    knee_volts,
+                    slope_ohms,
+                    damage,
+                    forward_amperes,
+                    threshold,
+                    resistance,
+                ],
+            ) if damage == 0.0 || damage == 1.0 => Self::Rectifier(super::rectifier::Rectifier {
+                knee_volts,
+                forward_amperes,
+                slope_ohms,
+                watts: forward_amperes * (threshold + resistance * forward_amperes),
+                damage: damage == 1.0,
+                stud_forward: Some((threshold, resistance)),
+            }),
             (37, &[knee_volts, slope_ohms, watts, damage, forward_amperes])
                 if damage == 0.0 || damage == 1.0 =>
             {
@@ -174,6 +210,7 @@ impl Element {
                     knee_volts,
                     forward_amperes,
                     slope_ohms,
+                    stud_forward: None,
                     watts,
                     damage: damage == 1.0,
                 })

@@ -27,10 +27,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 /** World MOSFET terminals are numbered gate, drain, source. The block variant sets channel type. */
 public class MosfetBlock extends DirectionalRolledDeviceBlock<MosfetDevice> implements IBE<MosfetBlockEntity> {
     private static final VoxelShaper SHAPE = new com.simibubi.create.AllShapes.Builder(
-            Shapes.box(4 / 16d, 0, 3 / 16d, 12 / 16d, 2 / 16d, 13 / 16d)).forDirectional();
-    private static final VoxelShaper SHAPE_ROLL = new com.simibubi.create.AllShapes.Builder(
-            Shapes.box(3 / 16d, 0, 4 / 16d, 13 / 16d, 2 / 16d, 12 / 16d)).forDirectional();
-
+            Shapes.box(3 / 16d, 0, 3 / 16d, 13 / 16d, 2 / 16d, 13 / 16d)).forDirectional();
     /**
      * The gate occupies one side and drain and source the other. Anchor wires at the pins on the
      * underside.
@@ -71,7 +68,7 @@ public class MosfetBlock extends DirectionalRolledDeviceBlock<MosfetDevice> impl
 
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
-        return (state.getValue(ROLL) ? SHAPE_ROLL : SHAPE).get(state.getValue(FACING));
+        return SHAPE.get(state.getValue(FACING));
     }
 
     @Override

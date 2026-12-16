@@ -4,11 +4,11 @@
 # A capture-to-delivery overrun or an unobserved timeout exit fails the audit.
 param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet('plant','half-wave-short','full-wave','full-wave-phase-open','full-wave-load-open','wiring-faults','machines','train-conventional','train-power-loss','combined','phase-contact','coupler-contact','rail-contact')]
+    [ValidateSet('plant','half-wave-short','full-wave','full-wave-phase-open','full-wave-load-open','wiring-faults','machines','radio','train-conventional','train-power-loss','combined','phase-contact','coupler-contact','rail-contact')]
     [string[]]$Scenario,
     [guid]$ConventionalTrainId,
     [guid]$ElectricTrainId,
-    # [ValidateCount(3,3)][int[]]$RadioOrigin,
+    [ValidateCount(3,3)][int[]]$RadioOrigin,
     [ValidateRange(1,65535)][int]$Port = 25585,
     [ValidateCount(3,3)][int[]]$FullWaveOrigin,
     [string]$RailPairs,
@@ -62,7 +62,6 @@ function Test-TrainAcceleration([string]$Mode, [guid]$TrainId) {
     throw "No verified Create acceleration interval for $TrainId ($Mode, fuel=$Fuel, powered=$powered). Last sample: $($s | ConvertTo-Json -Compress)"
 }
 
-<# Radio disabled.
 function Test-RadioStations {
     function Invoke-Station([string]$Action) {
         Invoke-Scene radio -Action $Action -Origin $RadioOrigin
@@ -136,13 +135,12 @@ function Test-RadioStations {
     if (!$passed) { throw 'Receiver pilot did not follow the RF feed' }
 }
 
-#>
 function Assert-WorkloadArguments([string]$name) {
     if ($name -like '*-contact' -and (!$RailPairs -or !(Test-Path -LiteralPath $RailPairs -PathType Leaf))) {
         throw 'Contact scenarios require -RailPairs with loaded stands wired for the selected contact.'
     }
     if ($name -eq 'combined' -and !$AuditSolveTimes) { throw 'The combined observation requires -AuditSolveTimes and powered fixtures in the same world.' }
-    # if ($name -eq 'radio' -and !$RadioOrigin) { throw 'Radio requires -RadioOrigin X,Y,Z.' }
+    if ($name -eq 'radio' -and !$RadioOrigin) { throw 'Radio requires -RadioOrigin X,Y,Z.' }
     if ($name -eq 'train-conventional' -and !$ConventionalTrainId) { throw 'Select the assembled train with -ConventionalTrainId.' }
     if ($name -eq 'train-power-loss' -and !$ElectricTrainId) { throw 'Select the overhead-powered train with -ElectricTrainId.' }
     if ($name -eq 'wiring-faults' -and !$FullWaveOrigin) { throw 'Wiring faults require -FullWaveOrigin X,Y,Z. The DC bench sits 16 blocks east.' }
@@ -171,7 +169,7 @@ function Invoke-Workload([string]$name) {
         'train-power-loss' {
             Test-TrainAcceleration power-loss $ElectricTrainId
         }
-        # 'radio' { Test-RadioStations }
+        'radio' { Test-RadioStations }
         'machines' {
             Invoke-Scene machines -Action verify-machines | ConvertTo-Json -Depth 20
         }
