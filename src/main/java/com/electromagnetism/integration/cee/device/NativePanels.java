@@ -119,13 +119,12 @@ public final class NativePanels {
                 branches.add(new Branch(main,p.get(reference),meter.disconnected ? freeEnd(id, slot, 2, terminals) : p.get(1),"resistor",Map.of("resistanceOhms",resistance)));
                 var accepted=new HashMap<UUID,Reading>();
                 Consumer<Reading> consume=r->{
-                    accepted.put(r.branch(),r);if(accepted.size()!=legs.size())return;
-                    double watts=0,joules=0;
-                    for(var value:accepted.values()) {
-                        if(value.windowStart()!=r.windowStart() || value.windowEnd()!=r.windowEnd())return;
-                        watts+=value.activePower();joules+=value.totalAbsorbedEnergy()-value.totalReturnedEnergy();
-                    }
-                    meter.activePower=watts;meter.totalEnergy=joules/3_600_000;meter.sendData();
+                    accepted.put(r.branch(), r);
+                    EnergyMeterSample.from(legs, accepted, r.windowStart(), r.windowEnd()).ifPresent(sample -> {
+                        meter.activePower = sample.watts();
+                        meter.totalEnergy = sample.joules() / 3_600_000;
+                        meter.sendData();
+                    });
                 };
                 for(var leg:legs)consumers.put(leg,consume);
                 invalidators.computeIfAbsent(id,key->new ArrayList<>()).add(()->{meter.activePower=Double.NaN;meter.sendData();});

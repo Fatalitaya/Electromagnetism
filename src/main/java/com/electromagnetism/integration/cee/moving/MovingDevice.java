@@ -421,38 +421,43 @@ final class MovingDevice {
     }
 
     void accept(Map<UUID, Reading> readings, UUID session, double start, double end) {
-        if (damaged || end <= start || (session.equals(lastSession) && end <= lastEnd)) return;
+        if (damaged || end <= start) return;
+        boolean sameSession = session.equals(lastSession);
+        if (sameSession && end < lastEnd) return;
+        // A delivery failure can invalidate the display after the rotor advanced.
+        // Restore that sample on retry without integrating the accepted torque twice.
+        boolean replay = sameSession && end == lastEnd;
+        if (replay && last != null) return;
         double torque = 0;
         int count = 0;
-        double joules = 0;
-        double watts = 0;
+        var contacts = control().equals("meter") ? new ArrayList<UUID>(2) : null;
         Reading sample = null;
         for (var branch : model.branches()) {
-            var reading = readings.get(configured(branch).id());
+            UUID branchId = configured(branch).id();
+            if (contacts != null && branch.model().equals("wattmeter_contact")) contacts.add(branchId);
+            var reading = readings.get(branchId);
             if (reading == null || reading.windowStart() != start || reading.windowEnd() != end) continue;
             if (control().equals("panel")) MovingPanel.observe(data, reading);
             if (sample == null) sample = reading;
-            if (branch.model().equals("wattmeter_contact")) {
-                watts += reading.activePower();
-                joules += reading.totalAbsorbedEnergy() - reading.totalReturnedEnergy();
-            }
             if (model.shafts().contains(branch.id()) && reading.torqueNewtonMetres().isPresent()) {
                 torque += reading.torqueNewtonMetres().getAsDouble();
                 count++;
             }
         }
         if (sample == null) return;
-        last = sample;
-        if (control().equals("meter")) {
-            data.putDouble("Joules", joules);
-            data.putDouble("Watts", watts);
+        if (contacts != null) {
+            var meter = EnergyMeterSample.from(contacts, readings, start, end);
+            if (meter.isEmpty()) return;
+            data.putDouble("Joules", meter.get().joules());
+            data.putDouble("Watts", meter.get().watts());
         }
+        last = sample;
         if (motor()) {
             var copper = readings.get(BranchIds.branchId(id(), "copper/0"));
             if (copper != null) last = copper;
             lastTorque = count == model.shafts().size() ? torque : Double.NaN;
         }
-        if (count > 0 && count == model.shafts().size()) {
+        if (!replay && count > 0 && count == model.shafts().size()) {
             double next = NativeLinearBridge.freeRotorSpeed(radiansPerSecond, torque, end - start);
             if (Double.isFinite(next)) radiansPerSecond = next;
         }

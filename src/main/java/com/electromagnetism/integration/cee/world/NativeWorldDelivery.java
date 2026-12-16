@@ -2,20 +2,14 @@ package com.electromagnetism.integration.cee.world;
 
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.CeeSimulationAccess;
-import com.electromagnetism.integration.cee.CeeWaveformConsumer;
-import com.electromagnetism.integration.cee.NativeEnergyMeter;
 import com.electromagnetism.integration.cee.device.NativeAlternators;
 import com.electromagnetism.integration.cee.device.NativeConverterBoundary;
-import com.electromagnetism.integration.cee.device.NativeCoreCooling;
-import com.electromagnetism.integration.cee.device.NativeFluidPump;
 import com.electromagnetism.integration.cee.device.NativeFuseHolder;
-import com.electromagnetism.integration.cee.device.NativeInductionMotor;
 import com.electromagnetism.integration.cee.device.NativeLamp;
 import com.electromagnetism.integration.cee.device.NativeMotorBoundary;
 import com.electromagnetism.integration.cee.device.NativePanels;
 import com.electromagnetism.integration.cee.device.NativePumpBoundary;
 import com.electromagnetism.integration.cee.device.NativeRotorBoundary;
-import com.electromagnetism.integration.cee.device.NativeTransformerGeometry;
 import com.electromagnetism.integration.cee.display.NativeBulbDisplay;
 import com.electromagnetism.integration.cee.display.NativeBuzzerDisplay;
 import com.electromagnetism.integration.cee.display.NativeCellDisplay;
@@ -27,14 +21,12 @@ import com.electromagnetism.integration.cee.display.NativeHvDisplay;
 import com.electromagnetism.integration.cee.display.NativeIndicatorDisplay;
 import com.electromagnetism.integration.cee.display.NativeRegulatorDisplay;
 import com.electromagnetism.integration.cee.display.NativeSynchroscopeDisplay;
-import com.electromagnetism.integration.cee.display.NativeThreePhaseReading;
 import com.electromagnetism.integration.cee.display.NativeTransformerDisplay;
 import com.electromagnetism.integration.cee.train.NativeTrains;
 import com.electromagnetism.integration.cee.wire.NativeConductors;
 
 import com.electromagnetism.simulation.*;
 import com.electromagnetism.integration.cee.display.RmsDisplayWindow;
-import com.electromagnetism.config.ModConfigs;
 import com.electromagnetism.content.electromechanics.AcMotorBlockEntity;
 import com.electromagnetism.content.thermal.heater.HeatingCoilDevice;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
@@ -44,8 +36,6 @@ import net.minecraft.nbt.*;
 import java.util.*;
 import static com.electromagnetism.simulation.SimulationProtocol.*;
 
-import static com.electromagnetism.integration.cee.BranchIds.branchId;
-import static com.electromagnetism.integration.cee.BranchIds.meterBranchId;
 
 final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
     private final InfrastructureSavedData infrastructure;
@@ -177,7 +167,6 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
     }
     @Override public DeliveryReceipt apply(SimulationCoordinator.Frame historical,SimulationCoordinator.Frame live,Observations observations,java.util.function.BiConsumer<List<UUID>,SimulationCoordinator.Frame> destroyed) {
         worldMutations++;
-        for(var channel:historical.waveforms())if(channel.voltmeter())meterReadings.remove(channel);
         var devicesByBranch=new HashMap<UUID,SimulatedDevice>();
         historical.recipients().branches().forEach((branch,id)->{if(!id.equals(live.recipients().branches().get(branch)))return;
             var device=resolve(historical.recipients(),id);if(device!=null)devicesByBranch.put(branch,device);});
@@ -197,7 +186,15 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         // Check all live recipients first so a missing consumer cannot leave a damage batch partly applied.
         if(!observations.events().isEmpty() && !live.blockers().isEmpty())
             throw new IllegalStateException("Cannot resolve protection targets: "+live.blockers());
-        for(var event:observations.events())if(!confirmedEvents.containsKey(new EventKey(observations.accepted().revision().session(),event.id()))) {
+        var boundary = observations.accepted();
+        for (var event : observations.events()) {
+            var receipt = confirmedEvents.get(new EventKey(boundary.revision().session(), event.id()));
+            if (receipt != null) {
+                if (receipt.revision() != null && (!receipt.revision().equals(boundary.revision())
+                        || receipt.time() != boundary.end()))
+                    throw new IllegalStateException("Saved world effect belongs to a different accepted boundary");
+                continue;
+            }
             if(!currentBranches.contains(event.branch()))continue; // The recipient bound at capture has been explicitly retired.
             if (trains.owns(event.branch())) continue;
             var owner=devicesByBranch.get(event.branch());
@@ -207,13 +204,17 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             if(event.action()==EventAction.DAMAGE && owner==null && !wiresByBranch.containsKey(event.branch()) && !panels.owns(event.branch()))
                 throw new IllegalStateException("Missing protection event consumer: "+event.branch());
         }
+        for (var channel : historical.waveforms()) {
+            if (channel.voltmeter()) meterReadings.remove(channel);
+        }
         var effects=new HashMap<>(historical.recipients().effects());
         effects.entrySet().removeIf(entry->!entry.getValue().equals(live.recipients().effects().get(entry.getKey())));
         environment.apply(infrastructure,observations,effects);
         devicesByBranch.values().removeIf(device->infrastructure.deviceSD.getDevice(device.pos)!=device);
 
         if(observations.accepted().end()>observations.accepted().start()) {
-            historical.branches().forEach(b->readings.remove(b.id()));for(var reading:observations.readings()) {
+            historical.branches().forEach(b -> readings.remove(b.id()));
+            for (var reading : observations.readings()) {
                 if(reading.source()==ReadingSource.TERMINAL_DIFFERENCE) {
                     live.waveforms().stream().filter(c -> c.voltmeter() && c.channel().equals(reading.branch())
                             && historical.waveforms().contains(c)).findFirst().ifPresent(c -> meterReadings.put(c,reading));
@@ -223,150 +224,40 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                 panels.accept(reading,this::displaySample);
                 if(wiresByBranch.containsKey(reading.branch()))displaySample(reading);
                 readings.put(reading.branch(),reading);
-                var owner=devicesByBranch.get(reading.branch());
-                if(owner instanceof com.george_vi.electroenergetics.content.transmission_distribution.hv_switch.HVSwitchDevice
-                        && infrastructure.level.getBlockEntity(owner.pos) instanceof NativeHvDisplay hv)hv.electromagnetism$arc(reading.temperatureKelvin().orElse(0),reading.temperatureKelvin().isPresent());
-                if(owner instanceof com.george_vi.electroenergetics.content.frequency_meter.FrequencyMeterDevice && infrastructure.level.getBlockEntity(owner.pos) instanceof NativeFrequencyDisplay frequency)frequency.electromagnetism$frequency(reading.frequency());
-                if(owner instanceof com.george_vi.electroenergetics.content.transmission_distribution.sf6_breaker.SF6BreakerDevice breaker) {
-                    boolean closed=historical.branches().stream().filter(branch->branch.id().equals(reading.branch())).findFirst().orElseThrow().parameters().get("ambientOhms")<1;
-                    if(breaker.closed!=closed)com.george_vi.electroenergetics.CEESoundEvents.playOnServer(infrastructure.level,breaker.pos,com.george_vi.electroenergetics.CEESoundEvents.SF6_TRIP.get(),1,1);
-                    breaker.closed=closed;
-                    for(var member:damageAssemblies.getOrDefault(breaker,List.of())) {
-                        if(member!=breaker && member instanceof com.george_vi.electroenergetics.content.transmission_distribution.sf6_breaker.SF6BreakerDevice other
-                                && infrastructure.deviceSD.getDevice(other.pos)==other)other.closed=closed;
-                    }
-                }
-                if(owner instanceof NativeFuseHolder holder)for(var slot:holder.electromagnetism$slots()) {
-                    if(reading.branch().equals(branchId(owner,"fuse-holder/"+slot.identity())))holder.electromagnetism$slotReading(slot.identity(),reading);
-                }
-                if(owner instanceof com.george_vi.electroenergetics.content.buzzer.BuzzerDevice && infrastructure.level.getBlockEntity(owner.pos) instanceof NativeBuzzerDisplay buzzer)buzzer.electromagnetism$buzzer(reading.rmsVoltage(),true);
-                if(owner instanceof com.george_vi.electroenergetics.content.bulb.BulbDevice bulb && infrastructure.level.getBlockEntity(owner.pos) instanceof NativeBulbDisplay display)
-                    display.electromagnetism$setNativeLight((reading.temperatureKelvin().orElse(293.15)-293.15)/300,!bulb.destroyed && reading.temperatureKelvin().isPresent());
-                if(owner instanceof com.george_vi.electroenergetics.content.resistive_heater.ResistiveHeaterDevice
-                        && infrastructure.level.getBlockEntity(owner.pos) instanceof NativeHeaterDisplay heater)heater.electromagnetism$acceptHeat(reading);
-                if(owner instanceof com.electromagnetism.content.acoustics.bell.ElectricBellDevice && reading.branch().equals(branchId(owner,"main"))
-                        && infrastructure.level.getBlockEntity(owner.pos) instanceof com.electromagnetism.content.acoustics.bell.ElectricBellBlockEntity bell)bell.acceptNative(reading);
-                if(devicesByBranch.get(reading.branch()) instanceof NativeLamp lamp)lamp.acceptNative(reading);
-                else if(devicesByBranch.get(reading.branch()) instanceof HeatingCoilDevice heater)heater.acceptNative(reading);
-                if(devicesByBranch.get(reading.branch()) instanceof com.george_vi.electroenergetics.content.gauge.GaugeDevice gauge
-                        && infrastructure.level.getBlockEntity(gauge.pos) instanceof NativeGauge consumer)consumer.electromagnetism$acceptGauge(reading,displaySample(reading));
+                BranchDisplayDelivery.apply(infrastructure, devicesByBranch.get(reading.branch()), reading,
+                        historical, damageAssemblies, this::displaySample);
             }
         }
-        for(var device:new HashSet<>(devicesByBranch.values())) {
-            if(infrastructure.deviceSD.getDevice(device.pos)!=device)continue;
-            if(device instanceof com.george_vi.electroenergetics.content.converter.ConverterDevice converter
-                    && infrastructure.level.getBlockEntity(device.pos) instanceof NativeConverterBoundary display) {
-                display.electromagnetism$displayPower(converterPower(converter));
-            }
-            if(device instanceof com.george_vi.electroenergetics.content.electric_pump.ElectricPumpDevice
-                    && infrastructure.level.getBlockEntity(device.pos) instanceof NativePumpBoundary display) {
-                display.electromagnetism$displayPower(NativeFluidPump.inputPower(device,readings));
-            }
-            if(device instanceof com.george_vi.electroenergetics.content.transmission_distribution.voltage_regulator.VoltageRegulatorDevice regulator && regulator.bottom
-                    && infrastructure.level.getBlockEntity(device.pos) instanceof NativeRegulatorDisplay display) {
-                var input=readings.get(branchId(device,"regulator/input-voltage"));
-                var output=readings.get(branchId(device,"regulator/output-voltage"));
-                var transfer=readings.get(branchId(device,"regulator/input-power"));
-                if(input==null || output==null || transfer==null)display.electromagnetism$displayRegulator(0,0,0);
-                else {
-                    var in=displaySample(input);var out=displaySample(output);var power=displaySample(transfer);
-                    if(in!=null && out!=null && power!=null && in.end()==input.windowEnd() && out.end()==in.end() && power.end()==in.end())
-                        display.electromagnetism$displayRegulator(in.voltage(),out.voltage(),Math.abs(power.activePower()));
-                }
-            }
-            if(device instanceof com.electromagnetism.content.electromechanics.excitation.ExcitationStatorDevice && infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.content.electromechanics.excitation.ExcitationStatorBlockEntity field) {
-                var coil=readings.get(branchId(device,"main"));if(coil!=null)field.acceptNative(coil);else field.nativeUnavailable();
-            }
-            if(device instanceof com.george_vi.electroenergetics.content.synchroscope.SynchroscopeDevice && infrastructure.level.getBlockEntity(device.pos) instanceof NativeSynchroscopeDisplay display) {
-                var probes=java.util.stream.IntStream.range(0,6).mapToObj(n->readings.get(branchId(device,"sync/"+n))).toList();
-                var result=NativeThreePhaseReading.from(probes);display.electromagnetism$synchroscope(result.degrees(),result.correctOrder());
-            }
-            if(device instanceof com.george_vi.electroenergetics.content.indicator_bulb.IndicatorBulbDevice indicator && infrastructure.level.getBlockEntity(device.pos) instanceof NativeIndicatorDisplay display) {
-                var first=readings.get(branchId(device,"main"));var second=readings.get(branchId(device,"indicator/1"));
-                boolean valid=(indicator.side==1 || first!=null) && (indicator.side==0 || second!=null);
-                display.electromagnetism$indicators(first==null?0:first.rmsVoltage()/70,second==null?0:second.rmsVoltage()/70,valid);
-            }
-            if((device instanceof com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerDevice
-                    || device instanceof com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerCoreDevice)
-                    && infrastructure.level.getBlockEntity(device.pos) instanceof NativeTransformerDisplay display) {
-                var primary=readings.get(branchId(device,"primary-meter"));var secondary=readings.get(branchId(device,"secondary-meter"));var voltage=readings.get(branchId(device,"secondary-voltage"));
-                if(primary==null || secondary==null || voltage==null)display.electromagnetism$transformerUnavailable();
-                else {
-                    var in=displaySample(primary);var out=displaySample(voltage);var power=displaySample(secondary);
-                    if(in==null || out==null || power==null || in.end()!=primary.windowEnd() || out.end()!=in.end() || power.end()!=in.end())continue;
-                    if(device instanceof com.george_vi.electroenergetics.content.transmission_distribution.transformer.TransformerCoreDevice) {
-                        double dissipation=2*100*NativeTransformerGeometry.coolingPerWinding(infrastructure.level,device.pos);
-                        if(display instanceof NativeCoreCooling cooling)cooling.electromagnetism$coolingLimit(dissipation);
-                        for(var partner:damageAssemblies.getOrDefault(device,List.of())) {
-                            if(partner==device || infrastructure.deviceSD.getDevice(partner.pos)!=partner
-                                    || !(infrastructure.level.getBlockEntity(partner.pos) instanceof NativeTransformerDisplay other))continue;
-                            if(other instanceof NativeCoreCooling cooling)cooling.electromagnetism$coolingLimit(dissipation);
-                            other.electromagnetism$acceptTransformer(in.voltage(),out.voltage(),Math.abs(power.activePower()));
-                        }
-                    }
-                    display.electromagnetism$acceptTransformer(in.voltage(),out.voltage(),Math.abs(power.activePower()));
-                }
-            }
-            if(device instanceof NativeEnergyMeter && infrastructure.level.getBlockEntity(device.pos) instanceof NativeEnergyDisplay display) {
-                int count=device instanceof com.george_vi.electroenergetics.content.energy_meter.TriPolarEnergyMeterDevice?2:1;
-                double watts=0,joules=0;boolean valid=true;
-                for(int leg=0;leg<count;leg++) {var reading=readings.get(meterBranchId(device,leg));if(reading==null){valid=false;break;}watts+=reading.activePower();joules+=reading.totalAbsorbedEnergy()-reading.totalReturnedEnergy();}
-                if(valid)display.electromagnetism$acceptEnergy(watts,joules);else display.electromagnetism$energyUnavailable();
-            }
+        var devices = new HashSet<>(devicesByBranch.values());
+        for (var device : devices) {
+            if (infrastructure.deviceSD.getDevice(device.pos) != device) continue;
+            DeviceDisplayDelivery.apply(infrastructure, device, readings, damageAssemblies,
+                    this::displaySample, observations.accepted());
         }
-        for(var device:new HashSet<>(devicesByBranch.values())) {
-            if(infrastructure.deviceSD.getDevice(device.pos)!=device)continue;
-            if (observations.accepted().end() > observations.accepted().start()
-                    && device.type == com.electromagnetism.registry.ModDeviceTypes.AC_MOTOR_TERMINALS.get()
-                    && infrastructure.level.getBlockEntity(device.pos) instanceof AcMotorBlockEntity motor)
-                NativeInductionMotor.deliver(device, motor, live, historical, readings);
-            if(observations.accepted().end() > observations.accepted().start()
-                    && device instanceof com.george_vi.electroenergetics.content.electric_motor.ElectricMotorDevice
-                    && infrastructure.level.getBlockEntity(device.pos) instanceof NativeMotorBoundary motor
-                    && SimulationCoordinator.currentMechanicalBranch(live,historical,branchId(device,"main"))) {
-                var driveId = branchId(device,"motor/drive");
-                if (!SimulationCoordinator.currentMechanicalBranch(live,historical,driveId)) continue;
-                var drive = readings.get(driveId);
-                var exchange = ShaftExchange.from(historical, List.of(branchId(device,"main")), readings);
-                var input = readings.get(branchId(device,"motor/input"));
-                if (drive == null || exchange.isEmpty() || input == null) {
-                    motor.electromagnetism$motor(0,0,0,0,false);
-                } else {
-                    var shaft = exchange.get();
-                    CircuitMetrics.of(infrastructure.level).shaft(shaft);
-                    var k = ModConfigs.server().dcMotorTorqueConstant.getF();
-                    var ohms = ModConfigs.server().dcMotorWindingOhms.getF();
-                    double available = NativeLinearBridge.dcTorqueCapacity(drive.meanVoltage(), shaft.radiansPerSecond(), k, ohms);
-                    motor.electromagnetism$motor(shaft.torqueNewtonMetres(), available, drive.meanVoltage(), input.activePower(), true);
-                }
+        if (observations.accepted().end() > observations.accepted().start()) {
+            for (var device : devices) {
+                if (infrastructure.deviceSD.getDevice(device.pos) != device) continue;
+                MotorDelivery.apply(infrastructure, device, readings, historical, live);
             }
-            if(device instanceof com.george_vi.electroenergetics.content.accumulator.AccumulatorDevice accumulator
-                    && infrastructure.level.getBlockEntity(device.pos) instanceof NativeCellDisplay display) {
-                double full=ModConfigs.server().nativeCellFullVolts.getF(),capacitance=ModConfigs.server().nativeCellCapacityCoulombs.getF()/full;
-                for(int cell=0;cell<(accumulator.isDoubleCell?2:1);cell++) {
-                    var observation=readings.get(branchId(device,"cell/"+cell+"/charge"));
-                    if(observation==null){display.electromagnetism$cellsUnavailable();break;}
-                    display.electromagnetism$cell(cell,observation.endVoltage()/full,0.5*capacitance*observation.endVoltage()*observation.endVoltage());
-                }
-            }
+            alternators.apply(infrastructure, historical, live, readings);
         }
-        if (observations.accepted().end() > observations.accepted().start())
-            alternators.apply(infrastructure,historical,live,readings);
-        var mechanicalReadings=new HashMap<UUID,Reading>();observations.readings().stream().filter(r -> r.source()==ReadingSource.BRANCH).forEach(r->mechanicalReadings.put(r.branch(),r));
-        mechanicalReadings.entrySet().removeIf(e->e.getValue().torqueNewtonMetres().isPresent() && !SimulationCoordinator.currentMechanicalBranch(live,historical,e.getKey()));
-        trains.apply(infrastructure,mechanicalReadings,observations.accepted());
+        var mechanicalReadings = new HashMap<UUID, Reading>();
+        for (var reading : observations.readings()) {
+            if (reading.source() != ReadingSource.BRANCH || !currentBranches.contains(reading.branch())) continue;
+            if (reading.torqueNewtonMetres().isPresent()
+                    && !SimulationCoordinator.currentMechanicalBranch(live, historical, reading.branch())) continue;
+            mechanicalReadings.put(reading.branch(), reading);
+        }
+        trains.apply(infrastructure, mechanicalReadings, boundary);
         for (var event : observations.events()) {
             var key = new EventKey(observations.accepted().revision().session(),event.id());
             var receipt = confirmedEvents.get(key);
-            var boundary=observations.accepted();
             if (receipt == null) {
                 var result=deliverEffect(key.session(),event,historical,currentBranches,wiresByBranch,devicesByBranch);
                 receipt=new Confirmation(boundary.revision(),boundary.end(),result);
                 confirmedEvents.put(key,receipt);
                 tickEvents.add(new CeeSimulationAccess.ProtectionDelivery(key.session(),event,boundary.end(),result));
                 infrastructure.setDirty();
-            } else if (receipt.revision()!=null && (!receipt.revision().equals(boundary.revision()) || receipt.time()!=boundary.end())) {
-                throw new IllegalStateException("Saved world effect belongs to a different accepted boundary");
             }
             var outcome=receipt.outcome();
             if (outcome != EffectOutcome.RETIRED) {
@@ -379,6 +270,14 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             var afterEffects=capture.get();
             if(!afterEffects.blockers().isEmpty())
                 throw new IllegalStateException("Cannot verify topology after protection effects: "+afterEffects.blockers());
+            var blocked = afterEffects.recipients().blockers();
+            if (!blocked.isEmpty()) {
+                for (var device : historical.devices()) {
+                    var reasons = blocked.get(device.id());
+                    if (reasons != null && !reasons.isEmpty())
+                        throw new IllegalStateException("Cannot verify protected device " + device.id() + ": " + reasons);
+                }
+            }
             var remaining=afterEffects.branches().stream().map(Branch::id).collect(java.util.stream.Collectors.toSet());
             destroyed.accept(beforeEvents.stream().map(Branch::id).filter(id->!remaining.contains(id)).sorted().toList(),afterEffects);
         }
@@ -421,22 +320,6 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         return EffectOutcome.DELIVERED;
     }
 
-    private double converterPower(com.george_vi.electroenergetics.content.converter.ConverterDevice converter) {
-        var roles=converter.isSource ? List.of("main","output-copper","buffer-gate","fe-buffer")
-                : List.of("main","rectifier/1","rectifier/2","rectifier/3","buffer-gate","fe-buffer");
-        // CEE uses positive values for power flowing from FE into the circuit.
-        double watts=Math.max(0,converter.isSource ? -electricalPower(converter,roles) : electricalPower(converter,roles));
-        return converter.isSource ? watts : -watts;
-    }
-    private double electricalPower(SimulatedDevice device,List<String> roles) {
-        double watts=0;
-        for(String role:roles) {
-            var reading=readings.get(branchId(device,role));
-            if(reading==null)return 0;
-            watts+=reading.activePower();
-        }
-        return watts;
-    }
     void restoreEvents(ListTag events) {
         var restored=new HashMap<EventKey,Confirmation>();
         for(var value:events) {

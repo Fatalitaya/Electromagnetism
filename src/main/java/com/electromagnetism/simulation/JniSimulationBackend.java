@@ -123,11 +123,23 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                 for(var revision:request.sources())w.longInteger(session(revision.session()).handle).revision(revision);
                 w.integer(request.targets().size());
                 for(var target:request.targets()){w.revision(target.revision()).integer(target.branches().size());target.branches().forEach(w::uuid);}
-                var response=exchange(w);int count=response.count(MAX_REPARTITION_DOMAINS);
-                if(count!=request.targets().size())throw rejected("Repartition destination count mismatch");
-                var next=new ArrayList<Session>();
-                for(var target:request.targets()){var s=new Session(response.longInteger(),target.revision());s.time=clock;next.add(s);}
-                response.finish();
+                var response = exchangeRepartition(w);
+                var next = new ArrayList<Session>();
+                try {
+                    int count = response.count(MAX_REPARTITION_DOMAINS);
+                    if (count != request.targets().size()) throw rejected("Repartition destination count mismatch");
+                    var handles = new HashSet<Long>();
+                    for (var target : request.targets()) {
+                        long handle = response.longInteger();
+                        if (handle == 0 || !handles.add(handle)) throw rejected("Invalid destination handle");
+                        var session = new Session(handle, target.revision());
+                        session.time = clock;
+                        next.add(session);
+                    }
+                    response.finish();
+                } catch (RuntimeException malformed) {
+                    throw SimulationFailure.uncertain(malformed);
+                }
                 for(var owner:owners){owner.closing.set(true);sessions.remove(owner.revision.session(),owner);}
                 for(var owner:next)sessions.put(owner.revision.session(),owner);
             });

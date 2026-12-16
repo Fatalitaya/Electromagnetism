@@ -110,8 +110,18 @@ public final class SimulationProtocol {
         public Parameters(Revision revision, List<DeviceInput> devices) { this(revision, devices, List.of()); }
     }
     public record Repartition(List<Revision> sources,List<Partition> targets) {
-        public Repartition {sources=List.copyOf(sources);targets=List.copyOf(targets);
-            if(sources.isEmpty() || sources.size()>MAX_REPARTITION_DOMAINS || targets.isEmpty() || targets.size()>MAX_REPARTITION_DOMAINS)throw new IllegalArgumentException("Invalid repartition size");}
+        public Repartition {
+            sources = List.copyOf(sources);
+            targets = List.copyOf(targets);
+            validateSize(sources.size(), targets.size());
+            if (targets.stream().mapToLong(target -> target.branches().size()).sum() > MAX_BRANCHES)
+                throw new IllegalArgumentException("Repartition branch limit exceeded");
+        }
+
+        static void validateSize(int sources, int targets) {
+            if (sources < 1 || sources > MAX_REPARTITION_DOMAINS || targets < 1 || targets > MAX_REPARTITION_DOMAINS)
+                throw new IllegalArgumentException("Invalid repartition size: " + sources + " sources, " + targets + " targets");
+        }
     }
     public record Partition(Revision revision,List<UUID> branches) {
         public Partition {Objects.requireNonNull(revision);branches=List.copyOf(branches);}

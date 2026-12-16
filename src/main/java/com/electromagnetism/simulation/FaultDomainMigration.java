@@ -14,6 +14,26 @@ final class FaultDomainMigration {
     private final List<Domain> domains;
     private final Set<DeviceId> barrierMembers;
     private Diagnostic boundaryFailure;
+    private record Pending(List<Domain> sources, Repartition request, List<Domain> replacements) {}
+    private Pending pending;
+
+    boolean pending() { return pending != null; }
+
+    // Preserve the exact destination IDs and branch order across an uncertain JNI exchange.
+    boolean resolvePending() {
+        if (pending == null) return true;
+        try {
+            backend.repartition(pending.request());
+        } catch (SimulationFailure failure) {
+            if (!failure.uncertain()) pending = null;
+            return failed(failure.diagnostic(), failure);
+        }
+        pending.sources().forEach(source -> source.coordinator().relinquish());
+        domains.removeAll(pending.sources());
+        domains.addAll(pending.replacements());
+        pending = null;
+        return true;
+    }
     private final SimulationFaultLog faults=new SimulationFaultLog();
     private boolean failed(Diagnostic diagnostic,Throwable cause) {
         boundaryFailure=diagnostic;
@@ -26,6 +46,7 @@ final class FaultDomainMigration {
     }
     Diagnostic failure(){return boundaryFailure;}
     void configure(List<Set<DeviceId>> groups) {
+        if (pending()) return;
         barrierMembers.clear();
         boundaryFailure=null;
         if (domains.size() == groups.size()) {
@@ -44,6 +65,7 @@ final class FaultDomainMigration {
         // Group migrations by overlap between old and new owners. Complete retirements and merges
         // before allocating independent sessions.
         while(!sources.isEmpty()) {
+            if (pending()) return;
             var component=new ArrayList<Domain>();
             component.add(sources.removeFirst());
             var members=new HashSet<>(component.getFirst().members());
@@ -74,6 +96,7 @@ final class FaultDomainMigration {
     }
 
     boolean migrate(List<Domain> sources,List<Set<DeviceId>> destinations) {
+        if (pending()) return false;
         if(sources.isEmpty()) {
             // A newly disconnected circuit has no accepted state to inherit from another domain.
             var empty=new SimulationCoordinator.Frame(List.of(),List.of(),List.of(),RemovalDisposition.EXPORT_STORED_ENERGY);
@@ -92,15 +115,17 @@ final class FaultDomainMigration {
             return failed(new Diagnostic(Status.REJECTED,"Cannot transfer unconfirmed circuit state: "+source.coordinator().progress()),null);
         // Rebase frozen states to the latest boundary without integrating missing inputs.
         double time=sources.stream().mapToDouble(d->d.coordinator().acceptedTime()).max().orElseThrow();
-        final Prepared prepared;
-        try {prepared=prepare(sources,destinations,time);}
-        catch(SimulationFailure invalid){return failed(invalid.diagnostic(),invalid);}
-        catch(IllegalArgumentException invalid){return failed(new Diagnostic(Status.REJECTED,invalid.getMessage()),invalid);}
-        try {backend.repartition(new Repartition(sources.stream().map(d->d.coordinator().revision()).toList(),prepared.targets()));}
-        catch(SimulationFailure failed){return failed(failed.diagnostic(),failed);}
-        sources.forEach(d->d.coordinator().relinquish());domains.removeAll(sources);
-        domains.addAll(prepared.replacements());
-        return true;
+        try {
+            Repartition.validateSize(sources.size(), destinations.size());
+            var prepared = prepare(sources, destinations, time);
+            var request = new Repartition(sources.stream().map(d -> d.coordinator().revision()).toList(), prepared.targets());
+            pending = new Pending(List.copyOf(sources), request, prepared.replacements());
+        } catch (SimulationFailure invalid) {
+            return failed(invalid.diagnostic(), invalid);
+        } catch (IllegalArgumentException invalid) {
+            return failed(new Diagnostic(Status.REJECTED, invalid.getMessage()), invalid);
+        }
+        return resolvePending();
     }
 
     private record Prepared(List<Partition> targets,List<Domain> replacements) {}

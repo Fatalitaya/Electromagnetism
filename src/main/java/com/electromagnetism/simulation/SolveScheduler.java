@@ -32,10 +32,9 @@ final class SolveScheduler {
         this.blockingWorld = maxSteps == SimulationCoordinator.UNLIMITED_STEPS && budgetNanos == SimulationCoordinator.UNLIMITED_NANOS;
     }
 
-    private static final long TIMEOUT_NANOS = TimeUnit.MILLISECONDS.toNanos(40);
     static final class LiveRequest {
         final long submitted = System.nanoTime();
-        final long deadline = submitted + TIMEOUT_NANOS;
+        final long deadline = submitted + SolveRecoveryPolicy.TIMEOUT_NANOS;
         final boolean continuation;
         volatile long started, exited;
         volatile boolean circuitUpdate;
@@ -99,7 +98,7 @@ final class SolveScheduler {
                         new Diagnostic(Status.PARTIAL,"Restored protection boundary awaits world confirmation"),null);
             }
             if(liveTick) {
-                time=Math.max(worldTick*0.05,time);
+                time=SolveRecoveryPolicy.liveStart(worldTick, time);
                 if(time>target)throw new SimulationFailure(Status.REJECTED,"World tick precedes physical state");
             }
             var edits = inputs.edits(committed, previous, frozen, refresh, time, target, liveTick, blockingWorld);

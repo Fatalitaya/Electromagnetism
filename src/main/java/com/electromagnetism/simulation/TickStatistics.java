@@ -56,9 +56,9 @@ final class TickStatistics {
     }
 
     SimulationCoordinator.TickProgress snapshot(UUID session, long worldTick, Diagnostic status,
-            SimulationCoordinator.Progress inputs, Diagnostic lastFault, long lastFaultNanos) {
+            SimulationCoordinator.Progress inputs, Diagnostic lastFault, long lastFaultNanos, double skippedLiveSeconds) {
         return new SimulationCoordinator.TickProgress(session, worldTick, lastCompletedTick, completedTicks,
                 attemptedTicks, consecutiveSkips, status, lastSolveStartNanos, lastSolveNanos, lastWorkerId,
-                lastWindowWallNanos, queueNanos, nativeNanos, waitNanos, deliveryNanos, inputs, lastFault, lastFaultNanos);
+                lastWindowWallNanos, queueNanos, nativeNanos, waitNanos, deliveryNanos, inputs, lastFault, lastFaultNanos, skippedLiveSeconds);
     }
 }

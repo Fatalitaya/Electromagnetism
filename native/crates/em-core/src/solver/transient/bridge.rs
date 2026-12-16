@@ -79,7 +79,7 @@ pub(super) fn flux_floor(henries: f64, peak_a: f64, accuracy: Accuracy, loaded: 
 mod ripple;
 #[cfg(not(feature = "window-observations"))]
 pub(super) use ripple::Moments;
-pub(super) use ripple::{Ripple, SHORT_ANGLE, reconstruct};
+pub(super) use ripple::{Record, Ripple, SHORT_ANGLE, reconstruct};
 
 impl TransientCircuit {
     /// Predict the embedded trapezoid defect of the idle bridge phase.

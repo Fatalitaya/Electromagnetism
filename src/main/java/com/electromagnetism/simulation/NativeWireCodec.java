@@ -28,18 +28,38 @@ final class NativeWireCodec {
     }
 
     static Reader exchange(Writer request, boolean resumedTick, long deadlineNanos) {
+        return exchange(request, resumedTick, deadlineNanos, false);
+    }
+
+    // Only a well-formed rejection proves the native handle swap did not happen.
+    static Reader exchangeRepartition(Writer request) {
+        return exchange(request, false, Long.MAX_VALUE, true);
+    }
+
+    private static Reader exchange(Writer request, boolean resumedTick, long deadlineNanos, boolean repartition) {
         final byte[] response;
         try { response = NativeLinearBridge.exchange(request.bytes(), resumedTick, deadlineNanos); }
         catch (LinkageError | RuntimeException failure) {
+            if (repartition) throw SimulationFailure.uncertain(failure);
             throw new SimulationFailure(Status.UNAVAILABLE, "Native exchange failed: " + failure);
         }
-        Reader r = new Reader(response);
-        if (r.integer() != MAGIC) throw rejected("Native response marker mismatch");
-        int status = r.integer();
-        String reason = r.string();
+        final Reader r;
+        final int status;
+        final String reason;
+        try {
+            r = new Reader(response);
+            if (r.integer() != MAGIC) throw rejected("Native response marker mismatch");
+            status = r.integer();
+            reason = r.string();
+            if (status != 0) r.finish();
+        } catch (RuntimeException malformed) {
+            if (repartition) throw SimulationFailure.uncertain(malformed);
+            throw malformed;
+        }
         if (status != 0) {
-            r.finish();
-            throw new SimulationFailure(status == 1 ? Status.REJECTED : Status.UNAVAILABLE, reason);
+            var failure = new SimulationFailure(status == 1 ? Status.REJECTED : Status.UNAVAILABLE, reason);
+            if (repartition && status != 1) throw SimulationFailure.uncertain(failure);
+            throw failure;
         }
         return r;
     }

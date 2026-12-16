@@ -1,6 +1,7 @@
 package com.electromagnetism.simulation;
 
 import java.util.*;
+import com.electromagnetism.simulation.WorldInputHistory.PauseKind;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import com.electromagnetism.simulation.SimulationCoordinator.DeliverySink;
@@ -14,6 +15,14 @@ final class WorldEffectDelivery {
     private Set<DeviceId> destroyedDevices = Set.of();
     private boolean applying;
     Frame postEffectFrame;
+
+    enum Phase { IDLE, APPLYING, AWAITING_WORLD, AWAITING_NATIVE }
+
+    Phase phase(WorldInputHistory history) {
+        if (applying) return Phase.APPLYING;
+        if (history.awaitingEffects != null) return Phase.AWAITING_WORLD;
+        return pending() ? Phase.AWAITING_NATIVE : Phase.IDLE;
+    }
 
     boolean applying() { return applying; }
     boolean pending() { return !acknowledgements.isEmpty(); }
@@ -66,11 +75,11 @@ final class WorldEffectDelivery {
     Frame settle(WorldInputHistory history, Frame installed, List<EffectReceipt> confirmed) {
         var expected = history.awaitingEffects.events().stream().map(ProtectionEvent::id).toList();
         if (!confirmed.isEmpty() && !confirmed.stream().map(EffectReceipt::event).toList().equals(expected)) {
-            history.pause = "World confirmed an incomplete event boundary";
-            throw new SimulationFailure(Status.REJECTED, history.pause);
+            history.pause(PauseKind.DELIVERY, "World confirmed an incomplete event boundary");
+            throw new SimulationFailure(Status.REJECTED, history.pauseReason());
         }
         if (!expected.isEmpty() && confirmed.isEmpty()) {
-            history.pause = "Protection events await world confirmation";
+            history.pause(PauseKind.DELIVERY, "Protection events await world confirmation");
             return installed;
         }
         if (!confirmed.isEmpty() && (!destroyedBranches.isEmpty() || !destroyedDevices.isEmpty())) {

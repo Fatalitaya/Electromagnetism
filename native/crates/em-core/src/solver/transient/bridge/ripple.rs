@@ -3,7 +3,7 @@ use super::*;
 mod commutation;
 mod trajectory;
 pub(super) use commutation::MAX_PHASE;
-pub(in crate::solver::transient) use trajectory::reconstruct;
+pub(in crate::solver::transient) use trajectory::{Record, reconstruct};
 
 // Use the short-step estimator while commutating. A longer step must
 // resolve the source and retain the same conducting pair over its envelope.

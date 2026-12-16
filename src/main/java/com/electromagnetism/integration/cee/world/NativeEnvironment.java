@@ -156,6 +156,9 @@ public final class NativeEnvironment {
         double end=observations.accepted().end();
         var doses=new HashMap<UUID,Double>();
         for(var reading:observations.readings()){if(reading.source()!=ReadingSource.BRANCH)continue;var entity=recipients.get(reading.branch());if(entity!=null)doses.merge(entity,reading.dissipatedEnergy(),Double::sum);}
+        // Free unloaded recipients before checking capacity. A failed batch may be retried
+        // before any other domain can run cleanup.
+        effectCursors.keySet().removeIf(id -> sd.level.getEntity(id) == null);
         for(var dose:doses.entrySet()) {
             if(effectCursors.getOrDefault(dose.getKey(),-1.0)>=end)continue;
             if(effectCursors.size()>=512&&!effectCursors.containsKey(dose.getKey()))throw new IllegalStateException("Body effect cursor capacity exceeded");
@@ -172,7 +175,6 @@ public final class NativeEnvironment {
             return end>=strike.start()+strike.duration()&&reading.temperatureKelvin().isPresent()&&reading.temperatureKelvin().getAsDouble()<293.150001;
         });
         committedTime=Math.max(committedTime,end);
-        effectCursors.keySet().removeIf(id->sd.level.getEntity(id)==null);
     }
     public CompoundTag save(){
         var tag=new CompoundTag();tag.putLong("WeatherTick",tick);tag.putDouble("CommittedTime",committedTime);var list=new ListTag();

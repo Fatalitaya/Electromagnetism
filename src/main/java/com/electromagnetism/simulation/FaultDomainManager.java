@@ -57,6 +57,8 @@ public final class FaultDomainManager implements AutoCloseable {
     private final FaultDomainMigration migration;
     private long worldTick, requestedWorldTick;
     private final SolveAudit audit = new SolveAudit();
+    private enum DeferredPhase { CHECK_BINDINGS, RESTORING, DISCARDING, DELIVERING }
+
     private static final class StagedRound {
         final SimulationCoordinator.Frame captured;
         final List<Domain> participants;
@@ -67,7 +69,7 @@ public final class FaultDomainManager implements AutoCloseable {
         double boundary;
         boolean classified, confirmed;
         int deliveryIndex, deferredIndex;
-        Domain restoring, discarding;
+        DeferredPhase phase = DeferredPhase.CHECK_BINDINGS;
         StagedRound(SimulationCoordinator.Frame captured, List<Domain> participants, Set<DeviceId> frozen,
                     List<SimulationCoordinator.Frame> inputs) {
             this.inputs = List.copyOf(inputs);
@@ -77,6 +79,44 @@ public final class FaultDomainManager implements AutoCloseable {
         }
     }
     private StagedRound retryRound;
+    private Domain awaitingRecapture;
+
+    public boolean deliveryBlocked() {
+        return awaitingRecapture != null || retryRound != null || migration.pending();
+    }
+
+    private boolean needsRecapture(Domain domain, SimulationCoordinator.Frame world,
+                                   SimulationCoordinator.DeliveryResult result) {
+        // An owner-specific blocker was detected before invoking the sink. The fresh frame
+        // remains usable for other domains. The blocked owner still holds its accepted result.
+        boolean localBlocker = result.status() == SimulationCoordinator.DeliveryStatus.BLOCKED_BEFORE_SINK
+                && world.blockers().isEmpty()
+                && !Collections.disjoint(domain.members(), world.recipients().blockers().keySet());
+        if (result.status() != SimulationCoordinator.DeliveryStatus.COMPLETE && !localBlocker) {
+            awaitingRecapture = domain;
+            return true;
+        }
+        if (awaitingRecapture == domain) awaitingRecapture = null;
+        return false;
+    }
+
+    /** A device can connect two old owners through a newly captured group and vice versa. */
+    private void expandDependencies(Set<DeviceId> members, List<Set<DeviceId>> groups) {
+        int size;
+        do {
+            size = members.size();
+            for (var group : groups) {
+                if (!Collections.disjoint(group, members)) members.addAll(group);
+            }
+            for (var domain : domains) {
+                if (!Collections.disjoint(domain.members(), members)) members.addAll(domain.members());
+            }
+        } while (size != members.size());
+    }
+
+    private void requireResolvedMigration() {
+        if (!migration.resolvePending()) throw new SimulationFailure(migration.failure());
+    }
     private final Set<DeviceId> quarantined=new HashSet<>();
     private boolean unknownQuarantine;
     private Diagnostic restoreFailure;
@@ -93,7 +133,10 @@ public final class FaultDomainManager implements AutoCloseable {
         var coordinator=new SimulationCoordinator(backend,WORKERS,SimulationCoordinator.UNLIMITED_STEPS,
                 SimulationCoordinator.UNLIMITED_NANOS,saved.snapshot(),saved.history(),saved.tickBoundary(),true);
         var members=saved.members()==null?identities(coordinator.acceptedFrame()):saved.members();
-        domains.add(new Domain(coordinator,members));
+        var domain = new Domain(coordinator, members);
+        domains.add(domain);
+        // Reconcile restored world effects before external energy or deferred world changes.
+        if (awaitingRecapture == null && coordinator.readyForDelivery()) awaitingRecapture = domain;
     }
 
     public void quarantine(Set<DeviceId> members,String reason) {
@@ -118,7 +161,7 @@ public final class FaultDomainManager implements AutoCloseable {
     public void beginWorldTick(long tick, long captureStartedNanos) {
         if (requestedWorldTick != tick || audit.captureStartedNanos == 0) audit.reset(captureStartedNanos);
         requestedWorldTick=tick;
-        if(retryRound!=null)return;
+        if (!migration.resolvePending() || retryRound != null) return;
         worldTick=tick;
         for(var domain:domains) {
             domain.coordinator().auditTo(audit);
@@ -216,7 +259,8 @@ public final class FaultDomainManager implements AutoCloseable {
 
     public void tick(SimulationCoordinator.Frame frame,Function<Observations,List<UUID>> sink) {
         if(backend.availability().status()!=Status.READY)return;
-        if(retryRound!=null) {
+        if (!migration.resolvePending()) return;
+        if (retryRound != null || awaitingRecapture != null) {
             endTick(frame,sink);
             return;
         }
@@ -248,12 +292,13 @@ public final class FaultDomainManager implements AutoCloseable {
         }
         // Freeze all source domains involved in a blocked migration to retain their last accepted
         // states.
+        if (!frozen.isEmpty()) expandDependencies(frozen, groups);
         var frozenOwners=domains.stream().filter(domain->!Collections.disjoint(domain.members(),frozen)).toList();
-        for(var domain:frozenOwners)frozen.addAll(domain.members());
         eligible.keySet().removeIf(group->!Collections.disjoint(group,frozen));
         var desired=new ArrayList<>(eligible.keySet());
         frozenOwners.forEach(domain->desired.add(domain.members()));
         migration.configure(desired);
+        if (migration.pending()) return;
         barrierMembers.addAll(frozen);
         var active=eligible.keySet().stream().filter(group->Collections.disjoint(group,barrierMembers)).toList();
         var byMembers=new HashMap<Set<DeviceId>,Domain>();
@@ -295,13 +340,53 @@ public final class FaultDomainManager implements AutoCloseable {
                 domain.coordinator().startWorldTick(worldTick);
                 domain.coordinator().tick(current,worldTick);
             }
-            var updated=domain.coordinator().finishLiveTick(current,sink);
+            var result = domain.coordinator().finishLiveTick(current, sink);
+            if (needsRecapture(domain, live, result)) return;
+            var updated = result.updatedWorld();
             if(updated!=null) {
                 live=updated;
                 liveGroups=FaultDomainGraph.groups(live,List.of());
             }
         }
         if(live!=frame)finishMergedWindows(live,frozen,sink);
+    }
+
+    private void classifyRound(StagedRound round, SimulationCoordinator.Frame live, double end) {
+        var participants = round.participants;
+        var inputs = round.inputs;
+        var validation = round.captured == live ? inputs
+                : slicesFor(live, participants.stream().map(Domain::members).toList());
+        boolean shortened;
+        do {
+            round.boundary=end;
+            for(var domain:participants)round.boundary=Math.min(round.boundary,domain.coordinator().firstEventTime());
+            shortened=false;
+            round.complete.clear();
+            for (int i = 0; i < participants.size(); i++) {
+                var domain = participants.get(i);
+                // Leave an independent event-free window staged until the world is recaptured.
+                if (round.boundary < end && domain.coordinator().canCarryComplete(validation.get(i), end))
+                    round.complete.add(domain);
+                else shortened |= domain.coordinator().shortenCandidate(inputs.get(i), round.boundary);
+            }
+        } while(shortened);
+        for(int i=0;i<participants.size();i++) {
+            var domain=participants.get(i);
+            var coordinator=domain.coordinator();
+            if (round.complete.contains(domain) || (coordinator.hasReusableCandidate()
+                    && coordinator.retainedMatches(validation.get(i)))) round.deferred.add(domain);
+            else coordinator.validateCandidate(validation.get(i));
+        }
+        round.classified = true;
+    }
+
+    private void confirmRound(StagedRound round) {
+        for (var domain : round.participants) {
+            if (round.deferred.contains(domain)) continue;
+            domain.coordinator().releaseRetained();
+            domain.coordinator().confirmDecision();
+        }
+        round.confirmed = true;
     }
 
     private void finishStagedWindows(SimulationCoordinator.Frame live, Function<Observations,List<UUID>> sink) {
@@ -313,45 +398,15 @@ public final class FaultDomainManager implements AutoCloseable {
             SimulationCoordinator.Frame groupedFrame = null;
             List<Set<DeviceId>> currentGroups = List.of();
             try {
-                if(!round.classified) {
-                    var validation = round.captured == live ? inputs
-                            : slicesFor(live, participants.stream().map(Domain::members).toList());
-                    boolean shortened;
-                    do {
-                        round.boundary=end;
-                        for(var domain:participants)round.boundary=Math.min(round.boundary,domain.coordinator().firstEventTime());
-                        shortened=false;
-                        round.complete.clear();
-                        for (int i = 0; i < participants.size(); i++) {
-                            var domain = participants.get(i);
-                            // Leave an independent event-free window staged until the world is recaptured.
-                            if (round.boundary < end && domain.coordinator().canCarryComplete(validation.get(i), end))
-                                round.complete.add(domain);
-                            else shortened |= domain.coordinator().shortenCandidate(inputs.get(i), round.boundary);
-                        }
-                    } while(shortened);
-                    for(int i=0;i<participants.size();i++) {
-                        var domain=participants.get(i);
-                        var coordinator=domain.coordinator();
-                        if (round.complete.contains(domain) || (coordinator.hasReusableCandidate()
-                                && coordinator.retainedMatches(validation.get(i)))) round.deferred.add(domain);
-                        else coordinator.validateCandidate(validation.get(i));
-                    }
-                    round.classified=true;
-                }
-                if(!round.confirmed) {
-                    for(var domain:participants)if(!round.deferred.contains(domain)) {
-                        domain.coordinator().releaseRetained();
-                        domain.coordinator().confirmDecision();
-                    }
-                    round.confirmed=true;
-                }
+                if (!round.classified) classifyRound(round, live, end);
+                if (!round.confirmed) confirmRound(round);
                 while(round.deliveryIndex<participants.size()) {
                     var domain=participants.get(round.deliveryIndex);
                     if(!round.deferred.contains(domain)) {
                         var current=live==round.captured?inputs.get(round.deliveryIndex):slice(live,domain.members());
-                        var changed=domain.coordinator().finishLiveTick(current,sink,false);
-                        if(changed!=null)live=changed;
+                        var result = domain.coordinator().finishLiveTick(current, sink, false);
+                        if (needsRecapture(domain, live, result)) return;
+                        if (result.updatedWorld() != null) live = result.updatedWorld();
                     }
                     round.deliveryIndex++;
                 }
@@ -365,30 +420,36 @@ public final class FaultDomainManager implements AutoCloseable {
                     var coordinator=domain.coordinator();
                     var current=slice(live,domain.members());
                     boolean complete = round.complete.contains(domain);
-                    if (round.restoring == domain || (round.discarding != domain && currentGroups.contains(domain.members())
-                            && (complete ? coordinator.canCarryComplete(current, end) : coordinator.retainedMatches(current)))) {
+                    boolean reusable = round.phase == DeferredPhase.RESTORING
+                            || (round.phase == DeferredPhase.CHECK_BINDINGS && currentGroups.contains(domain.members())
+                            && (complete ? coordinator.canCarryComplete(current, end) : coordinator.retainedMatches(current)));
+                    if (reusable) {
                         if (!complete) {
-                            round.restoring = domain;
+                            round.phase = DeferredPhase.RESTORING;
                             coordinator.restoreRetained();
-                            round.restoring = null;
                         }
                         round.carried.add(domain);
                     } else {
-                        // This prefix precedes the topology change. Resolve against the captured
-                        // inputs, then deliver only to the recipients that still own the effects.
-                        round.discarding=domain;
-                        var input = inputs.get(participants.indexOf(domain));
-                        if (complete) {
-                            coordinator.prepareDeferredPrefix(input, round.boundary);
-                            round.complete.remove(domain);
+                        if (round.phase != DeferredPhase.DELIVERING) {
+                            // This prefix precedes the topology change. Resolve against the captured
+                            // inputs, then deliver only to the recipients that still own the effects.
+                            round.phase = DeferredPhase.DISCARDING;
+                            var input = inputs.get(participants.indexOf(domain));
+                            if (complete) {
+                                coordinator.prepareDeferredPrefix(input, round.boundary);
+                                round.complete.remove(domain);
+                            }
+                            coordinator.releaseRetained();
+                            coordinator.validateCandidate(input);
+                            coordinator.confirmDecision();
+                            round.phase = DeferredPhase.DELIVERING;
                         }
-                        coordinator.releaseRetained();
-                        coordinator.validateCandidate(input);
-                        coordinator.confirmDecision();
-                        var changed=coordinator.finishLiveTick(current,sink,false);
-                        round.discarding=null;
-                        if(changed!=null)live=changed;
+                        // A retry must skip prefix preparation and the already confirmed decision.
+                        var result = coordinator.finishLiveTick(current, sink, false);
+                        if (needsRecapture(domain, live, result)) return;
+                        if (result.updatedWorld() != null) live = result.updatedWorld();
                     }
+                    round.phase = DeferredPhase.CHECK_BINDINGS;
                     round.deferredIndex++;
                 }
             } catch(SimulationFailure failure) {
@@ -402,16 +463,19 @@ public final class FaultDomainManager implements AutoCloseable {
                 if(!round.carried.contains(domain) && (!participants.contains(domain) || domain.coordinator().faulted() || !domain.coordinator().canRepartition()
                         || domain.coordinator().acceptedTime()!=round.boundary))blocked.addAll(domain.members());
             var groups = groupedFrame == live ? currentGroups : FaultDomainGraph.groups(live, List.of());
-            boolean expanded;
-            do {
-                int size=blocked.size();
-                for(var group:groups)if(!Collections.disjoint(group,blocked))blocked.addAll(group);
-                for(var domain:domains)if(!Collections.disjoint(domain.members(),blocked))blocked.addAll(domain.members());
-                expanded=size!=blocked.size();
-            } while(expanded);
+            expandDependencies(blocked, groups);
             var targets=new ArrayList<>(groups.stream().filter(g->Collections.disjoint(g,blocked)).toList());
             for(var domain:domains)if(!Collections.disjoint(domain.members(),blocked))targets.add(domain.members());
             migration.configure(targets);
+            if (migration.pending()) {
+                // Completed independent candidates still need fresh binding checks after recovery.
+                if (!round.carried.isEmpty()) {
+                    var carried = participants.stream().filter(round.carried::contains).toList();
+                    retryRound = new StagedRound(live, carried, round.frozen,
+                            slicesFor(live, carried.stream().map(Domain::members).toList()));
+                }
+                return;
+            }
             blocked.addAll(barrierMembers);
             var next = new ArrayList<Domain>();
             var nextInputs = new ArrayList<SimulationCoordinator.Frame>();
@@ -441,12 +505,7 @@ public final class FaultDomainManager implements AutoCloseable {
                 if(!Collections.disjoint(group,frozen) || !Collections.disjoint(group,barrierMembers))continue;
                 if(domains.stream().anyMatch(d->d.members().containsAll(group)))continue;
                 var members=new HashSet<>(group);
-                int size;
-                do {
-                    size=members.size();
-                    for(var d:domains)if(!Collections.disjoint(d.members(),members))members.addAll(d.members());
-                    for(var g:liveGroups)if(!Collections.disjoint(g,members))members.addAll(g);
-                } while(size!=members.size());
+                expandDependencies(members, liveGroups);
                 if(!Collections.disjoint(members,frozen) || !Collections.disjoint(members,barrierMembers))continue;
                 var sources=domains.stream().filter(d->!Collections.disjoint(d.members(),members)).toList();
                 if(sources.isEmpty())continue;
@@ -457,16 +516,22 @@ public final class FaultDomainManager implements AutoCloseable {
                     continue;
                 }
                 if(boundary>=end)continue;
-                if(!migration.migrate(sources,targets))continue;
+                if (!migration.migrate(sources, targets)) {
+                    if (migration.pending()) return;
+                    continue;
+                }
                 for(var target:targets) {
                     var input=slice(live,target);
-                    var merged=domains.stream().filter(d->target.equals(d.members())).findFirst().orElseThrow().coordinator();
+                    var mergedDomain = domains.stream().filter(d -> target.equals(d.members())).findFirst().orElseThrow();
+                    var merged = mergedDomain.coordinator();
                     if(recaptured && FaultDomainGraph.groups(live,List.of()).stream().anyMatch(g->
                             !Collections.disjoint(g,target) && !target.containsAll(g)))continue;
                     merged.auditTo(audit);
                     merged.startWorldTick(worldTick);
                     merged.tick(input, worldTick, true);
-                    var changed=merged.finishLiveTick(input,sink);
+                    var result = merged.finishLiveTick(input, sink);
+                    if (needsRecapture(mergedDomain, live, result)) return;
+                    var changed = result.updatedWorld();
                     if(changed!=null) {
                         live=changed;
                         recaptured=true;
@@ -499,25 +564,31 @@ public final class FaultDomainManager implements AutoCloseable {
         return Set.of();
     }
 
-    public boolean readyForDelivery(){return retryRound!=null || domains.stream().anyMatch(d->d.coordinator().readyForDelivery());}
+    public boolean readyForDelivery(){return deliveryBlocked() || domains.stream().anyMatch(d->d.coordinator().readyForDelivery());}
     public void endTick(SimulationCoordinator.Frame live,Function<Observations,List<UUID>> sink) {
+        if (!migration.resolvePending()) return;
         if(retryRound!=null) {
             finishStagedWindows(live, sink);
             return;
         }
-        var currentDomains = List.copyOf(domains);
+        var currentDomains = new ArrayList<>(domains);
+        if (awaitingRecapture != null && currentDomains.remove(awaitingRecapture))
+            currentDomains.addFirst(awaitingRecapture);
         var captured = live;
         var inputs = slicesFor(captured, currentDomains.stream().map(Domain::members).toList());
         for (int i = 0; i < currentDomains.size(); i++) {
             var domain = currentDomains.get(i);
             var input = live == captured ? inputs.get(i) : slice(live, domain.members());
-            var updated=domain.coordinator().finishLiveTick(input,sink);
+            var result = domain.coordinator().finishLiveTick(input, sink);
+            if (needsRecapture(domain, live, result)) return;
+            var updated = result.updatedWorld();
             if(updated!=null)live=updated;
         }
     }
     public SimulationCoordinator.Frame lastRecordedFrame(){return combine(domains.stream().map(d->d.coordinator().lastRecordedFrame()).toList());}
-    public boolean canExchangeEnergy(){return domains.stream().anyMatch(d->Collections.disjoint(d.members(),barrierMembers) && d.coordinator().canExchangeEnergy());}
+    public boolean canExchangeEnergy(){return !deliveryBlocked() && domains.stream().anyMatch(d->Collections.disjoint(d.members(),barrierMembers) && d.coordinator().canExchangeEnergy());}
     public boolean exchangeEnergy(SimulationCoordinator.Frame live,UUID branch,double joules,double maximum,boolean commit){
+        if (deliveryBlocked()) return false;
         for(var domain:domains)if(Collections.disjoint(domain.members(),barrierMembers) && domain.coordinator().acceptedBranch(branch).isPresent())return domain.coordinator().exchangeEnergy(slice(live,domain.members()),branch,joules,maximum,commit);
         return false;
     }
@@ -564,6 +635,7 @@ public final class FaultDomainManager implements AutoCloseable {
         return new TickReport(worldTick,domains.stream().map(d->d.coordinator().tickProgress()).toList(),status(),captureToDeliveryNanos,captureNanos,List.copyOf(audit.events),audit.waitNanos,requestedWorldTick,audit.timings());
     }
     public Saved checkpoint() {
+        requireResolvedMigration();
         var saved=new ArrayList<SavedDomain>();
         for(var domain:domains) {
             var coordinator=domain.coordinator();
@@ -571,5 +643,10 @@ public final class FaultDomainManager implements AutoCloseable {
         }
         return new Saved(saved);
     }
-    @Override public void close(){if(closed)return;domains.forEach(d->d.coordinator().close());closed=true;}
+    @Override public void close() {
+        if (closed) return;
+        requireResolvedMigration();
+        domains.forEach(d -> d.coordinator().close());
+        closed = true;
+    }
 }

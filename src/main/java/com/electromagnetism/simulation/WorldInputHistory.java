@@ -13,7 +13,26 @@ final class WorldInputHistory {
     final ArrayDeque<Entry> entries=new ArrayDeque<>();
     int bytes;
     double target, missingStart=-1, missingEnd=-1, excludedSeconds;
-    String pause="";
+    enum PauseKind { NONE, UNSUPPORTED, FULL, FAILURE, MISSING_INPUT, DELIVERY }
+
+    record Pause(PauseKind kind, String detail) {
+        static final Pause NONE = new Pause(PauseKind.NONE, "");
+
+        // The history wire format stores only the original diagnostic text.
+        static Pause restore(String detail) {
+            if (detail.isEmpty()) return NONE;
+            if (detail.startsWith("Unsupported world input: ")) return new Pause(PauseKind.UNSUPPORTED, detail);
+            if (detail.equals("World input history is full")) return new Pause(PauseKind.FULL, detail);
+            return new Pause(PauseKind.FAILURE, detail);
+        }
+    }
+
+    private Pause pause = Pause.NONE;
+    boolean paused() { return pause.kind() != PauseKind.NONE; }
+    boolean pausedFor(PauseKind kind) { return pause.kind() == kind; }
+    String pauseReason() { return pause.detail(); }
+    void pause(PauseKind kind, String detail) { pause = new Pause(kind, detail); }
+    void clearPause() { pause = Pause.NONE; }
     Observations awaitingEffects;
 
     SimulationCoordinator.Frame restoreBoundary(Snapshot snapshot, byte[] inputHistory, boolean tickBoundary,
@@ -85,7 +104,7 @@ final class WorldInputHistory {
     }
 
     boolean append(SimulationCoordinator.Frame frame) {
-        if(!pause.isEmpty() && missingStart<0)missingStart=target;
+        if(paused() && missingStart<0)missingStart=target;
         return append(frame,target+0.05);
     }
     boolean append(SimulationCoordinator.Frame frame,double end) {
@@ -97,14 +116,14 @@ final class WorldInputHistory {
                 int available=4096-reason.length();if(available<=0)break;
                 reason.append(blocker,0,Math.min(blocker.length(),available));if(reason.length()<4094)reason.append("; ");
             }
-            pause=reason.toString();missingStart=start;missingEnd=target;return false;
+            pause(PauseKind.UNSUPPORTED, reason.toString());missingStart=start;missingEnd=target;return false;
         }
         final byte[] encoded;
         final int size;
         try {encoded=encodeFrame(frame);size=12+encoded.length;}
-        catch (SimulationFailure oversized) {pause="World input exceeds encoding limit";missingStart=start;missingEnd=target;return false;}
+        catch (SimulationFailure oversized) {pause(PauseKind.FAILURE, "World input exceeds encoding limit");missingStart=start;missingEnd=target;return false;}
         if(entries.size()==MAX_BOUNDARIES || size>MAX_BYTES-bytes) {
-            pause="World input history is full";missingStart=start;missingEnd=target;return false;
+            pause(PauseKind.FULL, "World input history is full");missingStart=start;missingEnd=target;return false;
         }
         entries.addLast(new Entry(target-excludedSeconds,frame,encoded));bytes+=size;return true;
     }
@@ -116,11 +135,11 @@ final class WorldInputHistory {
      * original boundary.
      */
     void expireTick(double accepted) {
-        if(awaitingEffects!=null || (!pause.isEmpty() && missingStart<0))
+        if(awaitingEffects!=null || (paused() && missingStart<0))
             throw new IllegalStateException("Unresolved accepted effects cannot expire with a tick");
         excludedSeconds=Math.max(excludedSeconds,target-accepted);
         entries.clear();bytes=0;
-        missingStart=-1;missingEnd=-1;pause="";
+        missingStart=-1;missingEnd=-1;clearPause();
     }
     /** Mark the failed remainder while keeping later captured boundaries. */
     void expireHead(double accepted) {
@@ -152,7 +171,7 @@ final class WorldInputHistory {
     }
     void resume() {
         if(missingStart>=0)excludedSeconds+=missingEnd-missingStart;
-        missingStart=-1;missingEnd=-1;pause="";
+        missingStart=-1;missingEnd=-1;clearPause();
     }
     SimulationCoordinator.Frame restoreAcceptedPrefix(byte[] payload) {
         var reader=new NativeWireCodec.Reader(payload,CHECKPOINT_BYTES);
@@ -166,7 +185,7 @@ final class WorldInputHistory {
 
     byte[] save(SimulationCoordinator.Frame installed) {
         var w=new NativeWireCodec.Writer(CHECKPOINT_BYTES);
-        w.number(target).number(excludedSeconds).number(missingStart).number(missingEnd).string(pause);
+        w.number(target).number(excludedSeconds).number(missingStart).number(missingEnd).string(pauseReason());
         w.integer(installed==null?0:1);if(installed!=null)w.blob(encodeFrame(installed));
         w.integer(awaitingEffects==null?0:1);if(awaitingEffects!=null)w.blob(NativeWireCodec.encodeObservations(awaitingEffects));
         w.integer(entries.size());for(var entry:entries)w.number(entry.end()).blob(entry.encoded());
@@ -199,7 +218,7 @@ final class WorldInputHistory {
         if(effects!=null && (effects.accepted().end()!=accepted || installed==null))
             throw new IllegalArgumentException("Invalid pending world effects");
         entries.clear();entries.addAll(restored);bytes=total;target=restoredTarget;excludedSeconds=excluded;
-        missingStart=start;missingEnd=end;pause=reason;awaitingEffects=effects;return installed;
+        missingStart=start;missingEnd=end;pause = Pause.restore(reason);awaitingEffects=effects;return installed;
     }
     @jdk.jfr.Name("electromagnetism.InputEncoding")
     @jdk.jfr.Label("Electrical input history encoding")
