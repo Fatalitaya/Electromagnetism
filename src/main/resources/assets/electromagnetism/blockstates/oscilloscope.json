@@ -1,1 +1,0 @@
-{"variants": {"facing=south": {"model": "electromagnetism:block/oscilloscope", "y": 0}, "facing=west": {"model": "electromagnetism:block/oscilloscope", "y": 90}, "facing=north": {"model": "electromagnetism:block/oscilloscope", "y": 180}, "facing=east": {"model": "electromagnetism:block/oscilloscope", "y": 270}}}

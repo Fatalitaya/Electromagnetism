@@ -5,7 +5,6 @@ import com.electromagnetism.registry.ModDeviceTypes;
 import com.electromagnetism.content.lighting.bulb.ILightBulb;
 import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
 import com.george_vi.electroenergetics.foundation.base.DirectionalRolledDeviceBlock;
-import com.george_vi.electroenergetics.foundation.nodes.NodeConfigurator;
 import com.simibubi.create.foundation.block.IBE;
 import net.createmod.catnip.math.VoxelShaper;
 import net.minecraft.core.BlockPos;
@@ -102,18 +101,6 @@ public class LightFixtureBlock extends DirectionalRolledDeviceBlock<LightFixture
             case SOUTH -> first ? (roll ? voxelOf(3.5, 8, 2.5) : voxelOf(8, 3.5, 2.5))
                                 : (roll ? voxelOf(12.5, 8, 2.5) : voxelOf(8, 12.5, 2.5));
         };
-    }
-
-    public static Vec3 absoluteNodePosition(BlockPos pos, BlockState state, int id) {
-        return nodeOffset(state.getValue(FACING), state.getValue(ROLL), id)
-                .add(pos.getX(), pos.getY(), pos.getZ());
-    }
-
-    public static Map<Integer, Vec3> absoluteNodePositions(BlockPos pos, BlockState state) {
-        Map<Integer, Vec3> map = new java.util.HashMap<>();
-        for (int id = 0; id < 2; id++)
-            map.put(id, absoluteNodePosition(pos, state, id));
-        return map;
     }
 
     /** CEE adds the block position to these local terminal offsets. */

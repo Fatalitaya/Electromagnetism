@@ -83,15 +83,6 @@ public class ExcitationStatorBlock extends DirectionalRolledDeviceBlock<Excitati
         return CEELang.nodeLabel(id == 0 ? "positive" : "negative");
     }
 
-    /** Adjacent stators aligned on the terminal axis can be connected end to end. */
-    public static Direction.Axis terminalAxis(BlockState state) {
-        return getRotorAxis(state);
-    }
-
-    static boolean isStator(BlockGetter level, BlockPos pos) {
-        return level.getBlockState(pos).getBlock() instanceof ExcitationStatorBlock;
-    }
-
     /** Excitation requires the stator to face the rotor with a matching rotor axis. */
     public static boolean canPowerRotor(BlockPos pos, BlockState state, BlockPos rotorPos, BlockState rotorState) {
         if (!(rotorState.getBlock() instanceof AlternatorRotorBlock))

@@ -45,37 +45,6 @@ pub struct Diagnostic {
     pub reason: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct DeviceInput {
-    pub id: DeviceId,
-    pub model: String,
-    pub ports: Vec<PortId>,
-    pub parameters: std::collections::BTreeMap<String, f64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Branch {
-    pub id: Id,
-    pub positive: PortId,
-    pub negative: PortId,
-    pub additional_ports: Vec<PortId>,
-    pub model: String,
-    pub parameters: std::collections::BTreeMap<String, f64>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Topology {
-    pub revision: Revision,
-    pub devices: Vec<DeviceInput>,
-    pub branches: Vec<Branch>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Parameters {
-    pub revision: Revision,
-    pub devices: Vec<DeviceInput>,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Advance {
     pub revision: Revision,
@@ -249,13 +218,6 @@ pub struct WaveformSubscription {
     /// Combined −3 dB bandwidth of four cascaded first-order low-pass poles.
     pub bandwidth_hertz: f64,
     pub max_samples: u32,
-}
-
-#[derive(Clone, Debug)]
-pub struct Snapshot {
-    pub revision: Revision,
-    pub accepted_time: f64,
-    pub payload: Vec<u8>,
 }
 
 /// Address prescribed boundary values by stable branch and owner identities.

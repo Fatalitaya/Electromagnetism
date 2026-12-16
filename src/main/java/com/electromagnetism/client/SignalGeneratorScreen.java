@@ -18,7 +18,7 @@ public class SignalGeneratorScreen extends Screen {
         for(int i=0;i<keys.length;i++) {
             final int action=i;
             addRenderableWidget(Button.builder(Component.translatable("electromagnetism.generator."+keys[i]),b->
-                PacketDistributor.sendToServer(new ScopeNetworking.GeneratorControl(instrument.getBlockPos(),action)))
+                PacketDistributor.sendToServer(new GeneratorNetworking.GeneratorControl(instrument.getBlockPos(),action)))
                 .bounds(width/2-150+(i%2)*152,height/2-30+(i/2)*24,148,20).build());
         }
     }

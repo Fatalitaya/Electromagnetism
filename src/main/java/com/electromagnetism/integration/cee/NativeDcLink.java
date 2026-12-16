@@ -25,11 +25,6 @@ public record NativeDcLink(PortId positive, PortId negative) {
         branches.add(low(lowB, b));
     }
 
-    public void addLeg(List<Branch> branches, PortId ac, UUID high, UUID low) {
-        branches.add(high(high, ac));
-        branches.add(low(low, ac));
-    }
-
     private Branch high(UUID id, PortId ac) {
         return new Branch(id, ac, positive, "diode", DIODE);
     }

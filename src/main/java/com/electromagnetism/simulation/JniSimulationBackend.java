@@ -144,18 +144,16 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         }
     }
 
-    public void applyTopology(Topology topology) {applyBoundaryEdit(topology,false);}
-    public void applyBoundary(Topology topology) {applyBoundaryEdit(topology,true);}
-    private void applyBoundaryEdit(Topology topology,boolean parameters) {
+    public void applyTopology(Topology topology) {
         var s=session(topology.revision().session());
         synchronized(s) {
             requireOpen(s);
-            commitInput(s,encodeTopology(s,topology,parameters,false),topology.revision());
+            commitInput(s,encodeTopology(s,topology,false),topology.revision());
         }
     }
-    private Writer encodeTopology(Session s,Topology topology,boolean parameters,boolean tick) {
+    private Writer encodeTopology(Session s,Topology topology,boolean tick) {
         var compiled=compile(topology);
-        int operation=parameters ? (topology.removalDisposition()==RemovalDisposition.EXPORT_STORED_ENERGY ? 17 : 16)
+        int operation=tick ? (topology.removalDisposition()==RemovalDisposition.EXPORT_STORED_ENERGY ? 17 : 16)
                 : (topology.removalDisposition()==RemovalDisposition.EXPORT_STORED_ENERGY ? 14 : 11);
         Writer w=request(operation,s.handle).revision(topology.revision());
         if(!tick)w.number(s.time);
@@ -164,21 +162,13 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         return w;
     }
 
-    public void setInterval(IntervalInputs inputs) {
-        Session s=session(inputs.revision().session());
-        synchronized(s) {
-            requireOpen(s);
-            commitInput(s,encodeInterval(s,inputs,false),inputs.revision());
-        }
-    }
-    private Writer encodeInterval(Session s,IntervalInputs inputs,boolean tick) {
+    private Writer encodeInterval(Session s,IntervalInputs inputs) {
         Writer w=request(20,s.handle).revision(inputs.revision());
-        if(!tick)w.number(inputs.start()).number(inputs.end());
         w.integer(inputs.inputs().size());
         for(var value:inputs.inputs()) {
             w.uuid(value.branch()).uuid(value.owner().instance()).longInteger(value.owner().generation());
             if(value.kind()!=null)w.integer(value.kind().wireTag).number(value.value());
-            else {w.integer(0);if(!tick)w.number(value.audioStart());for(double sample:value.samples())w.number(sample);}
+            else {w.integer(0);for(double sample:value.samples())w.number(sample);}
         }
         return w;
     }
@@ -247,9 +237,9 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
                 var inputs=new ArrayList<byte[]>();
                 for(var edit:tick.edits()) {
                     Writer input=switch(edit) {
-                        case Topology topology -> encodeTopology(s,topology,true,true);
+                        case Topology topology -> encodeTopology(s,topology,true);
                         case Parameters parameters -> encodeParameters(s,parameters,true);
-                        case IntervalInputs interval -> encodeInterval(s,interval,true);
+                        case IntervalInputs interval -> encodeInterval(s,interval);
                         case WaveformSubscription subscription -> encodeSubscription(s,subscription);
                     };
                     inputs.add(input.bytes());

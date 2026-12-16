@@ -63,11 +63,8 @@ neoForge {
 }
 
 // Keep the disabled scope implementation and resources available for restoration.
-sourceSets.main.java.exclude 'com/electromagnetism/content/instruments/Oscilloscope*.java',
-        'com/electromagnetism/client/OscilloscopeScreen.java'
 sourceSets.main.resources {
     srcDir 'src/generated/resources'
-    exclude '**/oscilloscope.json'
 }
 
 dependencies {

@@ -7,7 +7,6 @@ import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
 import com.electromagnetism.integration.cee.device.NativeElectricalDevice;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.core.HolderLookup;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -24,8 +23,6 @@ public class FactoryLightDevice extends NativeElectricalDevice implements com.el
 
 
     public static final float AMBIENT_TEMPERATURE = 22f;
-
-    private static final double SHARE_RESISTANCE = 0.001;
 
     @Nullable
     private Item bulbItem = Items.AIR;
@@ -210,10 +207,5 @@ public class FactoryLightDevice extends NativeElectricalDevice implements com.el
     @Override
     public boolean shouldRemove(BlockState oldState, BlockState newState) {
         return !(newState.getBlock() instanceof FactoryLightBlock);
-    }
-
-    @SuppressWarnings("unused")
-    public void readClientTag(CompoundTag tag, HolderLookup.Provider registries) {
-        read(tag);
     }
 }

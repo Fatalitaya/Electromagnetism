@@ -1,6 +1,5 @@
 package com.electromagnetism.core.signal;
 
-import com.electromagnetism.core.model.Numbers;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -12,22 +11,20 @@ public final class WaveformBuffer {
 
     public record Sample(double timeSeconds, OptionalDouble value, Quality quality) {
         public Sample {
-            Numbers.nonNegative("sample time", timeSeconds);
+            if (!Double.isFinite(timeSeconds) || timeSeconds < 0)
+                throw new IllegalArgumentException("Sample time must be finite and nonnegative");
             Objects.requireNonNull(value);
             Objects.requireNonNull(quality);
-            if (value.isPresent()) Numbers.finite("sample", value.getAsDouble());
+            if (value.isPresent() && !Double.isFinite(value.getAsDouble()))
+                throw new IllegalArgumentException("Sample must be finite");
             if (quality.hasValue() != value.isPresent())
                 throw new IllegalArgumentException("Only valid observations carry a value");
-        }
-        public static Sample valid(double time, double value) {
-            return new Sample(time, OptionalDouble.of(value), Quality.VALID);
         }
     }
 
     private final Sample[] ring;
     private int start;
     private int size;
-    private long overwritten;
 
     public WaveformBuffer(int capacity) {
         if (capacity < 2 || capacity > 1048576) throw new IllegalArgumentException("Invalid capacity");
@@ -41,7 +38,6 @@ public final class WaveformBuffer {
         if (size == ring.length) {
             start = (start + 1) % ring.length;
             size--;
-            overwritten++;
         }
         ring[(start + size++) % ring.length] = sample;
     }
@@ -51,6 +47,4 @@ public final class WaveformBuffer {
         for (int i = 0; i < size; i++) result.add(ring[(start + i) % ring.length]);
         return List.copyOf(result);
     }
-
-    public synchronized long overwrittenSamples() { return overwritten; }
 }

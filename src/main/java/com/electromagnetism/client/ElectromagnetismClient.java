@@ -10,7 +10,6 @@ public class ElectromagnetismClient {
         ModPartialModels.register();
         ClientHooks.movingDevice = MovingDeviceScreen::receive;
         ClientHooks.openSignalGenerator = be -> net.minecraft.client.Minecraft.getInstance().setScreen(new SignalGeneratorScreen(be));
-        // ClientHooks.openOscilloscope = be -> net.minecraft.client.Minecraft.getInstance().setScreen(new OscilloscopeScreen(be));
         ClientHooks.bellAudio = BellSoundHandler::tickAudio;
     }
 }

@@ -5,7 +5,6 @@ import com.george_vi.electroenergetics.devices.device.DevicesSavedData;
 import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
 import com.electromagnetism.integration.cee.device.NativeElectricalDevice;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.HolderLookup;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
@@ -15,7 +14,6 @@ import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import org.jetbrains.annotations.Nullable;
 
@@ -166,18 +164,5 @@ public class LightFixtureDevice extends NativeElectricalDevice implements com.el
     @Override
     public boolean shouldRemove(BlockState oldState, BlockState newState) {
         return !(newState.getBlock() instanceof LightFixtureBlock);
-    }
-
-    public CompoundTag writeClientTag() {
-        CompoundTag tag = new CompoundTag();
-        write(tag);
-        if (playEffect)
-            tag.putBoolean("Effect", true);
-        return tag;
-    }
-
-    @SuppressWarnings("unused")
-    public void readClientTag(CompoundTag tag, HolderLookup.Provider registries) {
-        read(tag);
     }
 }

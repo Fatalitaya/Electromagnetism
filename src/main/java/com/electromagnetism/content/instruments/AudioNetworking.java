@@ -20,6 +20,24 @@ public final class AudioNetworking {
     private AudioNetworking(){}
     public static Consumer<Lease> clientLease=lease->{};
     public static Consumer<Output> clientOutput=output->{};
+    /** The queue retains its head when subscribers join or leave between deliveries. */
+    static final class Rotation {
+        private final LinkedHashSet<UUID> waiting = new LinkedHashSet<>();
+        List<ServerPlayer> select(List<ServerPlayer> eligible) {
+            var players = new LinkedHashMap<UUID,ServerPlayer>();
+            for (var player : eligible) players.put(player.getUUID(), player);
+            waiting.retainAll(players.keySet());
+            waiting.addAll(players.keySet());
+            var result = new ArrayList<ServerPlayer>();
+            int count = Math.min(16, waiting.size());
+            for (int j = 0; j < count; j++) {
+                var id = waiting.removeFirst();
+                result.add(players.get(id));
+                waiting.addLast(id);
+            }
+            return result;
+        }
+    }
     public record Output(BlockPos pos,UUID instance,double start,double end,int sampleRate,short[] samples) implements CustomPacketPayload {
         public Output {if(samples.length>1024||!Double.isFinite(start)||!Double.isFinite(end)||end<start||sampleRate!=16000)throw new IllegalArgumentException("Invalid receiver audio output");samples=samples.clone();}
         @Override public short[] samples(){return samples.clone();}
@@ -28,7 +46,7 @@ public final class AudioNetworking {
         @Override public Type<Output> type(){return TYPE;}
     }
     static void output(ServerLevel level,BlockPos pos,com.electromagnetism.simulation.SimulationProtocol.Waveform frame,
-                              double deliveredThrough,Map<UUID,Double> listenerProgress, ScopeNetworking.Rotation rotation, Set<UUID> recipients){
+                              double deliveredThrough,Map<UUID,Double> listenerProgress, Rotation rotation, Set<UUID> recipients){
         var eligible = level.players().stream().filter(player -> player.distanceToSqr(pos.getCenter()) <= 256).toList();
         var present = eligible.stream().map(ServerPlayer::getUUID).collect(java.util.stream.Collectors.toSet());
         var departed = new HashSet<>(recipients);

@@ -8,7 +8,6 @@ import java.util.function.Consumer;
 public class ClientHooks {
     public static Consumer<com.electromagnetism.integration.cee.moving.MovingControls.View> movingDevice = view -> {};
     public static Consumer<com.electromagnetism.content.instruments.SignalGeneratorBlockEntity> openSignalGenerator = be -> {};
-    // public static Consumer<com.electromagnetism.content.instruments.InstrumentBlockEntity> openOscilloscope = be -> {};
 
     public static Consumer<ElectricBellBlockEntity> bellAudio = be -> {
     };
