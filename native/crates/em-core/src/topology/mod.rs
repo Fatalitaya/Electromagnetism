@@ -173,11 +173,13 @@ impl ObservationPlan {
 
 pub(crate) struct Layout {
     pub clock_branches: Vec<usize>,
+    /// Consecutive windings on the same rotor, in branch order.
+    pub(crate) shared_rotors: Vec<(usize, usize)>,
     pub(crate) region: crate::solver::transient::RegionPlan,
     pub(crate) game_observations: ObservationPlan,
     pub(crate) chokes: chokes::Chokes,
     pub(crate) rectifier_stages: crate::solver::transient::stage_ports::Cache,
-    pub(crate) port_cache: crate::solver::transient::PortCache,
+    pub(crate) port_cache: std::sync::Arc<crate::solver::transient::PortCache>,
     pub(crate) stage_assembly: crate::solver::transient::StageAssemblyCache,
     pub series: Option<series::SeriesPorts>,
     pub(crate) winding_rows: std::sync::Mutex<
@@ -358,7 +360,8 @@ impl Layout {
             return Err(rejected("Circuit branch resource limit exceeded"));
         }
         let mut ids = HashSet::new();
-        let mut shaft_clocks = HashSet::new();
+        let mut shaft_clocks = HashMap::new();
+        let mut shared_rotors = Vec::new();
         let mut clock_branches = Vec::new();
         let mut nodes = Vec::new();
         let mut index = HashMap::new();
@@ -370,7 +373,9 @@ impl Layout {
                 b.element,
                 Element::AcShaft { .. } | Element::FieldAcShaft { .. }
             ) {
-                if shaft_clocks.insert(b.clock_id()) {
+                if let Some(previous) = shaft_clocks.insert(b.clock_id(), i) {
+                    shared_rotors.push((previous, i));
+                } else {
                     clock_branches.push(i);
                 }
             } else if b.element.source_clock().is_some()
@@ -511,7 +516,7 @@ impl Layout {
             ordering: crate::solver::sparse::Symbolic,
         }
         static STRUCTURES: Cache<Structure> = Cache::new();
-        let mut key = Key::topology(branches, &mappings, node_count, size, false);
+        let mut key = Key::topology(branches, &mappings, node_count, size);
         key.bias(if passive::enabled() { 1. } else { 0. });
         let ordering = InitializationProfile::timer();
         let structure = if let Some(shared) = STRUCTURES.get(&key) {
@@ -547,6 +552,7 @@ impl Layout {
         }
         Ok(Self {
             clock_branches,
+            shared_rotors,
             series: if reduce {
                 series::SeriesPorts::compile(branches, &mappings, node_count, &unknown_units)?
             } else {

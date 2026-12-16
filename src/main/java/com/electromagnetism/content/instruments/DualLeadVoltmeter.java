@@ -27,7 +27,8 @@ public final class DualLeadVoltmeter extends Item {
     @Override public void appendHoverText(ItemStack stack, TooltipContext context,List<Component> tooltip,
                                           net.minecraft.world.item.TooltipFlag flag) {
         super.appendHoverText(stack,context,tooltip,flag);
-        tooltip.add(Component.translatable("electromagnetism.voltmeter.bind"));
+        tooltip.add(Component.translatable("electromagnetism.voltmeter.bind").withStyle(net.minecraft.ChatFormatting.GRAY));
+        tooltip.add(Component.translatable("electromagnetism.voltmeter.detach").withStyle(net.minecraft.ChatFormatting.GRAY));
     }
 
     private static CompoundTag data(ItemStack stack) {

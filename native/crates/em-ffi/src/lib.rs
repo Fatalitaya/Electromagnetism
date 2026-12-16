@@ -1,3 +1,5 @@
+#[doc(hidden)]
+pub mod allocations;
 pub mod bridge;
 
 use jni::{
@@ -5,6 +7,17 @@ use jni::{
     objects::{JByteArray, JClass, JDoubleArray},
     sys::jbyteArray,
 };
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_freeRotorSpeed(
+    _env: JNIEnv,
+    _class: JClass,
+    omega: f64,
+    torque_nm: f64,
+    seconds: f64,
+) -> f64 {
+    em_core::model::motor::free_rotor_speed(omega, torque_nm, seconds)
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_dcTorqueCapacity(
@@ -25,6 +38,7 @@ pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_i
     supply: JDoubleArray,
     hz: f64,
     omega: f64,
+    pole_pairs: f64,
     ohms: f64,
     self_henries: f64,
     mutual_henries: f64,
@@ -42,6 +56,7 @@ pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_i
         axes,
         hz,
         omega,
+        pole_pairs,
         ohms,
         ohms,
         self_henries,
@@ -57,6 +72,7 @@ pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_i
     supply: JDoubleArray,
     hz: f64,
     omega: f64,
+    pole_pairs: f64,
     ohms: f64,
     self_henries: f64,
     mutual_henries: f64,
@@ -75,6 +91,7 @@ pub extern "system" fn Java_com_electromagnetism_simulation_NativeLinearBridge_i
         axes,
         hz,
         omega,
+        pole_pairs,
         ohms,
         self_henries,
         mutual_henries,

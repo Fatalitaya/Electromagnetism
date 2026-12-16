@@ -16,8 +16,36 @@ public final class ComponentRatings {
     public static final double ZENER_DYNAMIC_OHMS = 2;
     public static final double ZENER_CONTINUOUS_WATTS = 5;
 
-    public static final double CHOKE_HENRIES = 0.4;
-    public static final double CHOKE_WINDING_OHMS = 0.4;
-    public static final double CHOKE_CONTINUOUS_AMPERES = 10;
-    public static final double CHOKE_INSULATION_VOLTS = 500;
+    public sealed interface Passive permits Resistor, Storage {
+        String id();
+    }
+
+    public record Resistor(String id, double ohms, double continuousWatts, double thermalSeconds) implements Passive {}
+
+    // The current rating applies to RMS ripple in a capacitor and RMS winding current in an inductor.
+    public record SeriesLoss(double ohms, double rmsAmperes, double thermalSeconds) {
+        public double watts() {
+            return rmsAmperes * rmsAmperes * ohms;
+        }
+    }
+
+    public sealed interface Storage extends Passive permits Capacitor, Inductor {
+        double insulationVolts();
+        SeriesLoss loss();
+    }
+
+    public record Capacitor(String id, double farads, double insulationVolts, SeriesLoss loss) implements Storage {}
+    public record Inductor(String id, double henries, double insulationVolts, SeriesLoss loss) implements Storage {}
+
+    public static final Resistor POWER_RESISTOR = new Resistor("power_resistor", 10, 1000, 60);
+    public static final Capacitor DC_LINK_CAPACITOR = new Capacitor("dc_link_capacitor", 4.7e-3, 450,
+            new SeriesLoss(0.03, 10, 600));
+    public static final Inductor POWER_CHOKE = new Inductor("power_choke", 0.4, 500,
+            new SeriesLoss(0.4, 10, 100));
+
+    public static final Resistor SIGNAL_RESISTOR = new Resistor("signal_resistor", 1000, 0.25, 10);
+    public static final Capacitor SIGNAL_CAPACITOR = new Capacitor("signal_capacitor", 1e-6, 50,
+            new SeriesLoss(0.2, 0.5, 30));
+    public static final Inductor SIGNAL_INDUCTOR = new Inductor("signal_inductor", 1e-3, 50,
+            new SeriesLoss(5, 0.1, 20));
 }

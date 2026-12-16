@@ -20,23 +20,24 @@ public class ModItems {
 
     public static final ItemEntry<com.electromagnetism.content.instruments.DualLeadVoltmeter> DUAL_LEAD_VOLTMETER =
             REGISTRATE.item("dual_lead_voltmeter",com.electromagnetism.content.instruments.DualLeadVoltmeter::new)
-                    .lang("Dual-lead Voltmeter").register();
+                    .lang("Dual-Lead Voltmeter").register();
 
     public static final ItemEntry<LvLightBulbItem> LV_LIGHT_BULB = REGISTRATE.item("lv_light_bulb", LvLightBulbItem::new)
-            .transform(LightBulbItem.setRated(4, 12, 12, 0.001f, 1, true))
+            .transform(LightBulbItem.setRated(3, 12, 16, 0.001f, 1, true))
             .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/lamps/light_bulb")))
-            .lang("LV Incandescent Lamp")
+            .lang("Low-Voltage Bulb")
             .register();
 
     public static final ItemEntry<LightBulbItem> LIGHT_BULB = REGISTRATE.item("light_bulb", LightBulbItem::new)
-            .transform(LightBulbItem.setRated(11, 220, 1467, 0.005f, 2, true))
+            .transform(LightBulbItem.setRated(10, 220, 4840f / 3, 0.005f, 2, true))
             .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/lamps/light_bulb")))
-            .lang("Incandescent Lamp")
+            .lang("Incandescent Bulb")
             .register();
 
     public static final ItemEntry<GrowthLampItem> GROWTH_LAMP = REGISTRATE.item("growth_lamp", GrowthLampItem::new)
-            .transform(LightBulbItem.setRated(110, 220, 147, 0.01f, 2, false))
+            .transform(LightBulbItem.setRated(100, 220, 484f / 3, 0.01f, 2, false))
             .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/lamps/growth_lamp")))
+            .lang("Grow Light")
             .register();
 
     public static void register() {

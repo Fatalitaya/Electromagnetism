@@ -1,11 +1,16 @@
 package com.electromagnetism.integration.cee.world;
 
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
+import com.electromagnetism.integration.cee.device.NativeAlternators;
 import com.electromagnetism.integration.cee.device.NativeCaptureContext;
+import com.electromagnetism.integration.cee.device.NativePanels;
 import com.electromagnetism.integration.cee.device.NativeDeviceCapture;
 
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.InWorldNode;
+import com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData;
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.util.*;
 import java.util.function.BooleanSupplier;
 import static com.electromagnetism.simulation.SimulationProtocol.*;
@@ -16,51 +21,70 @@ final class DeviceCircuitIndex {
                          Map<InWorldNode,PortId> ports, Set<UUID> owners, List<WaveformChannel> waveforms, BooleanSupplier current) {}
     private final Map<DeviceId,Entry> entries = new HashMap<>();
 
-    private record FixedInputs(List<DeviceInput> devices,List<Branch> branches,List<WaveformChannel> waveforms,
-                               Map<InWorldNode,PortId> ports,Map<UUID,SimulatedDevice> owners,Set<DeviceId> identities,
-                               List<BooleanSupplier> settings) {}
+    // Copy the occupied hash tables as arrays. Re-inserting every fixed terminal
+    // into a new map dominated capture in worlds with many independent grids.
+    // Only the copies may receive dynamic terminals, wire taps and panel parts.
+    private record FixedInputs(List<DeviceInput> devices, List<Branch> branches, List<WaveformChannel> waveforms,
+                               Object2ObjectOpenHashMap<InWorldNode,PortId> ports,
+                               Object2ObjectOpenHashMap<UUID,SimulatedDevice> owners,
+                               ObjectOpenHashSet<DeviceId> identities, List<BooleanSupplier> settings) {
+        boolean current() {
+            for (var setting : settings) if (!setting.getAsBoolean()) return false;
+            return true;
+        }
+    }
     private FixedInputs fixed;
 
-    boolean appendFixed(WorldDeviceIndex index, NativeCaptureContext target) {
-        if (fixed == null || fixed.settings().stream().anyMatch(current -> !current.getAsBoolean())) {
-            var devices = new ArrayList<DeviceInput>();
-            var branches = new ArrayList<Branch>();
-            var waves = new ArrayList<WaveformChannel>();
-            var ports = new HashMap<InWorldNode,PortId>();
-            var owners = new HashMap<UUID,SimulatedDevice>();
-            var ids = new HashSet<DeviceId>();
-            var settings = new ArrayList<BooleanSupplier>();
-            var local = new NativeCaptureContext(target.infrastructure(),target.panels(),target.alternators(),owners,
-                    target.damageAssemblies(),target.protectiveFuses(),target.captureTime(),devices,branches,waves,ports,ids);
-            var capture = new NativeDeviceCapture(local);
-            fixed = null;
-            try {
-                for (var device : index.fixed()) {
-                    if (!(device instanceof CeeDeviceIdentity identity) || !identity.electromagnetism$identityProblem().isEmpty()
-                            || !ids.add(identity.electromagnetism$nativeIdentity())) return false;
-                    var id = identity.electromagnetism$nativeIdentity();
-                    capture(capture,local,device,id);
-                    var current = entries.get(id).current();
-                    if (current!=null) settings.add(current);
-                }
-            } catch (IllegalArgumentException | IllegalStateException invalid) {
-                // The per-device capture path attaches diagnostics to the individual owner.
-                return false;
-            }
-            fixed = new FixedInputs(List.copyOf(devices),List.copyOf(branches),List.copyOf(waves),
-                    Map.copyOf(ports),Map.copyOf(owners),Set.copyOf(ids),List.copyOf(settings));
+    record Sample(NativeCaptureContext context, List<SimulatedDevice> remaining) {}
+
+    Sample begin(WorldDeviceIndex index, InfrastructureSavedData infrastructure, NativePanels panels,
+                 NativeAlternators alternators, Map<SimulatedDevice,List<SimulatedDevice>> assemblies,
+                 Set<UUID> fuses, double time) {
+        if (fixed == null || !fixed.current()) {
+            fixed = captureFixed(index, infrastructure, panels, alternators, assemblies, fuses, time);
         }
-        target.descriptors().addAll(fixed.devices());
-        target.branches().addAll(fixed.branches());
-        target.waveforms().addAll(fixed.waveforms());
-        target.ports().putAll(fixed.ports());
-        target.devicesByBranch().putAll(fixed.owners());
-        target.identities().addAll(fixed.identities());
-        return true;
+        if (fixed == null) {
+            // Capture individually so the failed input is attributed to the right owner.
+            return new Sample(new NativeCaptureContext(infrastructure, panels, alternators, new HashMap<>(),
+                    assemblies, fuses, time, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
+                    new HashMap<>(), new HashSet<>()), index.registered());
+        }
+        return new Sample(new NativeCaptureContext(infrastructure, panels, alternators, fixed.owners().clone(),
+                assemblies, fuses, time, new ArrayList<>(fixed.devices()), new ArrayList<>(fixed.branches()),
+                new ArrayList<>(fixed.waveforms()), fixed.ports().clone(), fixed.identities().clone()), index.sampled());
+    }
+
+    private FixedInputs captureFixed(WorldDeviceIndex index, InfrastructureSavedData infrastructure, NativePanels panels,
+                                     NativeAlternators alternators, Map<SimulatedDevice,List<SimulatedDevice>> assemblies,
+                                     Set<UUID> fuses, double time) {
+        int count = index.registered().size();
+        var ports = new Object2ObjectOpenHashMap<InWorldNode,PortId>(count * 2);
+        var owners = new Object2ObjectOpenHashMap<UUID,SimulatedDevice>(count);
+        var ids = new ObjectOpenHashSet<DeviceId>(count);
+        var settings = new ArrayList<BooleanSupplier>();
+        var local = new NativeCaptureContext(infrastructure, panels, alternators, owners, assemblies, fuses, time,
+                new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), ports, ids);
+        var capture = new NativeDeviceCapture(local);
+        try {
+            for (var device : index.fixed()) {
+                if (!(device instanceof CeeDeviceIdentity identity) || !identity.electromagnetism$identityProblem().isEmpty())
+                    return null;
+                var id = identity.electromagnetism$nativeIdentity();
+                if (!ids.add(id)) return null;
+                capture(capture, local, device, id);
+                var current = entries.get(id).current();
+                if (current != null) settings.add(current);
+            }
+        } catch (IllegalArgumentException | IllegalStateException invalid) {
+            return null;
+        }
+        return new FixedInputs(List.copyOf(local.descriptors()), List.copyOf(local.branches()),
+                List.copyOf(local.waveforms()), ports, owners, ids, List.copyOf(settings));
     }
 
     void invalidate(CircuitChanges.Changes changes) {
-        if (changes.all || !changes.devices.isEmpty() || !changes.settings.isEmpty()) fixed=null;
+        if (changes.all || !changes.devices.isEmpty() || !changes.settings.isEmpty() || !changes.chunks.isEmpty())
+            fixed = null;
         if (changes.all) entries.clear();
         else if (!changes.devices.isEmpty() || !changes.settings.isEmpty())
             entries.values().removeIf(entry -> changes.devices.contains(entry.device().pos) || changes.settings.contains(entry.device().pos));

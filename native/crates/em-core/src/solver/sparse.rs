@@ -622,10 +622,35 @@ impl Matrix {
         if let Some(solution) = refactor::solve(self, rhs, symbolic) {
             return Ok(solution);
         }
-        let mut matrix = PERMUTED_ROWS.take();
-        self.permute_into(symbolic, &mut matrix).await;
-        let result = matrix.solve_permuted(rhs, symbolic, None).await;
-        PERMUTED_ROWS.set(matrix);
+        let n = self.rows.len();
+        let result = if n > 256
+            && indexed::supported(n, MAX_ENTRIES)
+            && !super::replay_profile::sampling_matrices()
+        {
+            if rhs.len() != n || symbolic.order.len() != n || rhs.iter().any(|v| !v.is_finite()) {
+                return Err(super::permanent(
+                    "Invalid sparse right-hand side or symbolic layout",
+                ));
+            }
+            super::progress::linear_solve();
+            indexed::solve(
+                self,
+                rhs,
+                &symbolic.blocks,
+                symbolic.work,
+                super::progress::timer(),
+                false,
+                None,
+                Some(symbolic),
+            )
+            .await
+        } else {
+            let mut matrix = PERMUTED_ROWS.take();
+            self.permute_into(symbolic, &mut matrix).await;
+            let result = matrix.solve_permuted(rhs, symbolic, None).await;
+            PERMUTED_ROWS.set(matrix);
+            result
+        };
         match result {
             Ok(solution) => Ok(solution),
             Err(full_error) => {
@@ -839,7 +864,7 @@ impl Matrix {
         // On a cache miss, record the pivot operations directly from the
         // indexed workspace. A hit still uses the compact triangular solve.
         if indexed::supported(n, max_entries) && cache.is_none_or(|c| c.get().is_none()) {
-            return indexed::solve(self, rhs, blocks, work, timing, reduced, cache).await;
+            return indexed::solve(self, rhs, blocks, work, timing, reduced, cache, None).await;
         }
         let cached = cache.and_then(FactorCache::get);
         if let Some(factors) = cached {
@@ -1511,12 +1536,9 @@ impl PreparedMatrix {
         rows: &[usize],
         symbolic: &Symbolic,
     ) -> Result<Vec<Vec<f64>>, super::SolveError> {
-        const LANES: usize = 8;
         let n = self.matrix.rows.len();
         let mut columns = Vec::with_capacity(rows.len());
         let mut rhs = vec![0.; n];
-        let mut panel = vec![[0.; LANES]; n];
-        let mut norms = vec![[0_f64; LANES]; n];
         // A single load materializes the elimination schedule. Batch the
         // remaining loads immediately, including the rest of the first panel.
         let mut pending = rows;
@@ -1529,12 +1551,50 @@ impl PreparedMatrix {
             rhs[first] = 0.;
             pending = rest;
         }
+        // The first solve fixes the pivot sequence. Only independent RHS
+        // panels can share the scheduler's spare permit. Keep their original
+        // order and let each panel check and retry its own columns.
+        if pending.len() >= 48
+            && n >= 512
+            && self.reduction.is_none()
+            && super::cooperative::helper_available()
+        {
+            let (left, right) = pending.split_at((pending.len() / 16) * 8);
+            let ((), tail) = super::cooperative::poll_pair(
+                self.unit_panels(left, symbolic, &mut columns, &mut rhs),
+                async {
+                    let mut tail = Vec::with_capacity(right.len());
+                    self.unit_panels(right, symbolic, &mut tail, &mut vec![0.; n])
+                        .await?;
+                    Ok(tail)
+                },
+            )
+            .await?;
+            columns.extend(tail);
+        } else {
+            self.unit_panels(pending, symbolic, &mut columns, &mut rhs)
+                .await?;
+        }
+        Ok(columns)
+    }
+
+    async fn unit_panels(
+        &self,
+        pending: &[usize],
+        symbolic: &Symbolic,
+        columns: &mut Vec<Vec<f64>>,
+        rhs: &mut [f64],
+    ) -> Result<(), super::SolveError> {
+        const LANES: usize = 8;
+        let n = self.matrix.rows.len();
+        let mut panel = vec![[0.; LANES]; n];
+        let mut norms = vec![[0_f64; LANES]; n];
         for chunk in pending.chunks(LANES) {
             super::cooperative::checkpoint().await;
             let Some(factors) = self.factors.get().filter(|_| self.reduction.is_none()) else {
                 for &row in chunk {
                     rhs[row] = 1.;
-                    columns.push(self.solve(&rhs, symbolic).await?);
+                    columns.push(self.solve(rhs, symbolic).await?);
                     rhs[row] = 0.;
                 }
                 continue;
@@ -1624,13 +1684,13 @@ impl PreparedMatrix {
                     columns.push(column);
                 } else {
                     rhs[target] = 1.;
-                    columns.push(self.solve(&rhs, symbolic).await?);
+                    columns.push(self.solve(rhs, symbolic).await?);
                     rhs[target] = 0.;
                 }
             }
             super::progress::substituted(timer, true);
         }
-        Ok(columns)
+        Ok(())
     }
 
     pub(super) async fn new(

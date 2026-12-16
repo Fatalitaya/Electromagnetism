@@ -30,7 +30,10 @@ impl Phasor {
         self.real.hypot(self.imaginary)
     }
     pub(super) fn matches_at(self, value: f64, phase: (f64, f64)) -> bool {
-        (value - self.at(phase)).abs() <= 1024.0 * f64::EPSILON * (1.0 + self.peak())
+        (value - self.at(phase)).abs() <= self.continuity_limit()
+    }
+    pub(super) fn continuity_limit(self) -> f64 {
+        1024.0 * f64::EPSILON * (1.0 + self.peak())
     }
     pub(super) fn minus(self, other: Self) -> Self {
         Self {
@@ -43,10 +46,12 @@ impl Phasor {
         let (sb, cb) = window.end_fundamental;
         (self.real * (sb - sa) + self.imaginary * (cb - ca)) / omega
     }
-    pub(super) fn window_peak(self, window: &PhaseWindow) -> f64 {
-        let peak = (-self.imaginary).atan2(self.real);
+    pub(super) fn peak_phase(self) -> f64 {
+        (-self.imaginary).atan2(self.real)
+    }
+    pub(super) fn window_peak(self, window: &PhaseWindow, peak: f64, amplitude: f64) -> f64 {
         if ((window.start - peak) / PI).ceil() <= ((window.end - peak) / PI).floor() {
-            self.peak()
+            amplitude
         } else {
             self.at(window.start_fundamental)
                 .abs()
@@ -92,39 +97,49 @@ impl Power {
             omega,
         )
     }
-    pub(super) fn positive_negative(self, window: &PhaseWindow, omega: f64) -> (f64, f64) {
-        let (a, b) = (window.start, window.end);
+    pub(super) fn reversal_phases(self) -> Option<[f64; 2]> {
         let amplitude = self.cos.hypot(self.sin);
-        let mut cuts = Vec::new();
-        if self.dc.abs() < amplitude {
+        (self.dc.abs() < amplitude).then(|| {
             let phi = self.sin.atan2(self.cos);
             let delta = (-self.dc / amplitude).acos();
-            for root in [(phi - delta) / 2., (phi + delta) / 2.] {
-                let mut t = root + ((a - root) / PI).ceil() * PI;
-                while t < b {
-                    if t > a {
-                        cuts.push(t);
-                    }
-                    t += PI;
-                }
-            }
-        }
-        if cuts.is_empty() {
+            [(phi - delta) / 2., (phi + delta) / 2.]
+        })
+    }
+
+    pub(super) fn positive_negative(
+        self,
+        window: &PhaseWindow,
+        omega: f64,
+        reversals: Option<[f64; 2]>,
+    ) -> (f64, f64) {
+        let Some(roots) = reversals else {
             let work = self.integral(window, omega);
             return (work.max(0.), (-work).max(0.));
-        }
-        cuts.sort_by(f64::total_cmp);
+        };
+        let (a, b) = (window.start, window.end);
+        // Each root repeats every half electrical cycle. Merge the two
+        // sequences directly, retaining the same chronological quadrature.
+        let mut cuts = roots.map(|root| root + ((a - root) / PI).ceil() * PI);
         let mut pos = 0.;
         let mut neg = 0.;
         let mut previous = (a, window.start_second);
-        let interior = cuts.into_iter().map(|t| (t, (2. * t).sin_cos()));
-        for (t, second) in interior.chain(std::iter::once((b, window.end_second))) {
-            let work = self.segment_integral(t - previous.0, previous.1, second, omega);
-            pos += work.max(0.);
-            neg += (-work).max(0.);
-            previous = (t, second);
+        loop {
+            let i = usize::from(cuts[0] > cuts[1]);
+            let t = cuts[i];
+            if t >= b {
+                break;
+            }
+            cuts[i] += PI;
+            if t > a {
+                let second = (2. * t).sin_cos();
+                let work = self.segment_integral(t - previous.0, previous.1, second, omega);
+                pos += work.max(0.);
+                neg += (-work).max(0.);
+                previous = (t, second);
+            }
         }
-        (pos, neg)
+        let work = self.segment_integral(b - previous.0, previous.1, window.end_second, omega);
+        (pos + work.max(0.), neg + (-work).max(0.))
     }
     // Solve τy′ + y = forcing exactly for a DC term plus a second harmonic.
     pub(super) fn filtered(self, old: f64, window: &PhaseWindow, omega: f64, tau: f64) -> f64 {

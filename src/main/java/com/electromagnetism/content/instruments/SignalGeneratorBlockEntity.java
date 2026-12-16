@@ -1,6 +1,10 @@
 package com.electromagnetism.content.instruments;
 
 import com.electromagnetism.core.signal.SignalGenerator;
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.util.Locale;
+import net.minecraft.network.chat.Component;
 import net.minecraft.core.*;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.level.block.entity.BlockEntityType;
@@ -10,17 +14,25 @@ public class SignalGeneratorBlockEntity extends InstrumentBlockEntity {
     private SignalGenerator settings = new SignalGenerator(SignalGenerator.Wave.SINE, 2, 1, 0, false);
     public SignalGeneratorBlockEntity(BlockEntityType<?> type, BlockPos pos, BlockState state) { super(type,pos,state); }
     public SignalGenerator settings() { return settings; }
+    public static Component describe(SignalGenerator settings) {
+        String key = "electromagnetism.generator.";
+        var wave = Component.translatable(key + settings.wave().name().toLowerCase(Locale.ROOT));
+        var state = Component.translatable(key + (settings.enabled() ? "on" : "off"));
+        if (settings.wave() == SignalGenerator.Wave.DC)
+            return Component.translatable(key + "dc_status", wave, number(settings.amplitude() + settings.offset()), state);
+        var line = Component.translatable(key + "status", wave, number(settings.frequency()), number(settings.amplitude()));
+        if (settings.offset() != 0)
+            line.append("   ").append(Component.translatable(key + "offset", number(settings.offset())));
+        return line.append("   ").append(state);
+    }
+
+    private static String number(double value) {
+        return BigDecimal.valueOf(value).round(new MathContext(4)).stripTrailingZeros().toPlainString();
+    }
+
     public void adjust(int action) {
         var s = settings;
-        settings = switch(action) {
-            case 0 -> new SignalGenerator(SignalGenerator.Wave.values()[(s.wave().ordinal()+1)%4],s.frequency(),s.amplitude(),s.offset(),s.enabled());
-            case 1,2 -> new SignalGenerator(s.wave(),s.frequency()*(action==1?2:0.5),s.amplitude(),s.offset(),s.enabled());
-            case 3,4 -> new SignalGenerator(s.wave(),s.frequency(),s.amplitude()+(action==3?0.25:-0.25),s.offset(),s.enabled());
-            case 5,6 -> new SignalGenerator(s.wave(),s.frequency(),s.amplitude(),s.offset()+(action==5?0.25:-0.25),s.enabled());
-            case 8,9 -> new SignalGenerator(s.wave(),action==8?50:60,s.amplitude(),s.offset(),s.enabled());
-            case 7 -> new SignalGenerator(s.wave(),s.frequency(),s.amplitude(),s.offset(),!s.enabled());
-            default -> s;
-        };
+        settings = s.adjusted(action);
         if (!settings.equals(s)) com.electromagnetism.integration.cee.world.CircuitChanges.settingsChanged(level,worldPosition);
         notifyUpdate();
     }

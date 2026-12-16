@@ -18,6 +18,10 @@ public final class BranchIds {
             role += "/antenna/radiation";
         }
         var id = ((CeeDeviceIdentity) device).electromagnetism$nativeIdentity();
+        return branchId(id, role);
+    }
+
+    public static UUID branchId(com.electromagnetism.simulation.SimulationProtocol.DeviceId id, String role) {
         return UUID.nameUUIDFromBytes((id.instance() + "/" + id.generation() + "/" + role).getBytes(StandardCharsets.UTF_8));
     }
 

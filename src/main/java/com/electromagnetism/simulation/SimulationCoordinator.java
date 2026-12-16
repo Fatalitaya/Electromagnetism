@@ -358,6 +358,26 @@ public final class SimulationCoordinator implements AutoCloseable {
         return true;
     }
 
+    boolean canCarryComplete(Frame live, double end) {
+        if (pendingDecision != null || retained != null || !backend.retainsTicks()) return false;
+        var trial = prepared();
+        return trial != null && revision.equals(trial.stagedBase()) && trial.time() == end
+                && trial.diagnostic().status() == Status.READY
+                && trial.observations().accepted().requestedEnd() == end
+                && trial.observations().events().isEmpty()
+                && live.blockers().isEmpty() && trial.installed().equals(live);
+    }
+
+    void prepareDeferredPrefix(Frame input, double boundary) {
+        shortenCandidate(input, boundary);
+        var prefix = prepared();
+        // A different integration endpoint must never introduce a retroactive event.
+        if (prefix != null && prefix.stagedBase() != null
+                && (prefix.time() != boundary || !prefix.observations().events().isEmpty())) {
+            pendingDecision = TickDecision.discard(prefix);
+        }
+    }
+
     boolean hasReusableCandidate() {
         var prefix=prepared();
         return retained!=null && prefix!=null && prefix.stagedBase()!=null

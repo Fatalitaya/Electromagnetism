@@ -19,7 +19,12 @@ pub(crate) struct Options {
 static OPTIONS: OnceLock<Options> = OnceLock::new();
 
 pub(crate) fn options() -> &'static Options {
-    OPTIONS.get_or_init(Options::default)
+    // The JNI library can opt into the same counters without enabling
+    // standalone solver experiments or changing any numerical settings.
+    OPTIONS.get_or_init(|| Options {
+        diagnostics: std::env::var("EM_SOLVER_DIAGNOSTICS").as_deref() == Ok("1"),
+        ..Options::default()
+    })
 }
 
 /// Set the standalone replay policy once, before launching any helper threads.

@@ -222,7 +222,8 @@ impl Plan {
                 } else {
                     wave.power
                 };
-                let (positive, negative) = power.positive_negative(&window, reference.omega);
+                let (positive, negative) =
+                    power.positive_negative(&window, reference.omega, wave.reversals);
                 let exact = if sign < 0.0 { negative } else { positive };
                 let [first, last] = phases.map(|(sin, cos)| {
                     (sign * (power.dc + power.cos * cos + power.sin * sin)).max(0.0)

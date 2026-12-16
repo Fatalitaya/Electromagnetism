@@ -1,12 +1,13 @@
 package com.electromagnetism.content.electronics;
 
-import com.electromagnetism.registry.ModDeviceTypes;
+import com.electromagnetism.content.electronics.ComponentRatings.Passive;
 import com.george_vi.electroenergetics.CEENodeConfigurations;
 import com.george_vi.electroenergetics.CEEShapes;
 import com.george_vi.electroenergetics.devices.device.SimulatedDeviceType;
 import com.george_vi.electroenergetics.foundation.base.DirectionalRolledDeviceBlock;
 import com.george_vi.electroenergetics.foundation.nodes.NodeConfigurator;
 import java.util.Map;
+import java.util.function.Supplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
@@ -15,14 +16,19 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
-public final class PowerChokeBlock extends DirectionalRolledDeviceBlock<PowerChokeDevice> {
-    public PowerChokeBlock(Properties properties) {
+public final class RatedPassiveBlock extends DirectionalRolledDeviceBlock<RatedPassiveDevice> {
+    public final Passive rating;
+    private final Supplier<SimulatedDeviceType<RatedPassiveDevice>> deviceType;
+
+    public RatedPassiveBlock(Properties properties, Passive rating, Supplier<SimulatedDeviceType<RatedPassiveDevice>> deviceType) {
         super(properties);
+        this.rating = rating;
+        this.deviceType = deviceType;
     }
 
     @Override
-    public SimulatedDeviceType<PowerChokeDevice> getDevice() {
-        return ModDeviceTypes.POWER_CHOKE.get();
+    public SimulatedDeviceType<RatedPassiveDevice> getDevice() {
+        return deviceType.get();
     }
 
     private static NodeConfigurator nodes(BlockState state) {
@@ -47,6 +53,11 @@ public final class PowerChokeBlock extends DirectionalRolledDeviceBlock<PowerCho
 
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
-        return CEEShapes.INDUCTOR.get(state.getValue(FACING));
+        var shape = switch (rating) {
+            case ComponentRatings.Resistor resistor -> state.getValue(ROLL) ? CEEShapes.ELECTRONIC_10_ROLL : CEEShapes.ELECTRONIC_10;
+            case ComponentRatings.Capacitor capacitor -> CEEShapes.CAPACITOR;
+            case ComponentRatings.Inductor inductor -> CEEShapes.INDUCTOR;
+        };
+        return shape.get(state.getValue(FACING));
     }
 }

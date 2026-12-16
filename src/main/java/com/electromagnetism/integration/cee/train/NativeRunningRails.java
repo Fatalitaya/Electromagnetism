@@ -6,7 +6,6 @@ import com.george_vi.electroenergetics.content.connector.InsulatorDevice;
 import com.george_vi.electroenergetics.devices.device.SimulatedDevice;
 import com.george_vi.electroenergetics.foundation.nodes.InWorldNode;
 import com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData;
-import com.simibubi.create.content.trains.entity.Train;
 import com.simibubi.create.content.trains.graph.*;
 import com.simibubi.create.content.trains.track.ITrackBlock;
 import com.simibubi.create.content.trains.track.TrackMaterial;
@@ -163,15 +162,6 @@ public final class NativeRunningRails {
             edge = graph.getConnectionsFrom(edge.node2).get(edge.node1);
         }
         if (edge != null) taps.computeIfAbsent(edge, unused -> new ArrayList<>()).add(new Tap(metres, key, terminal));
-    }
-
-    void wheels(Train train, PortId railBus) {
-        if (train.derailed || !fedGraphs.contains(train.graph)) return;
-        int[] index = {0};
-        train.forEachTravellingPoint(point -> {
-            String key = train.id + "/wheel/" + index[0]++;
-            if (conducts(point.edge)) tap(train.graph, point.edge, point.position, key, railBus);
-        });
     }
 
     private static UUID id(String key) {

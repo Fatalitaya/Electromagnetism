@@ -34,7 +34,11 @@ final class NativeMachineAdapter implements NativeDeviceAdapter {
         if(device instanceof com.electromagnetism.content.electromechanics.excitation.ExcitationStatorDevice stator) {
             var field=new PortId(id,3);descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal,field),Map.of()));
             branches.add(new Branch(main,p0,internal,"thermal_fuse",thermal(ModConfigs.server().excitationStatorResistance.getF(),100,1,393.15)));
-            branches.add(new Branch(branchId(device,"field-flux"),internal,field,"inductor",Map.of("inductanceHenries",1.0)));devicesByBranch.put(main,device);
+            double coreInductanceHenries = 1.0;
+            double fieldInductanceHenries = coreInductanceHenries * ModConfigs.server().excitationPermeanceScale();
+            branches.add(new Branch(branchId(device,"field-flux"),internal,field,"inductor",
+                    Map.of("inductanceHenries",fieldInductanceHenries)));
+            devicesByBranch.put(main,device);
         } else         if(device instanceof com.george_vi.electroenergetics.content.transmission_distribution.voltage_regulator.VoltageRegulatorDevice regulator) {
             NativeRegulators.capture(infrastructure,regulator,id,descriptors,branches,ports);devicesByBranch.put(main,device);return true;
         } else if (NativeAlternators.isBrushDevice(device)) {
@@ -51,9 +55,9 @@ final class NativeMachineAdapter implements NativeDeviceAdapter {
                     Map.of("resistanceOhms",NativeInductionMotor.CORE_LOSS_OHMS)));
             branches.add(new Branch(branchId(device,"motor/drive"),supply,p1,"ideal_transformer",
                     Map.of("secondaryTurnsPerPrimaryTurn",motor.electromagnetism$driveGain()),List.of(driveOutput,p1)));
-            branches.add(new Branch(main,internal,p1,"shaft_boundary",Map.of("newtonMetresPerAmpere",(double)ModConfigs.server().nativeMotorTorqueConstant.getF(),"radiansPerSecond",motor.electromagnetism$shaftSpeedRpm()*Math.PI/30)));
-            branches.add(new Branch(branchId(device,"motor/copper"),driveOutput,winding,"thermal_fuse",thermal(ModConfigs.server().nativeMotorWindingOhms.getF(),100,1,393.15)));
-            branches.add(new Branch(branchId(device,"motor/flux"),winding,internal,"inductor",Map.of("inductanceHenries",(double)ModConfigs.server().nativeMotorWindingHenries.getF())));
+            branches.add(new Branch(main,internal,p1,"shaft_boundary",Map.of("newtonMetresPerAmpere",(double)ModConfigs.server().dcMotorTorqueConstant.getF(),"radiansPerSecond",motor.electromagnetism$shaftSpeedRpm()*Math.PI/30)));
+            branches.add(new Branch(branchId(device,"motor/copper"),driveOutput,winding,"thermal_fuse",thermal(ModConfigs.server().dcMotorWindingOhms.getF(),100,1,393.15)));
+            branches.add(new Branch(branchId(device,"motor/flux"),winding,internal,"inductor",Map.of("inductanceHenries",(double)ModConfigs.server().dcMotorWindingHenries.getF())));
             devicesByBranch.put(branchId(device,"motor/copper"),device);devicesByBranch.put(main,device);
         } else         if(device instanceof com.george_vi.electroenergetics.content.electric_pump.ElectricPumpDevice) {
             if(!(infrastructure.level.getBlockEntity(device.pos) instanceof NativePumpBoundary pump))throw new IllegalArgumentException("Missing pump boundary");

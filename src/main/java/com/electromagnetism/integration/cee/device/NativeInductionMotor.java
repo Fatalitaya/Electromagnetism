@@ -15,13 +15,9 @@ import java.util.Map;
 import java.util.UUID;
 import static com.electromagnetism.integration.cee.BranchIds.branchId;
 
-/** One pole pair, shorted rotor windings, all currents referred to the stationary stator axes. */
+/** Shorted rotor windings, all currents referred to the stationary stator axes. */
 public final class NativeInductionMotor {
-    private static final double RUN_CAPACITANCE_FARADS = 0.0047;
-    private static final boolean MAP_ROTOR_LOAD = "1".equals(System.getenv("EM_INDUCTION_ROTOR_LOAD"));
     static final double CORE_LOSS_OHMS = 10_000;
-    private static final double COUPLING_FACTOR = 0.9;
-    private static final double OPERATING_SLIP = 0.1;
     private final NativeCaptureContext context;
     private final SimulatedDevice device;
     private final DeviceId id;
@@ -43,6 +39,9 @@ public final class NativeInductionMotor {
         if (!(context.infrastructure().level.getBlockEntity(device.pos) instanceof AcMotorBlockEntity motor))
             throw new IllegalArgumentException("Missing induction motor shaft at " + device.pos);
         int axes = motor.getBlockState().is(ModBlocks.THREE_PHASE_MOTOR.get()) ? 3 : 2;
+        var config = ModConfigs.server();
+        double polePairs = config.acMotorPolePairs.get();
+        double farads = config.acMotorRunFarads.getF();
         var leads = new PortId[axes];
         for (int i = 0; i < axes; i++) {
             leads[i] = node();
@@ -52,11 +51,11 @@ public final class NativeInductionMotor {
         if (axes == 2) {
             // The auxiliary stator axis is in quadrature and fed through a run capacitor.
             leads[1] = node();
-            add("run-capacitor", leads[0], leads[1], "capacitor", Map.of("capacitanceFarads", RUN_CAPACITANCE_FARADS));
+            add("run-capacitor", leads[0], leads[1], "capacitor", Map.of("capacitanceFarads", farads));
         }
-        double resistance = ModConfigs.server().nativeMotorWindingOhms.getF();
-        double inductance = ModConfigs.server().nativeMotorWindingHenries.getF();
-        double mutual = COUPLING_FACTOR * inductance;
+        double resistance = config.acMotorWindingOhms.getF();
+        double inductance = config.acMotorWindingHenries.getF();
+        double mutual = config.acMotorCoupling.getF() * inductance;
         double omega = motor.electromagnetism$shaftSpeedRpm() * Math.PI / 30;
         var stator = new PortId[axes];
         var rotor = new PortId[axes];
@@ -74,7 +73,7 @@ public final class NativeInductionMotor {
                     NativeModelParameters.thermal(resistance, 100, 1, 393.15));
         }
 
-        // v_rotor = R i + d(flux)/dt - omega J flux, flux = M i_stator + L i_rotor.
+        // v_rotor = R i + d(flux)/dt - p*omega J flux, flux = M i_stator + L i_rotor.
         // Each field_shaft reads a winding current with a series zero-volt sensor.
         // The native solver integrates torque and the matching shaft power together.
         for (int i = 0; i < axes; i++) {
@@ -84,14 +83,13 @@ public final class NativeInductionMotor {
                 double coefficient = axes == 3 ? (offset == 1 ? 1 : -1) / Math.sqrt(3)
                         : (i == 0 ? 1 : -1);
                 PortId middle = node();
-                sense("mutual/" + i + "/" + field, from, middle, stator, field, coefficient * mutual, omega);
+                sense("mutual/" + i + "/" + field, from, middle, stator, field, polePairs * coefficient * mutual, omega);
                 PortId next = offset == axes - 1 ? rotorStart[i] : node();
-                sense("rotor/" + i + "/" + field, middle, next, rotor, field, coefficient * inductance, omega);
+                sense("rotor/" + i + "/" + field, middle, next, rotor, field, polePairs * coefficient * inductance, omega);
                 from = next;
             }
         }
-        double rotorOhms = MAP_ROTOR_LOAD
-                ? motor.rotorResistance(resistance, inductance, mutual, RUN_CAPACITANCE_FARADS) : resistance;
+        double rotorOhms = motor.rotorResistance(polePairs, resistance, inductance, mutual, farads);
         for (int i = 0; i < axes; i++) {
             context.branches().add(new Branch(branchId(device, "windings/" + i), stator[i], common, "coupled_windings",
                     Map.of("primaryHenries", inductance, "secondaryHenries", inductance, "mutualHenries", mutual,
@@ -166,17 +164,18 @@ public final class NativeInductionMotor {
             motor.stopElectricalDrive();
             return;
         }
-        // Create requests one shaft speed and a stress capacity. Reserve 10% slip at this
-        // operating point; the actual shaft speed is fed back to every native speed EMF.
+        var config = ModConfigs.server();
+        double polePairs = config.acMotorPolePairs.get();
+        // Keep mechanical shaft speed in every branch, including the torque feedback.
         double limit = com.simibubi.create.infrastructure.config.AllConfigs.server().kinetics.maxRotationSpeed.get();
-        double rpm = Math.min(limit, hz * 60 * (1 - OPERATING_SLIP));
+        double rpm = Math.min(limit, hz * 60 / polePairs * (1 - config.acMotorSlip.getF()));
         var winding = historical.branches().stream().filter(b -> b.id().equals(windingId)).findFirst().orElseThrow();
         var parameters = winding.parameters();
         var shaft = exchange.get();
-        double available = NativeLinearBridge.inductionTorqueCapacity(supplyPhasors, hz, shaft.radiansPerSecond(),
-                ModConfigs.server().nativeMotorWindingOhms.getF(), parameters.get("primaryHenries"), parameters.get("mutualHenries"),
-                RUN_CAPACITANCE_FARADS);
-        if (MAP_ROTOR_LOAD) motor.acceptSupply(supplyPhasors, hz);
+        double available = NativeLinearBridge.inductionTorqueCapacity(supplyPhasors, hz, shaft.radiansPerSecond(), polePairs,
+                config.acMotorWindingOhms.getF(), parameters.get("primaryHenries"), parameters.get("mutualHenries"),
+                config.acMotorRunFarads.getF());
+        motor.acceptSupply(supplyPhasors, hz);
         motor.acceptElectricalDrive(Math.copySign(Math.rint(rpm * 16) / 16, rotation),
                 shaft, available);
     }

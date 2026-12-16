@@ -7,6 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+// All domain workers share the launch configuration. Reading the process
+// environment at every slice otherwise serializes even unprofiled advances.
+fn progress_log() -> Option<&'static std::path::Path> {
+    static LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| std::env::var_os("EM_NATIVE_PROGRESS_LOG").map(Into::into))
+        .as_deref()
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<Progress>> = const { RefCell::new(None) };
 }
@@ -372,7 +380,7 @@ pub(crate) fn begin(request: Advance) -> Guard {
             radau_fallbacks: 0,
             phase: "advance",
             last_failure: None,
-            profile: PROFILE.get() || std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some(),
+            profile: PROFILE.get() || progress_log().is_some(),
             assembly: Duration::ZERO,
             factorization: Duration::ZERO,
             substitution: Duration::ZERO,
@@ -498,7 +506,7 @@ impl Progress {
         }
         // Finish the physical transaction even if the diagnostic output stream closes.
         let _ = writeln!(std::io::stderr().lock(), "{line}");
-        if let Some(path) = std::env::var_os("EM_NATIVE_PROGRESS_LOG")
+        if let Some(path) = progress_log()
             && let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -941,9 +949,7 @@ pub(crate) fn complete(time: f64, work: AdvanceWork, diagnostic: &Diagnostic) {
             localization_newton_iterations: p.localization_counts[2],
             localization_factorizations: p.localization_counts[3],
         });
-        if std::env::var_os("EM_NATIVE_PROGRESS_LOG").is_some()
-            || p.started.elapsed() >= Duration::from_secs(1)
-        {
+        if progress_log().is_some() || p.started.elapsed() >= Duration::from_secs(1) {
             p.report(true);
             let _ = writeln!(
                 std::io::stderr().lock(),

@@ -2,6 +2,8 @@ package com.electromagnetism.integration.cee.world;
 
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.device.NativeDeviceCapture;
+import com.electromagnetism.integration.cee.device.NativeAlternators;
+import com.electromagnetism.content.electromechanics.excitation.ExcitationStatorDevice;
 import com.electromagnetism.integration.cee.train.NativeRunningRails;
 
 // import com.electromagnetism.content.instruments.MicrophoneDevice;
@@ -27,7 +29,8 @@ final class WorldDeviceIndex {
     private List<SimulatedDevice> registered, commands = List.of(), /*microphones = List.of(),*/ exchanges = List.of();
     private final Map<Long,Set<BlockPos>> byChunk = new HashMap<>();
     private final Map<BlockPos,SimulatedDevice> loadedByPosition = new LinkedHashMap<>();
-    private List<SimulatedDevice> loaded = List.of(), collectors = List.of(), lights = List.of();
+    private List<SimulatedDevice> brushes = List.of(), fields = List.of();
+    private List<SimulatedDevice> collectors = List.of(), lights = List.of();
     private final Map<SimulationProtocol.DeviceId,SimulatedDevice> owners = new HashMap<>();
     private final Set<SimulationProtocol.DeviceId> ambiguous = new HashSet<>();
     private final Set<BlockPos> kineticPositions = new LinkedHashSet<>();
@@ -49,7 +52,10 @@ final class WorldDeviceIndex {
         } else return;
         CircuitChanges.watchDevices(sd.level,byPosition.keySet());
         registered = List.copyOf(byPosition.values());
-        loaded = List.copyOf(loadedByPosition.values());
+        // Registration can precede chunk availability on reload. Plan assemblies
+        // from the same registered owners as capture, checking live chunks there.
+        brushes = registered.stream().filter(NativeAlternators::isBrushDevice).toList();
+        fields = registered.stream().filter(ExcitationStatorDevice.class::isInstance).toList();
         owners.clear();
         ambiguous.clear();
         for (var device : registered) if (device instanceof CeeDeviceIdentity identity) {
@@ -58,7 +64,7 @@ final class WorldDeviceIndex {
         }
         railDevices = registered.stream().filter(NativeRunningRails::usesTrack).toList();
         lights = registered.stream().filter(d -> d instanceof FactoryLightDevice).toList();
-        collectors = loaded.stream().filter(d -> d instanceof PantographDevice
+        collectors = loadedByPosition.values().stream().filter(d -> d instanceof PantographDevice
                 || d instanceof RailContactShoeDevice).toList();
         fixed = registered.stream().filter(NativeDeviceCapture::canCacheModel).toList();
         sampled = registered.stream().filter(d -> !NativeDeviceCapture.canCacheModel(d)).toList();
@@ -107,7 +113,9 @@ final class WorldDeviceIndex {
     List<SimulatedDevice> fixed() { return fixed; }
     List<SimulatedDevice> sampled() { return sampled; }
     Map<SimulationProtocol.DeviceId,SimulatedDevice> owners() { return Collections.unmodifiableMap(owners); }
-    List<SimulatedDevice> loaded() { return loaded; }
+    List<SimulatedDevice> brushes() { return brushes; }
+    List<SimulatedDevice> fields() { return fields; }
+    Set<Long> chunks() { return Collections.unmodifiableSet(byChunk.keySet()); }
     List<SimulatedDevice> lights() { return lights; }
     List<SimulatedDevice> railDevices() { return railDevices; }
     List<SimulatedDevice> collectors() { return collectors; }

@@ -96,7 +96,13 @@ public abstract class NativeSableTransfersMixin implements NativeSableTransfers 
         for(var old:retired)((CeeDeviceIdentity)old).electromagnetism$retireTransferredDevice();
         var infrastructure=InfrastructureSavedData.load(level);
         for(var source:sources)if(!destinations.contains(source.pos))infrastructure.removeNodes(source.pos);
-        for(var successor:prepared){successor.update();devicesToInitialize.add(successor);}
+        for (var successor : prepared) {
+            successor.update();
+            devicesToInitialize.add(successor);
+            var state = level.getBlockState(successor.pos);
+            if (state.getBlock() instanceof com.george_vi.electroenergetics.foundation.device.ElectricalDeviceBlock<?> block)
+                block.ensureNodesExist(level, successor.pos, state);
+        }
         electromagnetism$problem="";self.setDirty();infrastructure.setDirty();
     }
 }

@@ -26,7 +26,7 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
     @Override public float electromagnetism$shaftSpeedRpm(){return isOverStressed()?0:getSpeed();}
     @Override public double electromagnetism$driveGain() {
         if (!electromagnetism$available || electromagnetism$volts == 0 || getSpeed() == 0 || capacity <= 0) return 1;
-        double backEmf = ModConfigs.server().nativeMotorTorqueConstant.getF() * getSpeed() * (Math.PI / 30);
+        double backEmf = ModConfigs.server().dcMotorTorqueConstant.getF() * getSpeed() * (Math.PI / 30);
         double idleGain = backEmf / electromagnetism$volts;
         // Full drive for plugging or regeneration. In the motoring quadrant,
         // apply back EMF plus the requested share of the available resistive drop.
@@ -46,7 +46,7 @@ public abstract class NativeMotorBoundaryMixin extends GeneratingKineticBlockEnt
         // An open spinning winding still has back EMF. It can only drive Create while
         // accepting electrical power and developing torque in the requested direction.
         if(electromagnetism$available && electromagnetism$watts > 1e-9 && electromagnetism$availableTorque > 0 && generatedSpeed!=null) {
-            double free=electromagnetism$volts/ModConfigs.server().nativeMotorTorqueConstant.getF()*60/(2*Math.PI);
+            double free=electromagnetism$volts/ModConfigs.server().dcMotorTorqueConstant.getF()*60/(2*Math.PI);
             // Leave up to 1/16 rpm below ideal no-load speed for motoring current.
             double driveLimit = Math.max(0, Math.abs(free) - Math.min(1.0 / 16, Math.abs(free) * 0.01));
             rpm=(float)Math.copySign(Math.min(Math.abs(generatedSpeed.getValue()),driveLimit),free);

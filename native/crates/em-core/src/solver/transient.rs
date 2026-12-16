@@ -23,7 +23,7 @@ mod cycle;
 mod port_window;
 mod regions;
 pub(crate) use port_window::PortCache;
-pub(crate) use regions::{RegionPlan, TrialPurpose};
+pub(crate) use regions::{RegionPlan, TrialFuture, TrialPurpose};
 mod harmonic;
 mod radau;
 pub mod ringing;
@@ -662,7 +662,21 @@ impl TransientCircuit {
         let layout = if can_reuse_layout {
             self.layout.clone()
         } else {
-            std::sync::Arc::new(crate::topology::Layout::compile(&branches)?)
+            let mut next = crate::topology::Layout::compile(&branches)?;
+            // Opening a contact changes connectivity, so rebuild the layout.
+            // Keep the bounded response cache across repeated switching of
+            // the same devices. Each lookup still checks the complete matrix
+            // key including contact state, terminal order and row mappings.
+            if protection
+                && branches.len() == self.branches.len()
+                && branches
+                    .iter()
+                    .zip(self.branches.iter())
+                    .all(|(a, b)| a.id == b.id && a.ports().eq(b.ports()))
+            {
+                next.port_cache = self.layout.port_cache.clone();
+            }
+            std::sync::Arc::new(next)
         };
         let mut opening_loss_joules = 0.0;
         let mut storage = InitialConditions::new();
@@ -2595,6 +2609,15 @@ impl TransientCircuit {
         h: f64,
     ) -> Result<Phases, super::SolveError> {
         let mut source_phases = accepted.source_phases.clone();
+        self.advance_phases(&mut source_phases, h).await?;
+        Ok(source_phases)
+    }
+
+    async fn advance_phases(
+        &self,
+        source_phases: &mut Phases,
+        h: f64,
+    ) -> Result<(), super::SolveError> {
         for &index in &self.layout.clock_branches {
             super::cooperative::checkpoint().await;
             let branch = &self.branches[index];
@@ -2610,7 +2633,7 @@ impl TransientCircuit {
                     .rem_euclid(std::f64::consts::TAU);
             }
         }
-        Ok(source_phases)
+        Ok(())
     }
 
     fn cached_winding_rows(&self) -> Option<std::sync::Arc<Vec<super::newton::InitialVoltageRow>>> {

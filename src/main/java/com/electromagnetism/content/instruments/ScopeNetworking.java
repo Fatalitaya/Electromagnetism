@@ -17,13 +17,17 @@ import java.util.*;
  */
 public final class ScopeNetworking {
     private ScopeNetworking() {}
+    private static double distanceSquared(net.minecraft.world.entity.player.Player player, BlockPos pos) {
+        return dev.ryanhcode.sable.companion.SableCompanion.INSTANCE
+                .distanceSquaredWithSubLevels(player.level(), player.position(), pos.getCenter());
+    }
     private record Subscription(BlockPos pos,net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension,long expires,UUID lease) {}
     private static final Map<UUID,Subscription> SUBSCRIPTIONS=new HashMap<>();
     public static boolean subscribed(ServerPlayer player,BlockPos pos,long tick) {
         var sub=SUBSCRIPTIONS.get(player.getUUID());
         if(sub!=null && (sub.expires()<tick || !sub.dimension().equals(player.level().dimension())
-                || player.distanceToSqr(sub.pos().getCenter())>64)) { SUBSCRIPTIONS.remove(player.getUUID()); return false; }
-        return sub!=null && sub.pos().equals(pos) && sub.dimension().equals(player.level().dimension()) && player.distanceToSqr(pos.getCenter())<=64;
+                || distanceSquared(player,sub.pos())>64)) { SUBSCRIPTIONS.remove(player.getUUID()); return false; }
+        return sub!=null && sub.pos().equals(pos) && sub.dimension().equals(player.level().dimension()) && distanceSquared(player,pos)<=64;
     }
     static UUID lease(ServerPlayer player) { return SUBSCRIPTIONS.get(player.getUUID()).lease(); }
     /** The queue retains its head when subscribers join or leave between deliveries. */
@@ -81,7 +85,7 @@ public final class ScopeNetworking {
         var registrar=event.registrar(net.neoforged.fml.ModList.get().getModContainerById("electromagnetism").orElseThrow().getModInfo().getVersion().toString());
         registrar.playToServer(GeneratorControl.TYPE,GeneratorControl.CODEC,(packet,context)->context.enqueueWork(()-> {
             var player=context.player(); var level=player.level();
-            if(packet.action()<0 || packet.action()>9 || !level.isLoaded(packet.pos()) || player.distanceToSqr(packet.pos().getCenter())>64 || player.isSpectator()) return;
+            if(packet.action()<0 || packet.action()>9 || !level.isLoaded(packet.pos()) || distanceSquared(player,packet.pos())>64 || player.isSpectator()) return;
             if(level.getBlockEntity(packet.pos()) instanceof SignalGeneratorBlockEntity be) be.adjust(packet.action());
         }));
         /* Oscilloscope subscriptions and delivery disabled.
@@ -93,7 +97,7 @@ public final class ScopeNetworking {
                 if (sub!=null && sub.pos().equals(request.pos()) && sub.dimension().equals(level.dimension())) forget(player.getUUID());
                 return;
             }
-            if(!level.isLoaded(request.pos())||player.distanceToSqr(request.pos().getCenter())>64
+            if(!level.isLoaded(request.pos())||distanceSquared(player,request.pos())>64
                     ||!(level.getBlockEntity(request.pos()) instanceof InstrumentBlockEntity)) return;
             long now=level.getGameTime();
             var lease=subscribed(player,request.pos(),now) ? lease(player) : UUID.randomUUID();

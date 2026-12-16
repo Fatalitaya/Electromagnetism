@@ -47,11 +47,11 @@ public class AcMotorBlockEntity extends GeneratingKineticBlockEntity implements 
     }
 
     /** All sources on a Create network see its aggregate stress and capacity in SU. */
-    public double rotorResistance(double ohms, double selfHenries, double mutualHenries, double farads) {
+    public double rotorResistance(double polePairs, double ohms, double selfHenries, double mutualHenries, double farads) {
         if (supplyPhasors == null || getSpeed() == 0 || capacity <= 0 || stressCapacity <= 0) return ohms;
         double load = Math.clamp((double) stress / capacity, 0, 1);
         return NativeLinearBridge.inductionRotorResistance(supplyPhasors, supplyHertz,
-                electromagnetism$shaftSpeedRpm() * Math.PI / 30, ohms, selfHenries, mutualHenries, farads, load);
+                electromagnetism$shaftSpeedRpm() * Math.PI / 30, polePairs, ohms, selfHenries, mutualHenries, farads, load);
     }
 
     public void acceptElectricalDrive(double rpm, double torqueNewtonMetres) {

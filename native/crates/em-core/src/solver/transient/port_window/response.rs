@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct Projection {
     storage: Vec<Vec<f64>>,
     feedback: Vec<Vec<f64>>,
-    signals: Vec<Vec<f64>>,
+    signals: Vec<Vec<(usize, f64)>>,
 }
 
 impl Response {
@@ -14,9 +14,17 @@ impl Response {
     // drives. Only nonlinear terminal differences are needed during Newton.
     fn project(&self, multiplier: f64, x: &[f64], rhs: &mut [f64]) {
         let n = x.len() / 2;
+        let at = |j: usize| {
+            if self.expansion.is_empty() {
+                x[j]
+            } else {
+                let (i, s) = self.expansion[j];
+                x[i] * s
+            }
+        };
         for (v, d) in rhs
             .iter_mut()
-            .zip(self.drives.iter().filter(|d| !d.history.is_empty()))
+            .zip(self.storage_rows.iter().map(|&i| &self.drives[i]))
         {
             let (a, b) = if d.stage == 0 {
                 (0.75, 0.25)
@@ -26,50 +34,102 @@ impl Response {
             *v = multiplier
                 * d.history
                     .iter()
-                    .map(|&(j, q)| q * (a * x[j] + b * x[j + n]))
+                    .map(|&(j, q)| q * (a * at(j) + b * at(j + n)))
                     .sum::<f64>();
         }
     }
     pub(super) fn correct(&self, x: &mut [f64]) -> Result<()> {
         if let Some(system) = &self.correction {
             let mut rhs = [0.; 64];
-            let size = self.drives.iter().filter(|d| !d.history.is_empty()).count();
+            let size = self.storage_rows.len();
             self.project(self.scale - 1., x, &mut rhs[..size]);
             let w = system.solve(&rhs[..size])?;
-            for (d, &weight) in self.drives.iter().filter(|d| !d.history.is_empty()).zip(&w) {
+            for (d, &weight) in self.storage_rows.iter().map(|&i| &self.drives[i]).zip(&w) {
                 if weight != 0. {
-                    for &(j, v) in &d.column {
-                        x[j] -= weight * v;
-                    }
+                    d.column.add(x, -weight);
                 }
             }
         }
         Ok(())
     }
-    pub(super) fn retime(&self, n: usize, scale: f64) -> Result<Arc<Self>> {
+    pub(super) fn recover_feedback(&self, q: &[f64], delta: &mut [f64]) -> Result<()> {
+        if self.feedback_weights.is_empty() {
+            return self.correct(delta);
+        }
+        let mut weights = [0.; 64];
+        for (column, &drive) in self
+            .feedback_weights
+            .chunks_exact(self.storage_rows.len())
+            .zip(q)
+        {
+            for (w, &a) in weights.iter_mut().zip(column) {
+                *w += a * drive;
+            }
+        }
+        // The combination can cancel even when each individual panel
+        // column passed. Apply the same componentwise residual gate as LU.
+        let mut rhs = [0.; 64];
+        let size = self.storage_rows.len();
+        self.project(self.scale - 1., delta, &mut rhs[..size]);
+        let system = self.correction.as_ref().unwrap();
+        if !system.accepts(&rhs[..size], &weights[..size]) {
+            return self.correct(delta);
+        }
+        for (&row, weight) in self.storage_rows.iter().zip(weights) {
+            if weight != 0. {
+                self.drives[row].column.add(delta, -weight);
+            }
+        }
+        Ok(())
+    }
+
+    fn heat_response(c: &TransientCircuit, seconds: f64, gauss: bool) -> Vec<[f64; 2]> {
+        let weights = if gauss { [0.5, 0.5] } else { [0.75, 0.25] };
+        c.branches
+            .iter()
+            .map(|b| match b.element.thermal_node() {
+                Some((body, _)) => weights.map(|w| body.response_kelvin_per_watt(seconds * w)),
+                None => [0.; 2],
+            })
+            .collect()
+    }
+
+    pub(super) fn retime(
+        &self,
+        c: &TransientCircuit,
+        seconds: f64,
+        scale: f64,
+        timing: Option<&mut PortTiming>,
+    ) -> Result<Arc<Self>> {
+        let n = c.layout.size;
         if let Some((_, plan)) = self
             .refinements
             .lock()
             .unwrap()
             .iter()
-            .find(|(k, _)| *k == scale)
+            .find(|(k, _)| *k == [scale, seconds])
         {
+            if let Some(t) = timing {
+                t.retime_hits += 1;
+            }
             return Ok(plan.clone());
         }
-        let storage: Vec<_> = self
-            .drives
-            .iter()
-            .filter(|d| !d.history.is_empty())
-            .collect();
-        let size = storage.len();
+        if let Some(t) = timing {
+            t.retime_misses += 1;
+        }
+        let size = self.storage_rows.len();
         if size > 64 || self.correction.is_some() {
             return decline("Unsupported storage update");
         }
         let mut next = Self {
+            expansion: self.expansion.clone(),
             offsets: self.offsets.clone(),
             drives: self.drives.clone(),
             feedback: self.feedback.clone(),
             columns: self.columns.clone(),
+            storage_rows: self.storage_rows.clone(),
+            heat: Self::heat_response(c, seconds, false),
+            feedback_weights: Vec::new(),
             scale,
             correction: None,
             projection: Default::default(),
@@ -81,18 +141,19 @@ impl Response {
         let mut system = crate::solver::linear::PortSystem::new(size);
         let basis = self.projection.get_or_init(|| {
             let mut x = vec![0.; 2 * n];
-            let mut signals = vec![vec![0.; size]; 3 * self.feedback.len()];
-            let mut project_column = |column: &[(usize, f64)], slot: Option<usize>| {
+            let mut signals = vec![Vec::new(); 3 * self.feedback.len()];
+            let mut project_column = |column: &Column, slot: Option<usize>| {
                 x.fill(0.);
-                for &(r, v) in column {
-                    x[r] = v;
-                }
+                column.add(&mut x, 1.);
                 if let Some(j) = slot {
                     for (row, s) in signals
                         .iter_mut()
                         .zip(self.feedback.iter().flat_map(|p| &p.inputs))
                     {
-                        row[j] = s.read(&x);
+                        let weight = expanded_signal(s, &x, &self.expansion);
+                        if weight != 0. {
+                            row.push((j, weight));
+                        }
                     }
                 }
                 let mut rhs = vec![0.; size];
@@ -100,8 +161,10 @@ impl Response {
                 rhs
             };
             Projection {
-                storage: storage
+                storage: self
+                    .storage_rows
                     .iter()
+                    .map(|&i| &self.drives[i])
                     .enumerate()
                     .map(|(j, d)| project_column(&d.column, Some(j)))
                     .collect(),
@@ -113,13 +176,17 @@ impl Response {
                 signals,
             }
         });
-        system.refactor(&mut vec![0.; size], |matrix, _| {
+        system.factor_projection(|matrix| {
             for (j, col) in basis.storage.iter().enumerate() {
                 for (i, &value) in col.iter().enumerate() {
                     matrix[i * size + j] = (scale - 1.) * value + f64::from(i == j);
                 }
             }
         })?;
+        if scale <= 256. {
+            next.feedback_weights
+                .reserve_exact(size * basis.feedback.len());
+        }
         let mut loads = vec![[0.; 8]; size];
         let mut weights = vec![[0.; 8]; size];
         for (batch, columns) in basis.feedback.chunks(8).enumerate() {
@@ -129,24 +196,31 @@ impl Response {
                 }
             }
             system.solve_panel(&loads, &mut weights)?;
+            // Reuse the residual-checked response of every nonlinear port.
+            // On very stiff steps project the combined load instead, to
+            // avoid amplifying cancellation between individual columns.
+            if scale <= 256. {
+                for lane in 0..columns.len() {
+                    next.feedback_weights
+                        .extend(weights.iter().map(|w| w[lane]));
+                }
+            }
             for (row, s) in basis
                 .signals
                 .iter()
                 .zip(next.feedback.iter_mut().flat_map(|p| &mut p.inputs))
             {
-                if s.nodes == [None, None] {
+                if row.is_empty() {
                     continue;
                 }
                 let mut change = [0.; 8];
-                for (&a, w) in row.iter().zip(&weights) {
-                    if a == 0. {
-                        continue;
-                    }
+                for &(j, a) in row {
+                    let w = &weights[j];
                     for lane in 0..8 {
                         change[lane] += a * w[lane];
                     }
                 }
-                for (v, correction) in s.sensitivity[batch * 8..].iter_mut().zip(change) {
+                for (v, correction) in s.sensitivity.to_mut()[batch * 8..].iter_mut().zip(change) {
                     *v -= correction;
                 }
             }
@@ -157,25 +231,57 @@ impl Response {
         next.correction = Some(system);
         let plan = Arc::new(next);
         let mut cache = self.refinements.lock().unwrap();
+        // Workers can finish the same panel concurrently. Keep one copy,
+        // and let recurring bisections displace one-off event tails.
+        let key = [scale, seconds];
+        if let Some((_, shared)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(shared.clone());
+        }
+        // Startup also revisits fixed strides of three and seven grid units.
+        // Prefer them to arbitrary event tails without evicting bisections.
+        let priority = |factor: f64| {
+            let dyadic = |x: f64| x.fract() == 0. && (x as u64).is_power_of_two();
+            if dyadic(factor) {
+                2
+            } else if dyadic(3. * factor) || dyadic(7. * factor) {
+                1
+            } else {
+                0
+            }
+        };
         if cache.len() < 36 {
-            cache.push((scale, plan.clone()));
+            cache.push((key, plan.clone()));
+        } else if priority(scale) > 0
+            && let Some(slot) = cache.iter_mut().min_by_key(|(k, _)| priority(k[0]))
+            && priority(slot.0[0]) < priority(scale)
+        {
+            *slot = (key, plan.clone());
         }
         Ok(plan)
     }
 
-    pub(super) async fn compile(c: &TransientCircuit, half: f64) -> Result<Arc<Self>> {
-        Self::collocation(c, half, None).await
+    pub(super) async fn compile(
+        c: &TransientCircuit,
+        half: f64,
+        basis: PortBasis,
+    ) -> Result<Arc<Self>> {
+        Self::collocation(c, half, None, basis).await
     }
 
     pub(super) async fn collocation(
         c: &TransientCircuit,
         half: f64,
         node: Option<f64>,
+        basis: PortBasis,
     ) -> Result<Arc<Self>> {
-        let mut key = Key::matrix(&c.branches, &c.layout);
+        let mut key =
+            Key::port_response(&c.branches, &c.layout, basis == PortBasis::OpenInsulation);
         key.bias(half);
         if let Some(node) = node {
             key.bias(node);
+        } else if basis == PortBasis::Conducting {
+            // The slope is already part of each rectifier key.
+            key.bias(0.);
         }
         let cache = &c.layout.port_cache.0;
         if let Some((_, plan)) = cache.lock().unwrap().iter().find(|(k, _)| *k == key) {
@@ -206,20 +312,32 @@ impl Response {
                 let mut inputs = [[map[0], map[1]], [map[2], None], [None, None]];
                 let mut shunt = 0.;
                 let width = match b.element {
+                    Element::Insulation(_) if basis == PortBasis::OpenInsulation => 0,
                     Element::Rectifier(_) | Element::Diode { .. } | Element::Insulation(_) => {
                         shunt = -stamp.residual_jacobian[2 * map.len()];
                         // Scale the open network before condensation. The exact
                         // same current is subtracted in the port equation, so this
                         // admittance contributes neither leakage nor heating.
-                        if matches!(b.element, Element::Rectifier(_)) {
-                            shunt = 0.01;
+                        if let Element::Rectifier(ref model) = b.element {
+                            shunt = if basis == PortBasis::Conducting {
+                                model.slope_ohms.recip()
+                            } else if node.is_some() {
+                                crate::model::rectifier::Rectifier::OFF_SIEMENS
+                            } else {
+                                0.01
+                            };
                             stamp.residual_jacobian[2 * map.len()] = -shunt;
                             stamp.residual_jacobian[2 * map.len() + 1] = shunt;
                         }
                         1
                     }
-                    Element::ThermalResistor(m) if m.coefficient_per_kelvin != 0. => 1,
+                    Element::ThermalResistor(m) if m.coefficient_per_kelvin != 0. => {
+                        // Copper and field feedback depend on current only.
+                        inputs[0] = [None, None];
+                        1
+                    }
                     Element::FieldAcShaft { .. } => {
+                        inputs[0] = [None, None];
                         stamp.residual_jacobian[18] = 0.;
                         inputs[1] = [map[4], None];
                         1
@@ -251,6 +369,15 @@ impl Response {
                         inputs[1] = [map[4], None];
                         inputs[2] = [map[detector], None];
                         3
+                    }
+                    Element::IdealTransformer { .. }
+                        if crate::solver::coefficients::motor_drive(b, &c.branches) =>
+                    {
+                        // Keep both conjugate equations in the passive matrix.
+                        // Newton supplies (gain - 1) * Vin and -(gain - 1) * Iout.
+                        stamp = Element::IdealTransformer { gain: 1. }.evaluate(&[0.; 7], 0.)?;
+                        inputs[1] = [map[4], None];
+                        2
                     }
                     Element::Mixer { .. } | Element::ControlledGain { .. } => {
                         // Stamp independent output voltage and supply current.
@@ -307,10 +434,15 @@ impl Response {
                         }
                         history_rows[side] = Some(r);
                         let weights = if let Some(d) = node {
-                            let diagonal = 0.25 / d.powi(2);
+                            let a = if matches!(b.element, Element::Diode { .. }) {
+                                junction_weight(d)
+                            } else {
+                                0.
+                            };
+                            let diagonal = (0.25 + a) / (d * d + a);
                             [
-                                [diagonal, d.recip() - diagonal],
-                                [-d.recip() - diagonal, diagonal],
+                                [diagonal, (d + 2. * a) / (d * d + a) - diagonal],
+                                [(-d + 2. * a) / (d * d + a) - diagonal, diagonal],
                             ][stage]
                         } else {
                             [[1.5, 0.5], [-4.5, 2.5]][stage]
@@ -338,7 +470,7 @@ impl Response {
                             branch: i,
                             row: offset + history_rows[k].unwrap(),
                             history: h,
-                            column: Vec::new(),
+                            column: Column::Sparse(Vec::new()),
                         });
                     }
                 }
@@ -347,8 +479,7 @@ impl Response {
         if ports.len() > MAX {
             return decline("Port count outside reduced solve");
         }
-        let symbolic = matrix.analyze()?;
-        let factor = PreparedMatrix::new(matrix, &symbolic).await?;
+
         let loads: Vec<_> = drives.iter().map(|d| d.row).chain(ports).collect();
         // A controlled storage equation may be both a drive and a port.
         // Its bias must be removed exactly once.
@@ -358,48 +489,91 @@ impl Response {
                 .map(|&row| std::mem::take(&mut static_rows[row]))
                 .collect(),
         );
-        let mut responses = factor.unit_columns(&loads, &symbolic).await?.into_iter();
-        let sparse = |x: Vec<f64>| {
-            x.into_iter()
-                .enumerate()
-                .filter(|(_, v)| *v != 0.)
-                .collect::<Vec<_>>()
-        };
-        for d in &mut drives {
-            d.column = sparse(responses.next().unwrap());
+        // History and feedback can drive the same row. Solve each distinct
+        // unit load once and keep the original ordering for reconstruction.
+        let mut unique = Vec::with_capacity(loads.len());
+        let mut slots = vec![(0, 0); n * stages];
+        for &row in &loads {
+            let (index, count) = &mut slots[row];
+            if *count == 0 {
+                *index = unique.len();
+                unique.push(row);
+            }
+            *count += 1;
         }
-        let mut columns = Vec::new();
+        let (mut solutions, expansion) = if n >= 120 && node.is_none() {
+            constrained_columns(&matrix, 2 * n, &unique).await?
+        } else {
+            let symbolic = matrix.analyze()?;
+            let factor = PreparedMatrix::new(matrix, &symbolic).await?;
+            (factor.unit_columns(&unique, &symbolic).await?, Vec::new())
+        };
+        let mut responses = loads.iter().map(|&row| {
+            let (index, count) = &mut slots[row];
+            *count -= 1;
+            if *count == 0 {
+                std::mem::take(&mut solutions[*index])
+            } else {
+                solutions[*index].clone()
+            }
+        });
+        for d in &mut drives {
+            d.column = Column::new(responses.next().unwrap());
+        }
+        // Unconnected input slots have identically zero response for every
+        // step size. Keep them indexable without allocating a row per plan.
+        static ZERO: [f64; MAX] = [0.; MAX];
+        let width = loads.len() - drives.len();
+        let mut columns = Vec::with_capacity(width);
+        for s in feedback.iter_mut().flat_map(|p| &mut p.inputs) {
+            s.sensitivity = if s.nodes == [None, None] {
+                std::borrow::Cow::Borrowed(&ZERO[..width])
+            } else {
+                std::borrow::Cow::Owned(Vec::with_capacity(width))
+            };
+        }
         for x in responses {
-            for p in &mut feedback {
-                for s in &mut p.inputs {
-                    s.sensitivity.push(s.read(&x));
+            for s in feedback.iter_mut().flat_map(|p| &mut p.inputs) {
+                if s.nodes != [None, None] {
+                    let value = expanded_signal(s, &x, &expansion);
+                    s.sensitivity.to_mut().push(value);
                 }
             }
-            columns.push(sparse(x));
+            columns.push(Column::new(x));
         }
         for s in feedback.iter_mut().flat_map(|p| &mut p.inputs) {
             s.index_columns();
         }
         // Include storage retiming panels and the bounded set of refinements
         // in the reservation even before the first subdivision.
-        let storage = drives
+        let storage_rows: Vec<_> = drives
             .iter()
-            .filter(|d| !d.history.is_empty())
-            .count()
-            .min(64);
-        let width = columns.len();
-        let heap_bytes = loads.len() * (128 + 2 * n * 32)
+            .enumerate()
+            .filter_map(|(i, d)| (!d.history.is_empty()).then_some(i))
+            .collect();
+        let storage = storage_rows.len().min(64);
+        debug_assert_eq!(width, columns.len());
+        let heap_bytes = expansion.capacity() * size_of::<(usize, f64)>()
+            + storage_rows.capacity() * size_of::<usize>()
+            + loads.len() * (128 + 2 * n * 8)
             + 37 * (feedback.len() * (size_of::<Feedback>() + 48 * width)
                 + storage * (32 + 16 * storage)
+                + width * (48 + 16 * storage)
+                + 16 * c.branches.len()
                 + 512)
-            + (storage + width + 3 * feedback.len()) * (32 + 8 * storage);
+            + (storage + width) * (32 + 8 * storage)
+            + 3 * feedback.len() * (32 + 16 * storage.next_power_of_two().max(4));
         let plan = SHARED.publish_sized(
             key.clone(),
             Self {
+                expansion: Arc::new(expansion),
                 offsets,
                 drives: Arc::new(drives),
                 feedback,
                 columns: Arc::new(columns),
+                storage_rows: Arc::new(storage_rows),
+                heat: Self::heat_response(c, half, node.is_some()),
+                feedback_weights: Vec::new(),
                 scale: 1.,
                 correction: None,
                 projection: Default::default(),
@@ -421,4 +595,122 @@ impl Response {
         }
         entries.push((key, plan.clone()));
     }
+}
+
+fn expanded_signal(signal: &Signal, x: &[f64], expansion: &[(usize, f64)]) -> f64 {
+    if expansion.is_empty() {
+        return signal.read(x);
+    }
+    let at = |k: usize| {
+        signal.nodes[k].map_or(0., |r| {
+            let (i, s) = expansion[r];
+            if s == 0. { 0. } else { x[i] * s }
+        })
+    };
+    at(0) - at(1)
+}
+// Purely homogeneous rows can enforce x=0 or x=?y. Eliminate only
+// these identities. No small coefficient is dropped and no drive,
+// history or nonlinear port row is eligible, even at zero input.
+// Keep the original full coordinates for incremental bias and reporting.
+async fn constrained_columns(
+    matrix: &Matrix,
+    n: usize,
+    loads: &[usize],
+) -> Result<(Vec<Vec<f64>>, Vec<(usize, f64)>)> {
+    let mut keep = vec![true; n];
+    let mut forced = vec![false; n];
+    for &r in loads {
+        forced[r] = true;
+    }
+    let mut row_for: Vec<_> = (0..n).collect();
+    let mut col_for = row_for.clone();
+    // The extra representative n denotes a grounded coordinate.
+    let mut parent: Vec<_> = (0..=n).map(|i| (i, 1.)).collect();
+    fn root(parent: &mut [(usize, f64)], i: usize) -> (usize, f64) {
+        let (mut j, mut s) = parent[i];
+        while parent[j].0 != j {
+            s *= parent[j].1;
+            j = parent[j].0;
+        }
+        parent[i] = (j, s);
+        (j, s)
+    }
+    for i in 0..n {
+        if i % 256 == 0 {
+            checkpoint().await;
+        }
+        if forced[i] {
+            continue;
+        }
+        let (a, b, sign) = match matrix.coefficients(i) {
+            &[(a, _)] => (a, n, 1.),
+            &[(a, x), (b, y)] if x.abs() == y.abs() => (a, b, if x == y { -1. } else { 1. }),
+            _ => continue,
+        };
+        let (r, s) = root(&mut parent, a);
+        let (t, u) = root(&mut parent, b);
+        if r != t {
+            let current = col_for[i];
+            let (removed, retained) = if r == n || current == t && t != n {
+                (t, r)
+            } else {
+                (r, t)
+            };
+
+            parent[removed] = (retained, s * u * sign);
+            // Keep the surviving KCL equations paired with their node
+            // voltages when removing a series current. Compaction of rows
+            // and columns independently destroys the sparse pivot order.
+            let row = row_for[removed];
+            row_for[current] = row;
+            col_for[row] = current;
+            keep[i] = false;
+        }
+    }
+    let mut dim = 0;
+    let mut cols = vec![0; n + 1];
+    for i in 0..n {
+        if parent[i].0 == i {
+            cols[i] = dim;
+            dim += 1;
+        }
+    }
+    if dim == 0 {
+        return decline("No independent port variables");
+    }
+    cols[n] = dim;
+    let expand: Vec<_> = (0..n)
+        .map(|i| {
+            let (r, s) = root(&mut parent, i);
+            if r == n { (dim, 0.) } else { (cols[r], s) }
+        })
+        .collect();
+    let mut reduced = Matrix::new(dim)?;
+    let mut rows = vec![0; n];
+
+    for i in 0..n {
+        if i % 256 == 0 {
+            checkpoint().await;
+        }
+        if !keep[i] {
+            continue;
+        }
+        let next = cols[col_for[i]];
+        rows[i] = next;
+        for &(j, x) in matrix.coefficients(i) {
+            let (k, s) = expand[j];
+            if k < dim {
+                reduced.add_solver(next, k, s * x)?;
+            }
+        }
+    }
+    if crate::solver::experiment::options().diagnostics {
+        eprintln!("port constraints rows={n} retained={dim}");
+    }
+    let symbolic = reduced.analyze()?;
+    let factor = PreparedMatrix::new(reduced, &symbolic).await?;
+    let rhs: Vec<_> = loads.iter().map(|&i| rows[i]).collect();
+    let solutions = factor.unit_columns(&rhs, &symbolic).await?;
+    Ok((solutions, expand))
 }

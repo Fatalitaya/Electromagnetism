@@ -44,9 +44,10 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
             }
         } else         if(device instanceof com.george_vi.electroenergetics.content.bulb.BulbDevice bulb) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
-            double resistance=com.george_vi.electroenergetics.config.CEEConfigs.server().resistanceValues.bulbResistance.get();
+            double ratedWatts = ModConfigs.server().ceeBulbWatts.getF();
+            double resistance = 220.0 * 220.0 / ratedWatts;
             if (!bulb.destroyed) {
-                double coolingWattsPerKelvin = 285.0 * 285.0 / resistance / 300.0;
+                double coolingWattsPerKelvin = ratedWatts / 300.0;
                 // Calibrate the configured resistance for a 0.75 s thermal time constant.
                 double heatCapacityJoulesPerKelvin = coolingWattsPerKelvin * 0.75;
                 branches.add(new Branch(main, p0, p1, "thermal_fuse",
@@ -54,8 +55,10 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
             }
         } else         if(device instanceof com.george_vi.electroenergetics.content.resistive_heater.ResistiveHeaterDevice) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
-            double resistance=com.george_vi.electroenergetics.config.CEEConfigs.server().resistanceValues.resistiveHeaterResistance.get();
-            branches.add(new Branch(main,p0,p1,"thermal_fuse",thermal(resistance,200,10,1093.15)));
+            double ratedWatts = ModConfigs.server().ceeHeaterWatts.getF();
+            double resistance = 220.0 * 220.0 / ratedWatts;
+            double cooling = ratedWatts / 600.0;
+            branches.add(new Branch(main,p0,p1,"thermal_fuse",thermal(resistance, 20 * cooling, cooling, 1093.15)));
         } else         if(device instanceof com.george_vi.electroenergetics.content.potentiometer.PotentiometerDevice potentiometer) {
             if(!Double.isFinite(potentiometer.resistance) || potentiometer.resistance<=0 || !Float.isFinite(potentiometer.progress) || potentiometer.progress<0 || potentiometer.progress>1)
                 throw new IllegalArgumentException("Potentiometer requires positive resistance and wiper position in [0,1]");
@@ -78,10 +81,10 @@ final class NativeLoadAdapter implements NativeDeviceAdapter {
         } else         if(device instanceof HeatingCoilDevice heater) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1),Map.of()));
             if(!heater.nativeBurned()) {
-                var params=new HashMap<String,Double>();params.put("ambientOhms",(double)ModConfigs.server().heatingCoilResistance.getF());
-                params.put("coefficientPerKelvin",0.0);params.put("heatCapacityJoulesPerKelvin",(double)ModConfigs.server().heatingCoilHeatCapacityJoulesPerKelvin.getF());
+                var params=new HashMap<String,Double>();params.put("ambientOhms",(double)ModConfigs.server().coilResistanceOhms.getF());
+                params.put("coefficientPerKelvin",0.0);params.put("heatCapacityJoulesPerKelvin",(double)ModConfigs.server().coilHeatCapacityJoulesPerKelvin.getF());
                 double ratedRiseKelvin = HeatingCoilDevice.RATED_TEMPERATURE - HeatingCoilDevice.AMBIENT_TEMPERATURE;
-                params.put("conductanceWattsPerKelvin", ModConfigs.server().heatingCoilMaxPower.getF() / ratedRiseKelvin);
+                params.put("conductanceWattsPerKelvin", ModConfigs.server().coilRatedWatts.getF() / ratedRiseKelvin);
                 params.put("ambientKelvin", 273.15 + HeatingCoilDevice.AMBIENT_TEMPERATURE);
                 boolean damage = ModConfigs.server().componentDamage.get();
                 if (damage) params.put("tripKelvin", 273.15 + HeatingCoilDevice.OVERHEAT_TEMPERATURE);

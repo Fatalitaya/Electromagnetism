@@ -11,10 +11,11 @@ pub(super) struct RadauStep<'a> {
 
 #[derive(Default)]
 pub(super) struct PortWork {
+    integrated_seconds: f64,
     dissipation: f64,
     supplied: f64,
     absorbed: f64,
-    damping: f64,
+    pub(super) damping: f64,
 }
 
 impl PortWork {
@@ -27,10 +28,13 @@ impl PortWork {
         phases: &[f64],
         x: &[f64],
         crossing: bool,
+        heat: &[[f64; 2]],
+        stage: usize,
         dt: f64,
         physical_seconds: f64,
         radau: Option<RadauStep<'_>>,
     ) -> Result<()> {
+        self.integrated_seconds += dt;
         let read = |r: Option<usize>| r.map_or(0., |k| x[k]);
         for (i, b) in circuit.branches.iter().enumerate() {
             let map = &circuit.layout.mappings[i];
@@ -120,7 +124,8 @@ impl PortWork {
                     let (body, _) = b.element.thermal_node().unwrap();
                     let capacity = body.heat_capacity_joules_per_kelvin;
                     let power = watts.max(0.);
-                    let delta = body.temperature_change(rise[i], power, dt);
+                    let delta =
+                        heat[i][stage] * (power - body.conductance_watts_per_kelvin * rise[i]);
                     rise[i] += delta;
                     loss = (power - delta * capacity / dt).max(0.);
                     if !rise[i].is_finite()
@@ -157,6 +162,7 @@ impl PortWork {
                     || matches!(
                         b.element,
                         Element::Meter { .. }
+                            | Element::FieldAcShaft { .. }
                             | Element::AcShaft { .. }
                             | Element::SineVoltageSource { .. }
                             | Element::DcVoltageSource { .. }
@@ -178,8 +184,14 @@ impl PortWork {
                         if (3. * b - 2. * a - c).abs() > 0.1 * sampled {
                             return sampled;
                         }
-                        let (low, high) = game::dense_bounds(a, b, c);
-                        low.abs().max(high.abs())
+                        let quadratic = Collocation::Radau.curvature(a, b, c);
+                        let linear = c - a - quadratic;
+                        let vertex = -0.5 * linear / quadratic;
+                        if (0.0..1.0).contains(&vertex) {
+                            sampled.max((a + vertex * (linear + vertex * quadratic)).abs())
+                        } else {
+                            sampled
+                        }
                     };
                     m.peak_voltage = m.peak_voltage.max(peak(v0, readings[i].0, v));
                     m.peak_current = m.peak_current.max(peak(i0, readings[i].1, amps));
@@ -228,7 +240,11 @@ impl PortWork {
                     }
                 }
             }
-            m.integrate_sample(
+            if radau.is_none() {
+                m.peak_voltage = m.peak_voltage.max(readings[i].0.abs()).max(v.abs());
+                m.peak_current = m.peak_current.max(readings[i].1.abs()).max(amps.abs());
+            }
+            m.accumulate_sample::<false>(
                 [readings[i].0, readings[i].1],
                 [v, amps],
                 dt,
@@ -243,6 +259,7 @@ impl PortWork {
                 && matches!(
                     b.element,
                     Element::AcShaft { .. }
+                        | Element::FieldAcShaft { .. }
                         | Element::SineVoltageSource { .. }
                         | Element::DcVoltageSource { .. }
                 )
@@ -265,6 +282,7 @@ impl PortWork {
         old: &[f64],
         stages: &[f64],
         x: &[f64],
+        shifts: &[f64],
     ) {
         for &i in storage {
             let map = &circuit.layout.mappings[i];
@@ -276,7 +294,10 @@ impl PortWork {
                 | Element::Diode {
                     junction_farads: farads,
                     ..
-                } => 0.5 * farads * (delta(0) - delta(1)).powi(2),
+                } => {
+                    0.5 * farads
+                        * (delta(0) - delta(1) - shifts.get(i).copied().unwrap_or(0.)).powi(2)
+                }
                 Element::Inductor { henries } => 0.5 * henries * delta(2).powi(2),
                 Element::Bipolar(_) | Element::Mosfet(_) => {
                     let (a, b) = circuit.branches[i].element.control_capacitances().unwrap();
@@ -299,12 +320,37 @@ impl TransientCircuit {
         work: &PortWork,
     ) -> Result<AcceptedState> {
         let PortWork {
+            integrated_seconds,
             dissipation,
             supplied,
             absorbed,
             damping,
         } = *work;
         let start = self.accepted.time_seconds;
+        let duration = end - state.measurements.window_start;
+        let measured = (start - state.measurements.window_start) + integrated_seconds;
+        // The local integration clock resolves shorter intervals than a
+        // world timestamp. Express the mean and RMS weights on the rounded
+        // window when one clock ulp matters for a short protection prefix.
+        // Preserve the physical work, charge, peaks and event time.
+        let error = (duration - measured).abs();
+        let rescale = error > 1e-10 * duration
+            && error <= end.next_up() - end
+            && duration > 0.
+            && measured > 0.;
+        for moments in &mut state.measurements.branches {
+            if rescale {
+                let weight = duration / measured;
+                moments.voltage_seconds *= weight;
+                moments.current_seconds *= weight;
+                moments.voltage_squared_seconds *= weight;
+                moments.current_squared_seconds *= weight;
+                moments.torque_seconds *= weight;
+            }
+            // Sums cannot recover from overflow and peaks only grow.
+            // Validate the complete trial, including a bracketed prefix.
+            moments.validate_moments()?;
+        }
         for (i, b) in self.branches.iter().enumerate() {
             if let Some((_, k)) = b.element.thermal_node() {
                 x[self.layout.mappings[i][k].unwrap()] = rise[i];

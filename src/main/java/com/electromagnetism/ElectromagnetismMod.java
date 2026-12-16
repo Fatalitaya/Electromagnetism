@@ -30,6 +30,8 @@ public class ElectromagnetismMod {
 
     public ElectromagnetismMod(IEventBus modEventBus, ModContainer modContainer) {
         REGISTRATE = CreateRegistrate.create(ID);
+        if (FMLEnvironment.dist == Dist.CLIENT)
+            REGISTRATE.setTooltipModifierFactory(com.electromagnetism.client.ComponentRatingTooltip::create);
         REGISTRATE.registerEventListeners(modEventBus);
 
         modEventBus.addListener(com.electromagnetism.content.instruments.ScopeNetworking::register);
@@ -37,6 +39,13 @@ public class ElectromagnetismMod {
         // net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent event)->com.electromagnetism.content.instruments.AudioNetworking.clear());
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
                 com.electromagnetism.integration.cee.world.NativeDiagnosticsCommands::register);
+        modEventBus.addListener((net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent event) ->
+                event.enqueueWork(com.electromagnetism.integration.cee.moving.MovingInteraction::register));
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
+                com.electromagnetism.integration.cee.train.NativeTrains::join);
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
+                com.electromagnetism.integration.cee.train.NativeTrains::leave);
+        modEventBus.addListener(com.electromagnetism.integration.cee.moving.MovingControls::register);
         ModItems.register();
         ModBlocks.register();
         ModPartialModels.register();

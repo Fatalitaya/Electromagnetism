@@ -2,6 +2,18 @@
 //! circuit separately integrates the torque actually exerted during the tick.
 use std::f64::consts::TAU;
 
+/// Exact free rotor update with constant accepted mean torque and viscous friction.
+/// Order: shaft speed (rad/s), electromagnetic torque (N m), interval (s).
+pub fn free_rotor_speed(omega: f64, torque_nm: f64, seconds: f64) -> f64 {
+    const INERTIA_KG_M2: f64 = 1.0;
+    const DRAG_NM_S_PER_RAD: f64 = 0.01;
+    if !omega.is_finite() || !torque_nm.is_finite() || !seconds.is_finite() || seconds <= 0.0 {
+        return omega;
+    }
+    let response = -(-DRAG_NM_S_PER_RAD * seconds / INERTIA_KG_M2).exp_m1();
+    omega + (torque_nm - DRAG_NM_S_PER_RAD * omega) * (response / DRAG_NM_S_PER_RAD)
+}
+
 pub fn dc_capacity(volts: f64, omega: f64, k: f64, ohms: f64) -> f64 {
     let torque = k * (volts - k * omega) * volts.signum() / ohms;
     if volts != 0.0 && k > 0.0 && ohms > 0.0 && torque.is_finite() {
@@ -162,20 +174,23 @@ impl OperatingPoint {
     }
 }
 
+/// Mechanical omega in rad/s becomes electrical omega via pole_pairs. Multiply the
+/// resulting torque by the same factor to preserve shaft power.
 /// Terminal readings are ordered (RMS volts, phase radians) by supply axis.
 /// A single supply feeds a second stator axis through its permanent capacitor.
 pub fn induction_torque(
     supply: &[f64],
     hz: f64,
     omega: f64,
+    pole_pairs: f64,
     r: f64,
     rotor_ohms: f64,
     l: f64,
     m: f64,
     farads: f64,
 ) -> f64 {
-    OperatingPoint::new(supply, hz, omega, r, l, m, farads)
-        .map_or(0., |point| point.torque(rotor_ohms))
+    OperatingPoint::new(supply, hz, pole_pairs * omega, r, l, m, farads)
+        .map_or(0., |point| pole_pairs * point.torque(rotor_ohms))
 }
 
 /// Select a passive rotor resistance at fixed slip. Stator magnetizing current
@@ -184,6 +199,7 @@ pub fn rotor_resistance(
     supply: &[f64],
     hz: f64,
     omega: f64,
+    pole_pairs: f64,
     r: f64,
     l: f64,
     m: f64,
@@ -193,10 +209,10 @@ pub fn rotor_resistance(
     if !(0.0..1.0).contains(&load) || omega == 0.0 {
         return r;
     }
-    let Some(point) = OperatingPoint::new(supply, hz, omega, r, l, m, farads) else {
+    let Some(point) = OperatingPoint::new(supply, hz, pole_pairs * omega, r, l, m, farads) else {
         return r;
     };
-    let torque = |rotor| point.torque(rotor) * omega.signum();
+    let torque = |rotor| pole_pairs * point.torque(rotor) * omega.signum();
     let available = torque(r);
     if available <= 0.0 {
         return r;

@@ -64,6 +64,7 @@ mod bridge_comparison;
 #[path = "comparison/broadcast.rs"]
 mod broadcast;
 
+use electromagnetism_native::allocations;
 use em_core::{
     model::{element::Element, windings::Windings},
     session::circuit::CircuitSession,
@@ -963,57 +964,6 @@ fn alternator_benchmark(ticks: usize, primary_ohms: f64, scale: f64) {
     CircuitSession::from_snapshot(&session.snapshot()).expect("restore alternator endpoint");
 }
 
-mod allocations {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-
-    #[global_allocator]
-    static ALLOCATOR: Counting = Counting;
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    static BYTES: AtomicU64 = AtomicU64::new(0);
-    struct Counting;
-
-    fn record(size: usize) {
-        if ACTIVE.load(Relaxed) {
-            CALLS.fetch_add(1, Relaxed);
-            BYTES.fetch_add(size as u64, Relaxed);
-        }
-    }
-
-    // SAFETY: forward the unchanged pointer and layout to System. The counters
-    // allocate nothing and count requested bytes, not net live heap usage.
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            record(layout.size());
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            record(layout.size());
-            unsafe { System.alloc_zeroed(layout) }
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            record(size);
-            unsafe { System.realloc(ptr, layout, size) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-    }
-
-    pub fn start() {
-        ACTIVE.store(true, Relaxed);
-    }
-    pub fn report() {
-        ACTIVE.store(false, Relaxed);
-        eprintln!(
-            "allocation_calls={} requested_bytes={}",
-            CALLS.load(Relaxed),
-            BYTES.load(Relaxed)
-        );
-    }
-}
-
 fn main() {
     let diagnostics = std::env::var("EM_SOLVER_DIAGNOSTICS").as_deref() == Ok("1");
     let group = std::env::var("EM_SOLVER_EXPERIMENT").unwrap_or_else(|_| "A".into());
@@ -1530,7 +1480,8 @@ fn benchmark() {
         let ticks = args
             .next()
             .map_or(1000, |s| s.to_str().unwrap().parse().unwrap());
-        domains::run(count, ticks);
+        let workers = args.next().map(|s| s.to_str().unwrap().parse().unwrap());
+        domains::run(count, ticks, workers);
         return;
     }
     if matches!(

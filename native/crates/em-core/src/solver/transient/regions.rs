@@ -3,6 +3,19 @@
 use super::game::OperatingMode;
 use super::*;
 use crate::solver::SolveError;
+use std::{future::Future, pin::Pin};
+
+pub(crate) type TrialFuture = Pin<
+    Box<
+        dyn Future<
+                Output = (
+                    Result<Trial, SolveError>,
+                    GameStepPolicy,
+                    Vec<GameStepPolicy>,
+                ),
+            > + Send,
+    >,
+>;
 
 /// Structural qualifications live with the symbolic layout. The numeric
 /// source, history, observation bindings and boundary state are checked per trial.
@@ -377,7 +390,82 @@ impl TransientCircuit {
         }
     }
 
-    pub(crate) async fn execute_trial(
+    // Allocate the continuation only after selecting its path. Otherwise every
+    // idle domain reserves the largest suspended transient solver on every tick.
+    pub(crate) fn start_trial(
+        self,
+        end: f64,
+        accuracy: Option<Accuracy>,
+        purpose: TrialPurpose,
+        use_ports: bool,
+        world_tick: bool,
+        mut policy: GameStepPolicy,
+        mut unit_policies: Vec<GameStepPolicy>,
+    ) -> TrialFuture {
+        if purpose == TrialPurpose::Advance
+            && world_tick
+            && !use_ports
+            && !policy.backward_euler()
+            && let Some(a) = accuracy.filter(|a| a.gameplay())
+        {
+            if matches!(
+                self.solve_budget.mode,
+                OperatingMode::Idle | OperatingMode::Dc
+            ) {
+                return Box::pin(async move {
+                    let result = self.equilibrium_trial(end, a).await;
+                    (result, policy, unit_policies)
+                });
+            }
+            // A compiled single-rate AC circuit with no special observation
+            // model reaches harmonic_trial directly in refined_trial.
+            if self.solve_budget.mode == OperatingMode::Ac
+                && self.plans.get().is_some()
+                && !self.multirate_ready()
+                && !self.layout.game_observations.has_mixer
+                && !self.has_radio()
+                && !self.sampled_broadcast()
+                && !self.constant_electrical()
+                && self.accepted.sampler.channels.is_empty()
+            {
+                return Box::pin(async move {
+                    let result = self.ac_trial(end, a).await;
+                    (result, policy, unit_policies)
+                });
+            }
+        }
+        Box::pin(async move {
+            let result = self
+                .execute_trial(
+                    end,
+                    accuracy,
+                    purpose,
+                    use_ports,
+                    world_tick,
+                    &mut policy,
+                    &mut unit_policies,
+                )
+                .await;
+            (result, policy, unit_policies)
+        })
+    }
+
+    async fn equilibrium_trial(self, end: f64, accuracy: Accuracy) -> Result<Trial, SolveError> {
+        accuracy.validate()?;
+        crate::solver::progress::refinement(0);
+        self.constant_trial(end, true).await
+    }
+
+    async fn ac_trial(self, end: f64, accuracy: Accuracy) -> Result<Trial, SolveError> {
+        accuracy.validate()?;
+        crate::solver::progress::refinement(0);
+        if let Some(trial) = self.harmonic_trial(end, accuracy, true).await? {
+            return Ok(trial);
+        }
+        Box::pin(self.transient_after_harmonic(end, accuracy, true)).await
+    }
+
+    async fn execute_trial(
         self,
         end: f64,
         accuracy: Option<Accuracy>,
@@ -471,6 +559,16 @@ impl TransientCircuit {
         if let Some(trial) = self.harmonic_trial(end, accuracy, world_tick).await? {
             return Ok(trial);
         }
+        self.transient_after_harmonic(end, accuracy, world_tick)
+            .await
+    }
+
+    async fn transient_after_harmonic(
+        self,
+        end: f64,
+        accuracy: Accuracy,
+        world_tick: bool,
+    ) -> Result<Trial, SolveError> {
         let start = self.accepted.time_seconds;
         // Keep the tick's integration policy after protection rebuilds the circuit. At large
         // absolute times, account for clock resolution when enforcing the minimum step.

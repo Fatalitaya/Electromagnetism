@@ -64,7 +64,7 @@ public final class NativeFluidPump {
         if(target==null)return;
         var access=(CeeSimulationAccess)InfrastructureSavedData.load(level).ticker;
         var buffer=BranchRole.BUFFER.id(device);
-        double perMb=ModConfigs.server().nativePumpPressurePascals.getF()*1e-6/ModConfigs.server().nativePumpEfficiency.getF();
+        double perMb=ModConfigs.server().pumpJoulesPerMillibucket();
         busy=true;
         try {
             if(pending.isEmpty()) {

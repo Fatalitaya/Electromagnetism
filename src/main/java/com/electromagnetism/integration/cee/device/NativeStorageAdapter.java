@@ -1,5 +1,6 @@
 package com.electromagnetism.integration.cee.device;
 
+import com.electromagnetism.content.electronics.RatedPassiveDevice;
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
 import com.electromagnetism.integration.cee.NativeDcLink;
 
@@ -92,13 +93,22 @@ final class NativeStorageAdapter implements NativeDeviceAdapter {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal),Map.of()));
             branches.add(new Branch(main,p0,internal,"capacitor",Map.of("capacitanceFarads",capacitor.capacitance)));
             storageParasitics(context,device,p0,p1,internal,capacitor.maxVoltage.getAsDouble(),branches);
-        } else if (device instanceof com.electromagnetism.content.electronics.PowerChokeDevice) {
-            descriptors.add(new DeviceInput(id, "ports", List.of(p0, p1, internal), Map.of()));
-            branches.add(new Branch(main, p0, internal, "inductor", Map.of("inductanceHenries", CHOKE_HENRIES)));
-            // Calibrate the winding for a 100 K steady rise from 40 W of loss at 10 A.
-            double windingWatts = CHOKE_CONTINUOUS_AMPERES * CHOKE_CONTINUOUS_AMPERES * CHOKE_WINDING_OHMS;
-            storageParasitics(context, device, p0, p1, internal, CHOKE_INSULATION_VOLTS,
-                    thermal(CHOKE_WINDING_OHMS, 40, windingWatts / 100, 393.15), branches);
+        } else if (device instanceof RatedPassiveDevice passive) {
+            if (passive.rating instanceof Resistor resistor) {
+                descriptors.add(new DeviceInput(id, "ports", List.of(p0, p1), Map.of()));
+                branches.add(new Branch(main, p0, p1, "thermal_fuse", ratedLoss(resistor.ohms(),
+                        resistor.continuousWatts(), resistor.thermalSeconds(), 100)));
+            } else if (passive.rating instanceof Storage storage) {
+                descriptors.add(new DeviceInput(id, "ports", List.of(p0, p1, internal), Map.of()));
+                branches.add(switch (storage) {
+                    case Capacitor c -> new Branch(main, p0, internal, "capacitor", Map.of("capacitanceFarads", c.farads()));
+                    case Inductor l -> new Branch(main, p0, internal, "inductor", Map.of("inductanceHenries", l.henries()));
+                });
+                var loss = storage.loss();
+                storageParasitics(context, device, p0, p1, internal, storage.insulationVolts(),
+                        ratedLoss(loss.ohms(), loss.watts(), loss.thermalSeconds(), storage instanceof Capacitor ? 60 : 100),
+                        branches);
+            }
         } else         if(device instanceof com.george_vi.electroenergetics.content.electronic_components.inductor.InductorDevice inductor) {
             descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal),Map.of()));
             branches.add(new Branch(main,p0,internal,"inductor",Map.of("inductanceHenries",inductor.inductance)));
@@ -107,5 +117,11 @@ final class NativeStorageAdapter implements NativeDeviceAdapter {
         context.ports().put(new InWorldNode(0,device.pos),p0);context.ports().put(new InWorldNode(1,device.pos),p1);
         context.devicesByBranch().put(main,device);
         return true;
+    }
+
+    // At rated RMS loss the equilibrium temperature reaches the protection boundary.
+    private static Map<String, Double> ratedLoss(double ohms, double watts, double thermalSeconds, double riseKelvin) {
+        double wattsPerKelvin = watts / riseKelvin;
+        return thermal(ohms, wattsPerKelvin * thermalSeconds, wattsPerKelvin, 293.15 + riseKelvin);
     }
 }

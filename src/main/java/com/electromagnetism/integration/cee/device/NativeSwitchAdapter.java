@@ -1,6 +1,8 @@
 package com.electromagnetism.integration.cee.device;
 
 import com.electromagnetism.integration.cee.CeeDeviceIdentity;
+import com.electromagnetism.content.electrical.switching.ReversingSwitchDevice;
+import com.george_vi.electroenergetics.content.cut_off_switch.CutOffSwitchBlock;
 
 import com.electromagnetism.simulation.*;
 import com.electromagnetism.config.ModConfigs;
@@ -46,14 +48,24 @@ final class NativeSwitchAdapter implements NativeDeviceAdapter {
             branches.add(new Branch(main,coil,p1,"relay",Map.of("coilOhms",1000.0,"closedOhms",0.001,"openOhms",0.0,"pickupVolts",4.0,"dropoutVolts",3.0,"inverted",relay.inverted?1.0:0.0,"initialActive",relay.closed?1.0:0.0),List.of(terminals.get(2),terminals.get(3))));
             branches.add(new Branch(branchId(device,"relay/flux"),p0,coil,"inductor",Map.of("inductanceHenries",0.05)));
             devicesByBranch.put(main,device);return true;
-        } else         if(device instanceof com.electromagnetism.content.electrical.switching.ReversingSwitchDevice reversing) {
-            var p3=new PortId(id,3);
-            descriptors.add(new DeviceInput(id,"ports",List.of(p0,p1,internal,p3),Map.of()));
-            boolean reverse=infrastructure.level.getBlockState(device.pos).getValue(com.george_vi.electroenergetics.content.cut_off_switch.CutOffSwitchBlock.CLOSED);
-            double resistance=ModConfigs.server().reversingSwitchResistance.getF();
-            branches.add(new Branch(branchId(device,"pole/0"),p0,reverse?p3:internal,"resistor",Map.of("resistanceOhms",resistance)));
-            branches.add(new Branch(branchId(device,"pole/1"),p1,reverse?internal:p3,"resistor",Map.of("resistanceOhms",resistance)));
-            ports.put(new InWorldNode(2,device.pos),internal);ports.put(new InWorldNode(3,device.pos),p3);
+        } else if (device instanceof ReversingSwitchDevice) {
+            var terminals = new ArrayList<PortId>();
+            for (int pin = 0; pin < ReversingSwitchDevice.TERMINALS; pin++) {
+                var port = new PortId(id, pin);
+                terminals.add(port);
+                ports.put(new InWorldNode(pin, device.pos), port);
+            }
+            descriptors.add(new DeviceInput(id, "ports", terminals, Map.of()));
+            boolean turned = infrastructure.level.getBlockState(device.pos).getValue(CutOffSwitchBlock.CLOSED);
+            double resistance = ModConfigs.server().reversingSwitchResistance.getF();
+            for (int pole = 0; pole < 2; pole++) {
+                int start = ReversingSwitchDevice.contactStart(turned, pole);
+                var contact = branchId(device, "pole/" + pole);
+                branches.add(new Branch(contact, terminals.get(start), terminals.get(start + 2),
+                        "resistor", Map.of("resistanceOhms", resistance)));
+                devicesByBranch.put(contact, device);
+            }
+            return true;
         } else         if(device instanceof com.george_vi.electroenergetics.content.transmission_distribution.sf6_breaker.SF6BreakerDevice breaker) {
             descriptors.add(new DeviceInput(id,"ports",breaker.base ? List.of(p0, internal) : List.of(p0),Map.of()));
             ports.put(new InWorldNode(0,device.pos),p0);

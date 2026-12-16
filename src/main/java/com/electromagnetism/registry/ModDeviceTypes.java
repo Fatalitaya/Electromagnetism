@@ -1,7 +1,8 @@
 package com.electromagnetism.registry;
 
 import com.electromagnetism.ElectromagnetismMod;
-import com.electromagnetism.content.electronics.PowerChokeDevice;
+import com.electromagnetism.content.electronics.ComponentRatings;
+import com.electromagnetism.content.electronics.RatedPassiveDevice;
 import com.electromagnetism.content.electronics.ThreePhaseRectifierDevice;
 import com.george_vi.electroenergetics.content.electronic_components.diode.DiodeDevice;
 
@@ -51,9 +52,10 @@ public class ModDeviceTypes {
     public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<ThreePhaseRectifierDevice>> THREE_PHASE_RECTIFIER =
             DEVICES.register("three_phase_rectifier", () -> new SimulatedDeviceType<>(ElectromagnetismMod.rl("three_phase_rectifier"),
                     (type, level, pos, data) -> new ThreePhaseRectifierDevice(level, pos, data, type)));
-    public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<PowerChokeDevice>> POWER_CHOKE =
-            DEVICES.register("power_choke", () -> new SimulatedDeviceType<>(ElectromagnetismMod.rl("power_choke"),
-                    (type, level, pos, data) -> new PowerChokeDevice(level, pos, data, type)));
+    static DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<RatedPassiveDevice>> passive(ComponentRatings.Passive rating) {
+        return DEVICES.register(rating.id(), () -> new SimulatedDeviceType<>(ElectromagnetismMod.rl(rating.id()),
+                (type, level, pos, data) -> new RatedPassiveDevice(level, pos, data, type, rating)));
+    }
 
     public static final DeferredHolder<SimulatedDeviceType<?>, SimulatedDeviceType<LightFixtureDevice>> LIGHT_FIXTURE =
             DEVICES.register("light_fixture", () -> new SimulatedDeviceType<>(

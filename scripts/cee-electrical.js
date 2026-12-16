@@ -245,8 +245,8 @@
             {name: 'transformer_down', z: 10, expected: '20 Hz AC; Np/Ns=2; secondary RMS approximately half primary, with winding/wire losses.'},
             {name: 'transformer_up', z: 18, expected: '20 Hz AC; Np/Ns=0.5; secondary RMS approximately twice primary, with winding/wire losses.'},
             {name: 'regulator', z: 26, expected: '12 V DC target; 11/12/14 V input should regulate near 12 V after settling; tap range 0.8..1.2.'},
-            {name: 'generator_single_phase', z: 34, expected: 'Single-phase sine AC, permanent stator, 32 rpm drive; frequency 32/60 Hz; voltage changes polarity and decays after stop.'},
-            {name: 'generator_three_phase', z: 42, expected: 'Three equal phase-neutral loads; frequency meter approximately 32/60 Hz. Synchroscope compares the same ABC bus on both sides: valid order and approximately zero degrees. This is a same-bus reference check, not independent-generator synchronization.'},
+            {name: 'generator_single_phase', z: 34, expected: 'Single-phase sine AC, permanent stator, 32 rpm drive; frequency 6.4 Hz at 12 pole pairs; voltage changes polarity and decays after stop.'},
+            {name: 'generator_three_phase', z: 42, expected: 'Three equal phase-neutral loads; frequency meter approximately 6.4 Hz at 12 pole pairs. Synchroscope compares the same ABC bus on both sides: valid order and approximately zero degrees. This is a same-bus reference check, not independent-generator synchronization.'},
             {name: 'motor', z: 50, expected: '12 V DC through 120 ohm ballast; finite winding current and shaft response; current decays after stop.'},
             {name: 'bridge_rectifier', z: 58, expected: '20 Hz, 12 V peak AC; full-wave pulsating positive load voltage, with two diode drops; no smoothing capacitor.'}
         ];

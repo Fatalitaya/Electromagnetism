@@ -24,6 +24,3 @@ run
 logs/
 **.log
 docs/*
-!docs/server-performance.md
-!docs/device-models.md
-!docs/periodic-reuse.md

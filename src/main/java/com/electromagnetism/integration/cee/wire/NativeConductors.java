@@ -137,7 +137,7 @@ public final class NativeConductors {
         }
         return new Capture(Map.copyOf(taps),Set.copyOf(catenary));
     }
-    private static UUID strandId(UUID wire,int conductor) {
+    public static UUID strandId(UUID wire,int conductor) {
         return UUID.nameUUIDFromBytes((wire+"/conductor/"+conductor).getBytes(StandardCharsets.UTF_8));
     }
 
@@ -174,7 +174,7 @@ public final class NativeConductors {
         var id=new DeviceId(holder.electromagnetism$endpointId(),0);if(!identities.add(id))throw new IllegalArgumentException("Duplicate catenary endpoint identity");
         var port=new PortId(id,0);ports.put(node,port);devices.add(new DeviceInput(id,"ports",List.of(port),Map.of()));return port;
     }
-    private static Map<String,Double> thermal(double ohms,double length){return Map.of("ambientOhms",ohms,"coefficientPerKelvin",0.0,
+    public static Map<String,Double> thermal(double ohms,double length){return Map.of("ambientOhms",ohms,"coefficientPerKelvin",0.0,
             "heatCapacityJoulesPerKelvin",ModConfigs.server().nativeWireHeatCapacityJoulesPerKelvinMetre.getF()*length,
             "conductanceWattsPerKelvin",ModConfigs.server().nativeWireCoolingWattsPerKelvinMetre.getF()*length,
             "ambientKelvin",293.15,"tripKelvin",(double)ModConfigs.server().nativeWireTripKelvin.getF());}

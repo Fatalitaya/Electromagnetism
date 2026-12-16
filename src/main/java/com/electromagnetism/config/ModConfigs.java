@@ -32,17 +32,39 @@ public class ModConfigs {
     }
 
     public static class CServer extends ConfigBase {
-        public final ConfigFloat nativePumpPressurePascals=f(100000,1,1e8f,"nativePumpPressurePascals","Fixed hydraulic pressure boundary in Pa; 1000 mB equals one litre.");
+        public final ConfigFloat pumpDifferentialPressurePascals=f(50000,1,1e8f,"pumpDifferentialPressurePascals","Fixed hydraulic pressure boundary in Pa; 1000 mB equals one litre.");
         public final ConfigFloat nativePumpEfficiency=f(0.8f,0.01f,1,"nativePumpEfficiency","Electrical-to-hydraulic efficiency at the pump boundary.");
         public final ConfigInt nativePumpMillibucketsPerTick=i(100,1,1000,"nativePumpMillibucketsPerTick","Maximum direct adjacent-handler fluid transfer per game tick.");
+        public double pumpInputWatts() {
+            return nativePumpMillibucketsPerTick.get() * 20.0 * pumpJoulesPerMillibucket();
+        }
+
+        public double pumpJoulesPerMillibucket() {
+            return pumpDifferentialPressurePascals.getF() * 1e-6 / nativePumpEfficiency.getF();
+        }
+
         public final ConfigFloat nativeBodyOhms=f(1000,100,1000000,"nativeBodyOhms","Lumped body-to-earth resistance in ohms for gameplay contact exposure.");
         public final ConfigFloat nativeShockJoulesPerDamage=f(10,0.001f,1000000,"nativeShockJoulesPerDamage","Accepted body dissipation in joules per gameplay damage unit; not a medical model.");
         public final ConfigFloat nativeLightningRiseSeconds=f(0.00001f,0.000001f,0.01f,"nativeLightningRiseSeconds","Lightning double-exponential rise time in physical seconds.");
         public final ConfigFloat nativeLightningFallSeconds=f(0.001f,0.00002f,0.1f,"nativeLightningFallSeconds","Lightning double-exponential decay time in physical seconds; must exceed rise time.");
         public final ConfigFloat nativeTorquePerBaseStress=f(1,0.000001f,1000000,"nativeTorquePerBaseStress","Chosen Create boundary scale in N m per base stress unit; total Create stress includes RPM.");
-        public final ConfigFloat nativeMotorTorqueConstant=f(1,0.000001f,10000,"nativeMotorTorqueConstant","Reciprocal motor constant in N m/A and V s/rad.");
-        public final ConfigFloat nativeMotorWindingOhms=f(1,0.0001f,10000,"nativeMotorWindingOhms","Motor winding resistance in ohms.");
-        public final ConfigFloat nativeMotorWindingHenries=f(0.05f,0.000001f,100,"nativeMotorWindingHenries","Motor winding inductance in H.");
+        public final ConfigFloat dcMotorTorqueConstant=f(1,0.000001f,10000,"dcMotorTorqueConstant","Reciprocal motor constant in N m/A and V s/rad.");
+        public final ConfigFloat dcMotorWindingOhms=f(0.2f,0.0001f,10000,"dcMotorWindingOhms","Motor winding resistance in ohms.");
+        public final ConfigFloat dcMotorWindingHenries=f(0.02f,0.000001f,100,"dcMotorWindingHenries","Motor winding inductance in H.");
+        public final ConfigInt generatorPolePairs = i(12, 1, 128, "generatorPolePairs", "Electrical cycles per shaft revolution.");
+        public final ConfigFloat generatorConstant = f(1, 0.000001f, 10000, "generatorConstant", "Peak V s/rad per permanent stator.");
+        public final ConfigFloat generatorRotorOhms = f(0.1f, 0.0001f, 10000, "generatorRotorOhms", "Series resistance per rotor and phase in ohms.");
+        public final ConfigFloat generatorRotorHenries = f(0.0002f, 0.000001f, 100, "generatorRotorHenries", "Leakage inductance per rotor and phase in H.");
+        public final ConfigFloat generatorDrag = f(0.005f, 0, 100, "generatorDrag", "Viscous drag per rotor in N m s/rad.");
+        public final ConfigFloat generatorCoreOhms = f(20000, 1, 1e9f, "generatorCoreOhms", "Parallel core loss resistance per aligned permanent stator and phase in ohms.");
+        public final ConfigInt acMotorPolePairs = i(12, 1, 128, "acMotorPolePairs", "Electrical cycles per mechanical revolution.");
+        public final ConfigFloat acMotorWindingOhms = f(4, 0.0001f, 10000, "acMotorWindingOhms", "Stator and shorted rotor winding resistance in ohms.");
+        public final ConfigFloat acMotorWindingHenries = f(0.5f, 0.000001f, 100, "acMotorWindingHenries", "Self inductance per winding in H.");
+        public final ConfigFloat acMotorCoupling = f(0.985f, 0.01f, 0.9999f, "acMotorCoupling", "Mutual inductance divided by self inductance.");
+        public final ConfigFloat acMotorRunFarads = f(0.00002f, 1e-9f, 1, "acMotorRunFarads", "Single-phase motor run capacitance in F.");
+        public final ConfigFloat acMotorSlip = f(0.05f, 0.001f, 0.99f, "acMotorSlip", "Fractional slip at operating speed.");
+        public final ConfigFloat ceeBulbWatts = f(32, 0.1f, 100000, "ceeBulbWatts", "CEE bulb power at 220 V in W.");
+        public final ConfigFloat ceeHeaterWatts = f(800, 1, 100000, "ceeHeaterWatts", "CEE heater power at 220 V in W.");
         public final ConfigFloat nativeJoulesPerFe=f(1,0.000001f,1000000,"nativeJoulesPerFe","Explicit external FE boundary conversion in J/FE.");
         public final ConfigFloat nativeConverterBufferJoules=f(100000,1,1e9f,"nativeConverterBufferJoules","Converter DC-link energy capacity in J, independent of legacy StoredEnergy.");
         public final ConfigFloat nativeConverterEfficiency=f(0.9f,0.01f,1,"nativeConverterEfficiency","Bidirectional converter efficiency; all losses enter the native ledger.");
@@ -61,7 +83,7 @@ public class ModConfigs {
         public final ConfigFloat nativeTransformerCoolingWattsPerKelvin=f(1,0.001f,10000,"nativeTransformerCoolingWattsPerKelvin","Winding cooling to 293.15 K ambient in W/K; trip at 393.15 K.");
         public final ConfigFloat nativeTransformerFinCoolingWattsPerKelvin=f(1,0.001f,10000,"nativeTransformerFinCoolingWattsPerKelvin","Additional ambient conductance in W/K per connected core cooling fin within four metres, shared by both windings.");
         public final ConfigFloat nativeTransformerLiquidCoolingWattsPerKelvin=f(1,0.001f,10000,"nativeTransformerLiquidCoolingWattsPerKelvin","Additional ambient conductance in W/K per water/oil-immersed core half; liquid is an ambient-temperature boundary.");
-        public final ConfigFloat heatingCoilHeatCapacityJoulesPerKelvin=f(200,0.001f,100000,"heatingCoilHeatCapacityJoulesPerKelvin","Lumped coil heat capacity in J/K; not legacy mass.");
+        public final ConfigFloat coilHeatCapacityJoulesPerKelvin=f(160,0.001f,100000,"coilHeatCapacityJoulesPerKelvin","Lumped coil heat capacity in J/K.");
         public final ConfigFloat nativeLampHeatCapacityJoulesPerKelvin=f(2,0.001f,10000,"nativeLampHeatCapacityJoulesPerKelvin","Filament heat capacity in J/K for a 1000 W reference lamp. Each bulb scales this by its rated power.");
         public final ConfigFloat nativePoleConductorOhmsPerMetre=f(0.002f,0.000001f,10,"nativePoleConductorOhmsPerMetre","Concrete pole internal conductor in ohms per metre; each end-ring side is one metre equivalent, each vertical block adds one metre.");
         public final ConfigFloat nativeWireHeatCapacityJoulesPerKelvinMetre=f(100,0.001f,100000,"nativeWireHeatCapacityJoulesPerKelvinMetre","Wire heat capacity in J/(K m).");
@@ -82,14 +104,11 @@ public class ModConfigs {
         public final ConfigInt factoryLightProjectionRange = i(16, 0, 32, "factoryLightProjectionRange",
                 "Maximum block range of the factory light projected light blocks");
         /** Heating coil series resistance, in ohms. */
-        public final ConfigFloat heatingCoilResistance = f(32.3f, 0.1f, 10000, "heatingCoilResistance",
+        public final ConfigFloat coilResistanceOhms = f(220f * 220 / 1200, 0.1f, 10000, "coilResistanceOhms",
                 "Series resistance of the heating coil");
         /** Input power in watts required for equilibrium at 600 °C. */
-        public final ConfigFloat heatingCoilMaxPower = f(1500, 1, 100000, "heatingCoilMaxPower",
+        public final ConfigFloat coilRatedWatts = f(1200, 1, 100000, "coilRatedWatts",
                 "Power in watts that holds the heating coil at 600 C");
-        /** Thermal mass sets the rate of temperature rise for a given net power. */
-        public final ConfigFloat heatingCoilMass = f(1, 0.01f, 100, "heatingCoilMass",
-                "Thermal mass of the heating coil");
         /** Closed contacts retain a finite series resistance, in ohms. */
         public final ConfigFloat reversingSwitchResistance = f(0.001f, 0.0001f, 10, "reversingSwitchResistance",
                 "Contact resistance of the reversing switch");
@@ -97,19 +116,15 @@ public class ModConfigs {
         public final ConfigFloat excitationStatorResistance = f(100, 0.1f, 100000, "excitationStatorResistance",
                 "Internal resistance of the excitation stator winding");
         public final ConfigFloat excitationStatorFieldFactor = f(2.1f, 0, 1000, "excitationStatorFieldFactor",
-                "Multiplier for the field winding current contribution to rotor excitation");
-        public final ConfigFloat excitationFieldPerStator = f(1000, 1, 100000, "excitationFieldPerStator",
-                "Legacy setting. Native excitation uses the aligned stator count and field current.");
-        public final ConfigFloat vanillaStatorField = f(100, 0, 10000, "vanillaStatorField",
-                "Legacy setting. Each aligned permanent stator contributes one unit.");
-        public final ConfigFloat hertzPerRpm = f(6.4f, 0.01f, 100, "hertzPerRpm",
-                "Legacy setting. Native alternators have one pole pair and generate abs(rpm) / 60 Hz.");
-        public final ConfigFloat frequencyDipMaxHz = f(0.08f, 0, 5, "frequencyDipMaxHz",
-                "Upper bound on the frequency dip or lift caused by a load change");
-        public final ConfigFloat frequencyDipFullScaleKilowatt = f(100, 1f, 100000, "frequencyDipFullScaleKilowatt",
-                "Load step in kilowatts at which the frequency dip reaches frequencyDipMaxHz; changes below 5% of this value cause no frequency shift, between they scale linearly");
-        public final ConfigInt frequencyDipDecayTicks = i(100, 1, 600, "frequencyDipDecayTicks",
-                "Ticks over which a frequency dip decays back to the attainable frequency, 100 = 5 seconds");
+                "Equivalent ordinary stators per ampere before accounting for the air gap");
+        public final ConfigFloat excitationAirGapReluctanceRatio = f(1, 0, 100, "excitationAirGapReluctanceRatio",
+                "Air gap reluctance divided by core reluctance. Zero restores the original field coupling and inductance.");
+
+        /** Relative permeance of the series core and air gap, shared by flux linkage and shaft coupling. */
+        public double excitationPermeanceScale() {
+            return 1.0 / (1.0 + excitationAirGapReluctanceRatio.getF());
+        }
+
         public final ConfigBool enableLightningStrikes = b(true, "enableLightningStrikes",
                 "Whether thunderstorms strike the highest electric node with a surge current");
         /**

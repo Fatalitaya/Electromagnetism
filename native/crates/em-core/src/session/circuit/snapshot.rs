@@ -871,7 +871,7 @@ fn decode(bytes: &[u8], replay: bool) -> Result<(CircuitSession, HashSet<Id>), S
             localization: None,
             reduced_anchor: None,
             meters: Vec::new(),
-            trial: TrialCursor::default(),
+            trial: None,
             interval,
             external_cached: None,
             next_event,

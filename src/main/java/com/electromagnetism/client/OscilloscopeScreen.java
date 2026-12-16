@@ -22,6 +22,7 @@ public final class OscilloscopeScreen extends Screen {
     private boolean triggered;
     private List<WaveformBuffer.Sample> triggeredCapture;
     private TriggeredCapture trigger;
+    private Button freezeButton, triggerButton;
     private int left, top, panelWidth, panelHeight, plotX, plotY, plotWidth, plotHeight;
 
     public OscilloscopeScreen(InstrumentBlockEntity instrument) {
@@ -43,17 +44,18 @@ public final class OscilloscopeScreen extends Screen {
         control(1, row, "gain_down", () -> volts = Math.min(1e6, volts * 2));
         control(2, row, "time_in", () -> seconds = Math.max(1e-6, viewport().secondsPerDivision() / 2));
         control(3, row, "time_out", () -> seconds = Math.min(60, viewport().secondsPerDivision() * 2));
-        button(4, row, "freeze", () -> { frozen = frozen == null ? List.copyOf(instrument.samples()) : null; });
+        freezeButton = button(4, row, "freeze", () -> { frozen = frozen == null ? List.copyOf(instrument.samples()) : null; });
         row += 23;
         control(0, row, "up", () -> center += volts);
         control(1, row, "down", () -> center -= volts);
         control(2, row, "older", () -> timeOffset = viewport().timeOffsetSeconds() - viewport().secondsPerDivision());
         control(3, row, "newer", () -> timeOffset = Math.min(0, viewport().timeOffsetSeconds() + viewport().secondsPerDivision()));
         control(4, row, "reset", () -> { volts = 0.02; seconds = 0.1; center = timeOffset = 0; frozen = null; triggered=false;triggeredCapture=null;trigger=null; });
-        controls.add(Button.builder(text("trigger"), b -> { triggered=!triggered;triggeredCapture=null;
+        triggerButton = Button.builder(text("trigger"), b -> { triggered=!triggered;triggeredCapture=null;
             var samples=instrument.samples();
             trigger=new TriggeredCapture(0,samples.isEmpty()?0:samples.getLast().timeSeconds(),128,256); })
-                .bounds(left+8,row+23,140,20).build());
+                .bounds(left+8,row+23,140,20).build();
+        controls.add(triggerButton);
         button(4, row + 23, "auto", this::autoScale);
         com.electromagnetism.content.instruments.ScopeNetworking.request(instrument.getBlockPos());
         addRenderableWidget(new ScopePanel(left, top, panelWidth, panelHeight));
@@ -64,9 +66,11 @@ public final class OscilloscopeScreen extends Screen {
             action.run();
         });
     }
-    private void button(int column, int y, String key, Runnable action) {
+    private Button button(int column, int y, String key, Runnable action) {
         int slot = (panelWidth - 16) / 5;
-        controls.add(Button.builder(text(key), b -> action.run()).bounds(left + 8 + column * slot, y, slot - 3, 20).build());
+        var button = Button.builder(text(key), b -> action.run()).bounds(left + 8 + column * slot, y, slot - 3, 20).build();
+        controls.add(button);
+        return button;
     }
     private String number(double value) { return String.format(Locale.ROOT, "%.3g", value == 0 ? 0 : value); }
     @Override public void removed() {
@@ -138,7 +142,6 @@ public final class OscilloscopeScreen extends Screen {
     private void renderPanel(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
         g.fill(left, top, left + panelWidth, top + panelHeight, 0xf0142028);
         g.drawString(font, title, left + 10, top + 9, 0xffffff);
-        g.drawString(font, "4096 Sa/s | 256 Hz (-3 dB)", left + 110, top + 9, 0xaaaaaa);
         g.drawString(font, text(frozen != null || triggeredCapture != null ? "held" : triggered ? "armed" : "live"), left + panelWidth - 80, top + 9, 0x66ffaa);
         var samples = displayedSamples();
         var view = viewport();
@@ -191,16 +194,27 @@ public final class OscilloscopeScreen extends Screen {
             }
             g.disableScissor();
         }
-        String settings = number(volts) + " V/div | " + number(view.secondsPerDivision()) + " s/div | Y " + number(center) + " V | X " + number(view.timeOffsetSeconds()) + " s";
-        if(samples.stream().anyMatch(s->s.quality()==WaveformBuffer.Quality.RECONSTRUCTED)) settings += " | "+Component.translatable("electromagnetism.scope.reconstructed").getString();
-        if(samples.stream().anyMatch(s->s.quality()==WaveformBuffer.Quality.BANDWIDTH_LIMIT)) settings += " | "+Component.translatable("electromagnetism.scope.bandwidth_limit").getString();
+        var settings = Component.translatable("electromagnetism.scope.scale", number(volts), number(view.secondsPerDivision()));
+        if (samples.stream().anyMatch(s -> s.quality() == WaveformBuffer.Quality.BANDWIDTH_LIMIT))
+            settings.append("   ").append(text("bandwidth_limit"));
+        else if (samples.stream().anyMatch(s -> s.quality() == WaveformBuffer.Quality.RECONSTRUCTED))
+            settings.append("   ").append(text("reconstructed"));
         g.drawString(font, settings, left + 9, plotY + plotHeight + 18, 0xeeeeee);
         var stats = WaveformMeasurements.statistics(visible);
         var hz = stats.isPresent() ? WaveformMeasurements.frequency(visible, stats.get().mean(), true) : OptionalDouble.empty();
         boolean undersampled=hz.isPresent() && visible.size()>1 && hz.getAsDouble()*(visible.getLast().timeSeconds()-visible.getFirst().timeSeconds())*8>visible.size();
-        String status = undersampled ? text("undersampled").getString() : stale ? text("stale").getString() : stats.isEmpty() ? text("incomplete").getString()
-                : "RMS " + number(stats.get().rms()) + " V | f " + (hz.isPresent() ? number(hz.getAsDouble()) : "?") + " Hz | " + visible.size() + " samples";
-        g.drawString(font, status, left + 9, plotY + plotHeight + 31, stale ? 0xffaa44 : 0xaaaaaa);
+        Component status;
+        if (stale) status = text("stale");
+        else if (undersampled) status = text("undersampled");
+        else if (stats.isEmpty()) status = text("incomplete");
+        else {
+            var reading = Component.translatable("electromagnetism.scope.rms", number(stats.get().rms()));
+            if (hz.isPresent()) reading.append("   " + number(hz.getAsDouble()) + " Hz");
+            status = reading;
+        }
+        g.drawString(font, status, left + 9, plotY + plotHeight + 31, stale || undersampled ? 0xffaa44 : 0xaaaaaa);
+        freezeButton.setMessage(text(frozen == null ? "freeze" : "resume"));
+        triggerButton.setMessage(text(triggered ? "cancel_trigger" : "trigger"));
         for (var control : controls) control.render(g, mouseX, mouseY, partialTick);
     }
     /** Draw the graph and controls on the same widget layer, above the screen background blur. */

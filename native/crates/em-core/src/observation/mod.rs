@@ -178,7 +178,7 @@ impl BranchMoments {
         physical_seconds: f64,
         work: Option<(f64, f64)>,
     ) -> Result<(), Diagnostic> {
-        self.integrate_sample(
+        self.accumulate_sample::<true>(
             [before.voltage, before.current],
             [after.voltage, after.current],
             h,
@@ -186,7 +186,8 @@ impl BranchMoments {
             after.observed_watts,
             after.dissipated_watts,
             work,
-        )
+        )?;
+        self.validate_moments()
     }
 
     pub(crate) fn integrate_constant(
@@ -196,7 +197,7 @@ impl BranchMoments {
         seconds: f64,
     ) -> Result<(), Diagnostic> {
         let signal = signal.map(f64::from);
-        self.integrate_sample(
+        self.accumulate_sample::<true>(
             signal,
             signal,
             seconds,
@@ -204,11 +205,13 @@ impl BranchMoments {
             point.observed_watts,
             point.dissipated_watts,
             None,
-        )
+        )?;
+        self.validate_moments()
     }
 
     /// Time advances by the stage spacing, whereas moments and work use quadrature weights.
-    pub(crate) fn integrate_sample(
+    #[inline]
+    pub(crate) fn accumulate_sample<const SAMPLE_PEAKS: bool>(
         &mut self,
         [old_voltage, old_current]: [f64; 2],
         [voltage, current]: [f64; 2],
@@ -235,11 +238,17 @@ impl BranchMoments {
         self.current_seconds += h * current;
         self.voltage_squared_seconds += h * voltage * voltage;
         self.current_squared_seconds += h * current * current;
-        self.peak_voltage = self.peak_voltage.max(old_voltage.abs()).max(voltage.abs());
-        self.peak_current = self.peak_current.max(old_current.abs()).max(current.abs());
+        if SAMPLE_PEAKS {
+            self.peak_voltage = self.peak_voltage.max(old_voltage.abs()).max(voltage.abs());
+            self.peak_current = self.peak_current.max(old_current.abs()).max(current.abs());
+        }
         let (absorbed, returned) =
             work.unwrap_or_else(|| (h * observed_watts.max(0.0), h * (-observed_watts).max(0.0)));
         self.record_work(absorbed, returned, h * dissipated_watts);
+        Ok(())
+    }
+
+    pub(crate) fn validate_moments(&self) -> Result<(), Diagnostic> {
         if self.fields().iter().any(|v| !v.is_finite()) || !self.torque_seconds.is_finite() {
             return Err(rejected("Non-finite observation candidate"));
         }

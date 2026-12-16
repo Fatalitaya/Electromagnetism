@@ -14,10 +14,50 @@ mod wave;
 mod windings;
 use wave::{PhaseWindow, Power};
 
+// A short motor arc and one or more complete supply cycles frequently
+// alternate on a worker. Keep one bounded grid of each size. Only the
+// trigonometric samples are reusable; row values are rebuilt every time.
+#[derive(Default)]
+struct SampleGrid {
+    start: u64,
+    step: u64,
+    samples: Vec<(f64, f64)>,
+    rows: Vec<f64>,
+}
+
+thread_local! {
+    static SHORT_GRID: std::cell::Cell<SampleGrid> = Default::default();
+    static LONG_GRID: std::cell::Cell<SampleGrid> = Default::default();
+}
+
+impl SampleGrid {
+    fn prepare(&mut self, start: f64, step: f64, slices: usize) {
+        if self.start == start.to_bits()
+            && self.step == step.to_bits()
+            && self.samples.len() == slices + 1
+        {
+            return;
+        }
+        self.start = start.to_bits();
+        self.step = step.to_bits();
+        self.samples.clear();
+        self.samples.extend((0..=slices).map(|j| {
+            let phase = start + step * j as f64;
+            (phase.cos(), phase.sin())
+        }));
+    }
+}
+
 struct BranchWave {
     local: Vec<Phasor>,
     voltage: Phasor,
     power: Power,
+    // Fundamental extrema and signed-work boundaries in electrical radians.
+    peak_phases: [f64; 2],
+    amplitudes: [f64; 2],
+    // Local port coordinates only, excluding internal storage rows.
+    ready_limits: smallvec::SmallVec<[f64; 5]>,
+    reversals: Option<[f64; 2]>,
     loss: Power,
     gain: Option<f64>,
 }
@@ -57,6 +97,9 @@ struct Response {
     values: Vec<Phasor>,
     waves: Vec<BranchWave>,
     shaft_power_bound: Option<f64>,
+    // Branch index, optional local current row (None for capacitor voltage),
+    // periodic value and its absolute continuity tolerance in SI units.
+    storage: Vec<(usize, Option<usize>, Phasor, f64)>,
 }
 
 impl Response {
@@ -276,7 +319,8 @@ impl Response {
                 imaginary: x[i + n],
             })
             .collect();
-        let mut waves = Vec::new();
+        let mut waves = Vec::with_capacity(circuit.branches.len());
+        let mut storage = Vec::new();
         for (i, b) in circuit.branches.iter().enumerate() {
             checkpoint().await;
             let local: Vec<_> = circuit.layout.mappings[i]
@@ -311,7 +355,36 @@ impl Response {
                 cos: (p - q) * 0.5,
                 sin: loss_at(PI / 4.)? - dc,
             };
+            let observed = if matches!(b.element, Element::Meter { .. }) {
+                Power::product(voltage, local[2])
+            } else {
+                power
+            };
+            let mut retain = |row: Option<usize>, value: Phasor| {
+                storage.push((i, row, value, value.continuity_limit()));
+            };
+            match b.element {
+                Element::Capacitor { .. } => retain(None, voltage),
+                Element::Inductor { .. } => retain(Some(2), local[2]),
+                Element::Windings(_) => {
+                    retain(Some(2), local[2]);
+                    retain(Some(4), local[4]);
+                }
+                _ => {}
+            }
+            let ready_limits = local[..2 * b.element.port_count() - 1]
+                .iter()
+                .enumerate()
+                .map(|(j, value)| {
+                    let absolute = if j >= 2 && j % 2 == 0 { 1e-7 } else { 1e-4 };
+                    absolute + 0.006 * value.peak()
+                })
+                .collect();
             waves.push(BranchWave {
+                ready_limits,
+                amplitudes: [voltage.peak(), local[2].peak()],
+                peak_phases: [voltage.peak_phase(), local[2].peak_phase()],
+                reversals: observed.reversal_phases(),
                 local,
                 voltage,
                 power,
@@ -336,6 +409,7 @@ impl Response {
             direction,
             values,
             waves,
+            storage,
             shaft_power_bound,
         }))
     }
@@ -372,17 +446,11 @@ impl Response {
         self.waves
             .iter()
             .zip(&state.operating_point.branches)
-            .zip(circuit.branches.iter())
-            .all(|((w, p), b)| {
-                let count = 2 * b.element.port_count() - 1;
-                (0..count).all(|i| {
-                    let current = i >= 2 && i % 2 == 0;
-                    let absolute = if current { 1e-7 } else { 1e-4 };
-                    let delta = (w.local[i].at(phase) - p.local_values[i]).abs();
-                    let peak = w.local[i].peak();
-
-                    delta <= absolute + 0.006 * peak
-                })
+            .all(|(w, p)| {
+                w.ready_limits
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &limit)| (w.local[i].at(phase) - p.local_values[i]).abs() <= limit)
             })
     }
 
@@ -405,18 +473,20 @@ impl Response {
         let slices = ((b - a) * SLICES_PER_CYCLE as f64 / TAU).ceil().max(1.) as usize;
         let phase_step = (b - a) / slices as f64;
         let slice_seconds = dt / slices as f64;
-        let mut grid = vec![(0.0, 0.0); slices + 1];
-        for (j, endpoint) in grid.iter_mut().enumerate() {
-            let phase = a + phase_step * j as f64;
-            *endpoint = (phase.cos(), phase.sin());
-        }
-
+        let slot = if slices <= SLICES_PER_CYCLE {
+            &SHORT_GRID
+        } else {
+            &LONG_GRID
+        };
+        // Move the workspace out before yielding. Suspended trials own
+        // their storage and may resume on a different worker.
+        let mut scratch = slot.take();
+        scratch.prepare(a, phase_step, slices);
+        let grid = &scratch.samples;
+        let x = &mut scratch.rows;
+        x.clear();
+        x.extend(self.values.iter().map(|p| p.at(window.end_fundamental)));
         let mut candidate = old.clone();
-        let mut x: Vec<_> = self
-            .values
-            .iter()
-            .map(|p| p.at(window.end_fundamental))
-            .collect();
         for (i, (branch, w)) in c.branches.iter().zip(&self.waves).enumerate() {
             checkpoint().await;
             let old_point = &old.operating_point.branches[i];
@@ -440,7 +510,7 @@ impl Response {
             } else {
                 w.power
             };
-            let (absorbed, returned) = observed.positive_negative(&window, self.omega);
+            let (absorbed, returned) = observed.positive_negative(&window, self.omega, w.reversals);
             let mut loss = w.loss.integral(&window, self.omega).max(0.);
             if let Some((m, row)) = branch.element.thermal_node() {
                 if m.coefficient_per_kelvin != 0. {
@@ -473,16 +543,19 @@ impl Response {
             m.current_squared_seconds += Power::product(current, current)
                 .integral(&window, self.omega)
                 .max(0.);
-            m.peak_voltage = m.peak_voltage.max(v.window_peak(&window));
-            m.peak_current = m.peak_current.max(current.window_peak(&window));
+            m.peak_voltage =
+                m.peak_voltage
+                    .max(v.window_peak(&window, w.peak_phases[0], w.amplitudes[0]));
+            m.peak_current =
+                m.peak_current
+                    .max(current.window_peak(&window, w.peak_phases[1], w.amplitudes[1]));
             m.record_work(absorbed, returned, loss);
             let voltage_at = |&(cos, sin): &(f64, f64)| v.real * cos - v.imaginary * sin;
-            let mut previous = voltage_at(&grid[0]);
-            for endpoint in &grid[1..] {
-                let next = voltage_at(endpoint);
-                m.periodicity.integrate(previous, next, slice_seconds)?;
-                previous = next;
-            }
+            m.periodicity.uniform_samples(
+                voltage_at(&grid[0]),
+                grid[1..].iter().map(voltage_at),
+                slice_seconds,
+            )?;
             match branch.element {
                 Element::FieldShaft { k, .. } => {
                     m.torque_seconds +=
@@ -504,7 +577,9 @@ impl Response {
             }
             candidate.energy.dissipated_joules += loss;
         }
-        candidate.operating_point = dc::point(&c.branches, end, &c.layout, &x).await?.into();
+        candidate.operating_point = dc::point(&c.branches, end, &c.layout, x).await?.into();
+        scratch.rows.clear();
+        slot.set(scratch);
         candidate.energy.stored_joules = candidate
             .operating_point
             .branches
@@ -560,7 +635,7 @@ impl Response {
                 .await?;
         }
         candidate.time_seconds = end;
-        candidate.source_phases = c.phases_after(old, dt).await?;
+        c.advance_phases(&mut candidate.source_phases, dt).await?;
         Ok(Some(Trial::single(candidate, 0.)))
     }
 }
@@ -696,24 +771,17 @@ impl Plan {
             let phase = (self.reference.direction
                 * c.accepted.source_phases[&c.branches[self.reference.source].clock_id()])
                 .sin_cos();
-            for ((branch, wave), point) in c
-                .branches
+            if !self
+                .reference
+                .storage
                 .iter()
-                .zip(&self.reference.waves)
-                .zip(&c.accepted.operating_point.branches)
+                .all(|&(i, row, value, limit)| {
+                    let point = &c.accepted.operating_point.branches[i];
+                    let actual = row.map_or(point.voltage, |r| point.local_values[r]);
+                    (actual - value.at(phase)).abs() <= limit
+                })
             {
-                let continuous = match branch.element {
-                    Element::Capacitor { .. } => wave.voltage.matches_at(point.voltage, phase),
-                    Element::Inductor { .. } => wave.local[2].matches_at(point.current, phase),
-                    Element::Windings(_) => {
-                        wave.local[2].matches_at(point.current, phase)
-                            && wave.local[4].matches_at(point.local_values[4], phase)
-                    }
-                    _ => true,
-                };
-                if !continuous {
-                    return false;
-                }
+                return false;
             }
             return now >= *self.retry_after.lock().unwrap()
                 && (c.qualification.cycles >= 3
@@ -964,7 +1032,8 @@ impl TransientCircuit {
             }
             if !plan.reference.requires_cycle_validation
                 && self.accepted.sampler.channels.is_empty()
-                && let Ok(Some(trial)) = plan.checked_transient(self, end, accuracy.energy).await
+                // Only allocate the transient trajectory after the periodic check failed.
+                && let Ok(Some(trial)) = Box::pin(plan.checked_transient(self, end, accuracy.energy)).await
             {
                 super::super::progress::mixed_interval();
                 super::super::replay_profile::harmonic_decision("mixed-candidate");
@@ -980,7 +1049,7 @@ impl TransientCircuit {
             && (end - self.accepted.time_seconds >= 0.05 - 4.0 * f64::EPSILON * end.abs().max(1.0)
                 || (end - self.accepted.time_seconds) * plan.reference.omega >= PI / 2.0)
         {
-            match plan.winding_window(self, end, accuracy).await {
+            match Box::pin(plan.winding_window(self, end, accuracy)).await {
                 Ok(Some(trial)) => {
                     super::super::progress::mixed_interval();
                     super::super::replay_profile::harmonic_decision("winding-candidate");

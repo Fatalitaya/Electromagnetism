@@ -67,6 +67,10 @@ pub fn with_matrix_samples(run: impl FnOnce()) {
     run();
 }
 
+pub(crate) fn sampling_matrices() -> bool {
+    MATRIX_SEQUENCE.get() != 0
+}
+
 pub(crate) fn matrix_sample() -> Option<(u64, Instant)> {
     let seq = MATRIX_SEQUENCE.get();
     if seq == 0 {

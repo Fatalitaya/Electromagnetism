@@ -5,15 +5,14 @@ use crate::{
     solver::{
         SolveError, cooperative,
         transient::{
-            Accuracy, GameStepPolicy, TransientCircuit, Trial, TrialPurpose, reduced_step,
+            Accuracy, GameStepPolicy, TransientCircuit, Trial, TrialFuture, TrialPurpose,
+            reduced_step,
         },
     },
     state::AcceptedState,
 };
 use em_protocol::contract::{Accepted, Advance, Diagnostic, Revision, Status};
 use std::{
-    future::Future,
-    pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
     task::Poll,
     time::{Duration, Instant},
@@ -124,18 +123,6 @@ fn cooperative_pause(cancelled: &AtomicBool, reason: &str) -> Diagnostic {
     }
 }
 
-type TrialFuture = Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    Result<Trial, SolveError>,
-                    GameStepPolicy,
-                    Vec<GameStepPolicy>,
-                ),
-            > + Send,
-    >,
->;
-
 #[derive(Default)]
 struct TrialCursor {
     carrier_declined: bool,
@@ -175,27 +162,16 @@ impl TrialCursor {
         {
             crate::solver::replay_profile::begin_trial();
             let trial = kernel.trial_seed(seed);
-            let mut policy = self.policy;
-            let mut unit_policies = std::mem::take(&mut self.unit_policies);
-            self.pending = Some((
-                anchor,
+            let future = trial.start_trial(
                 end,
+                accuracy,
                 purpose,
-                Box::pin(async move {
-                    let result = trial
-                        .execute_trial(
-                            end,
-                            accuracy,
-                            purpose,
-                            use_ports,
-                            world_tick,
-                            &mut policy,
-                            &mut unit_policies,
-                        )
-                        .await;
-                    (result, policy, unit_policies)
-                }),
-            ));
+                use_ports,
+                world_tick,
+                self.policy,
+                std::mem::take(&mut self.unit_policies),
+            );
+            self.pending = Some((anchor, end, purpose, future));
         }
         let (_, _, _, future) = self.pending.as_mut().expect("installed trial");
         // Check cancellation between short polls even when the caller's deadline is distant.
@@ -382,7 +358,12 @@ impl TickContinuation {
         };
         let profile = &mut self.profile;
         profile.slices += 1;
-        profile.resumed_trials += u64::from(self.candidate.trial.pending.is_some());
+        profile.resumed_trials += u64::from(
+            self.candidate
+                .trial
+                .as_ref()
+                .is_some_and(|t| t.pending.is_some()),
+        );
         let mut result = self.candidate.advance_request(
             slice,
             cancelled,
@@ -462,7 +443,11 @@ impl TickContinuation {
     pub fn progress(&self) -> (f64, Option<(f64, f64)>) {
         (
             self.candidate.accepted().time_seconds,
-            self.candidate.trial.pending.as_ref().map(|p| (p.0, p.1)),
+            self.candidate
+                .trial
+                .as_ref()
+                .and_then(|t| t.pending.as_ref())
+                .map(|p| (p.0, p.1)),
         )
     }
 
@@ -478,8 +463,9 @@ pub struct CircuitSession {
         em_protocol::contract::Id,
         [crate::observation::MeterCounter; 3],
     )>,
-    localization: Option<ProtectionBracket>,
-    trial: TrialCursor,
+    // Only a suspended event search needs to retain both trajectory states.
+    localization: Option<Box<ProtectionBracket>>,
+    trial: Option<Box<TrialCursor>>,
     reduced_anchor: Option<f64>,
     interval: Option<em_protocol::contract::IntervalInputs>,
     external_cached: Option<(Revision, f64, em_protocol::contract::Id, f64, f64)>,
@@ -679,7 +665,7 @@ impl CircuitSession {
             // session was created.
             self.max_step_seconds = seconds.max(accuracy.minimum_step);
             self.suggested_step = self.suggested_step.min(self.max_step_seconds);
-            self.trial = TrialCursor::default();
+            self.trial = None;
             self.localization = None;
         }
     }
@@ -704,7 +690,7 @@ impl CircuitSession {
         }
         Ok(Self {
             localization: None,
-            trial: TrialCursor::default(),
+            trial: None,
             reduced_anchor: None,
             meters: Vec::new(),
             interval: None,
@@ -845,7 +831,7 @@ impl CircuitSession {
             self.revision = revision;
             self.cached = None;
             self.localization = None;
-            self.trial = TrialCursor::default();
+            self.trial = None;
             self.parameter_cached = None;
             self.topology_cached = None;
             self.subscription_cached = None;
@@ -1035,7 +1021,7 @@ impl CircuitSession {
         self.revision = r;
         self.cached = None;
         self.localization = None;
-        self.trial = TrialCursor::default();
+        self.trial = None;
         self.parameter_cached = None;
         self.topology_cached = None;
         self.subscription_cached = Some(subscription);
@@ -1075,7 +1061,7 @@ impl CircuitSession {
         self.revision = revision;
         self.cached = None;
         self.localization = None;
-        self.trial = TrialCursor::default();
+        self.trial = None;
         self.reset_step_after_edit();
         self.parameter_cached = Some((revision, accepted_time, changes));
         self.topology_cached = None;
@@ -1188,7 +1174,7 @@ impl CircuitSession {
         self.revision = revision;
         self.cached = None;
         self.localization = None;
-        self.trial = TrialCursor::default();
+        self.trial = None;
         self.parameter_cached = None;
         self.reset_step_after_edit();
         self.topology_cached = Some((
@@ -1239,18 +1225,23 @@ impl CircuitSession {
         world_tick: bool,
         preserve_window: bool,
     ) -> Result<Accepted, Diagnostic> {
-        let mut trial = std::mem::take(&mut self.trial);
+        // Most requests finish in one slice. Only carry a cursor (including
+        // its error history and pending future) across an actual suspension.
+        let mut saved = self.trial.take();
+        let mut local = TrialCursor::default();
+        let cursor = saved.as_deref_mut().unwrap_or(&mut local);
         let result =
-            self.advance_with_trial(request, cancelled, &mut trial, world_tick, preserve_window);
+            self.advance_with_trial(request, cancelled, cursor, world_tick, preserve_window);
         if cancelled.load(Ordering::Acquire) {
-            trial = TrialCursor::default();
             self.localization = None;
-        } else if result.as_ref().is_ok_and(|r| {
-            r.diagnostic.status != Status::Partial || !self.pending_events.is_empty()
+        } else if result.as_ref().map_or(true, |r| {
+            r.diagnostic.status == Status::Partial && self.pending_events.is_empty()
         }) {
-            trial = TrialCursor::default();
+            if saved.is_none() {
+                saved = Some(Box::new(local));
+            }
+            self.trial = saved;
         }
-        self.trial = trial;
         result
     }
 
@@ -1404,6 +1395,7 @@ impl CircuitSession {
             status: Status::Ready,
             reason: "Requested interval accepted".into(),
         };
+        let mut localized_events = None;
         let mut allow_exact_interval = reduced_anchor != Some(request.accepted_start);
         'advance: while advancing.accepted().time_seconds < request.requested_end {
             if !self.pending_events.is_empty() {
@@ -1502,7 +1494,7 @@ impl CircuitSession {
             let (mut candidate, bracket) = if let Some(saved) = saved {
                 // Resume localization using the previously solved upper candidate.
                 work.attempted_steps = work.attempted_steps.saturating_add(1);
-                (None, Some(saved))
+                (None, Some(*saved))
             } else {
                 if !end.is_finite() || end <= anchor {
                     diagnostic = Diagnostic {
@@ -1709,7 +1701,7 @@ impl CircuitSession {
                     let tolerance = 1e-10_f64.max(high - high.next_down());
                     let committing = high - crossing.low <= tolerance;
                     if out_of_steps(steps) || cancelled.load(Ordering::Acquire) || out_of_time() {
-                        self.localization = Some(crossing);
+                        self.localization = Some(Box::new(crossing));
                         diagnostic = cooperative_pause(
                             cancelled,
                             "Protection localization suspended at cooperative boundary",
@@ -1813,7 +1805,7 @@ impl CircuitSession {
                     steps = steps.saturating_add(1);
                     let trial = match trial {
                         Poll::Pending => {
-                            self.localization = Some(crossing);
+                            self.localization = Some(Box::new(crossing));
                             diagnostic = cooperative_pause(
                                 cancelled,
                                 "Protection localization suspended at cooperative boundary",
@@ -1973,8 +1965,7 @@ impl CircuitSession {
                     high.time_seconds - advancing.accepted().time_seconds,
                 );
                 advancing.commit_owned_candidate(high);
-                self.kernel = advancing.clone();
-                self.register_events(&triggers)?;
+                localized_events = Some(triggers);
                 diagnostic = Diagnostic {
                     status: Status::Partial,
                     reason: "Protection threshold reached; world acknowledgement required".into(),
@@ -2017,9 +2008,17 @@ impl CircuitSession {
         }
         self.reduced_anchor = (!allow_exact_interval && diagnostic.status == Status::Partial)
             .then_some(advancing.accepted().time_seconds);
-        if advancing.accepted().time_seconds > request.accepted_start {
-            advancing.record_opening_pulses();
+        // Install the verified prefix once. Event construction reads the
+        // installed operating point, independent of opening-pulse metering.
+        let progressed = advancing.accepted().time_seconds > request.accepted_start;
+        if progressed || localized_events.is_some() {
             self.kernel = advancing;
+            if let Some(triggers) = localized_events {
+                self.register_events(&triggers)?;
+            }
+            if progressed {
+                self.kernel.record_opening_pulses();
+            }
         }
         if unlimited {
             // Bound telemetry counts to the range of Java's signed integers.

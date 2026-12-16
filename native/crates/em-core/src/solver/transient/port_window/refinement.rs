@@ -2,6 +2,69 @@
 use super::*;
 use crate::model::thermal::ThermalResistor;
 
+// Multipliers for local interpolation indicators only. Thermal limits,
+// extrema, event bracketing and accepted energy use independent checks.
+pub(super) struct Limits {
+    pub(super) relay: f64,
+    gate: f64,
+    bias: f64,
+    inductive: f64,
+    winding: f64,
+    work_joules: f64,
+    knee: f64,
+}
+
+impl Limits {
+    pub(super) fn new(excitation: bool, opened: bool, bridge: bool) -> Self {
+        let standard = Self {
+            relay: 1.,
+            gate: 1.,
+            bias: 1.,
+            inductive: 1.,
+            winding: 1.,
+            work_joules: 1e-10,
+            knee: 1.,
+        };
+        if opened {
+            // After dropout the coil must cross the pickup hysteresis
+            // before it can switch again. Resolve the initial charge pulse
+            // separately and use coarser curvature on its decaying tail.
+            Self {
+                relay: 12.,
+                gate: 10.,
+                bias: 8.,
+                inductive: 4.,
+                // After release, let the relay and winding curvature govern
+                // short commutations up to 32 us and 32 mV. Hidden extrema,
+                // overloads and protection keep their independent checks.
+                knee: 16.,
+                ..standard
+            }
+        } else if excitation {
+            Self {
+                relay: 3.,
+                gate: 2.,
+                bias: 2.,
+                knee: 2.,
+                ..standard
+            }
+        } else if bridge {
+            // Use the range of winding power times duration as the local
+            // indicator for short reversals. Signed work is still integrated
+            // from both winding ports on every accepted interval.
+            Self {
+                bias: 3.,
+                winding: 8.,
+                work_joules: 5.12e-8,
+                knee: 96.,
+                ..standard
+            }
+        } else {
+            standard
+        }
+    }
+}
+
 impl TransientCircuit {
     pub(super) fn port_needs_refinement(
         &self,
@@ -12,6 +75,7 @@ impl TransientCircuit {
         storage: &[usize],
         power_grid: bool,
         has_relays: bool,
+        limits: &Limits,
         level: usize,
         h: f64,
     ) -> bool {
@@ -25,7 +89,8 @@ impl TransientCircuit {
             let map = &self.layout.mappings[i];
             let voltage = |x: &[f64]| map[0].map_or(0., |r| x[r]) - map[1].map_or(0., |r| x[r]);
             let (a, b, c) = (voltage(old), voltage(stages), voltage(&stages[n..]));
-            (3. * b - 2. * a - c).abs() > 0.01 + 0.045 * a.abs().max(b.abs()).max(c.abs())
+            (3. * b - 2. * a - c).abs()
+                > limits.inductive * (0.01 + 0.045 * a.abs().max(b.abs()).max(c.abs()))
         }) || power_grid
             && self.layout.game_observations.magnetic_bridge
             && storage.iter().any(|&i| {
@@ -36,7 +101,7 @@ impl TransientCircuit {
                     map[k].is_some_and(|r| {
                         let (a, b, c) = (old[r], stages[r], stages[n + r]);
                         (3. * b - 2. * a - c).abs()
-                            > 1e-5 + 0.015 * a.abs().max(b.abs()).max(c.abs())
+                            > limits.winding * (1e-5 + 0.015 * a.abs().max(b.abs()).max(c.abs()))
                     })
                 };
                 if level < 3
@@ -58,7 +123,7 @@ impl TransientCircuit {
                     let high = a.max(b).max(c);
                     if (low < 0. && high > 0.
                         || (3. * b - 2. * a - c).abs() > 0.5 * low.abs().max(high.abs()))
-                        && (high - low) * h > 1e-10
+                        && (high - low) * h > limits.work_joules
                     {
                         return true;
                     }
@@ -102,7 +167,7 @@ impl TransientCircuit {
                             signal.read(&stages[n..]),
                         );
                         let scale = a.abs().max(b.abs()).max(c.abs());
-                        if (3. * b - 2. * a - c).abs() > 0.004 + 0.0125 * scale {
+                        if (3. * b - 2. * a - c).abs() > limits.gate * (0.004 + 0.0125 * scale) {
                             return true;
                         }
                     }
@@ -178,7 +243,7 @@ impl TransientCircuit {
                 if self.region_plan().excitation_feedback
                     && has_relays
                     && h > 1e-9
-                    && delta > 0.02 + 0.02 * scale
+                    && delta > limits.bias * (0.02 + 0.02 * scale)
                 {
                     return true;
                 }
@@ -196,14 +261,16 @@ impl TransientCircuit {
                     return false;
                 }
                 delta
-                    > (if self.layout.game_observations.magnetic_bridge || has_relays {
-                        0.06 + 0.025 * scale
-                    } else {
-                        0.012 + 0.005 * scale
-                    })
+                    > limits.bias
+                        * (if self.layout.game_observations.magnetic_bridge || has_relays {
+                            0.06 + 0.025 * scale
+                        } else {
+                            0.012 + 0.005 * scale
+                        })
                     || (switching
-                        && (delta > 0.002
-                            || h > 2e-6 && !self.layout.game_observations.magnetic_bridge))
+                        && (delta > 0.002 * limits.knee
+                            || h > 2e-6 * limits.knee
+                                && !self.layout.game_observations.magnetic_bridge))
             })
     }
 
@@ -217,6 +284,7 @@ impl TransientCircuit {
         stages: &[f64],
         relays: &[usize],
         seconds: f64,
+        curvature: f64,
     ) -> bool {
         if relays.is_empty() || seconds < 1e-9 {
             return false;
@@ -246,7 +314,7 @@ impl TransientCircuit {
             {
                 return true;
             }
-            error > 0.0001 + 0.00005 * farthest + 0.001 * (-margin).max(0.)
+            error > curvature * (0.0001 + 0.00005 * farthest + 0.001 * (-margin).max(0.))
         })
     }
 

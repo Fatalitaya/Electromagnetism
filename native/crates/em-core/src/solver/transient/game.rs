@@ -32,6 +32,9 @@ pub(crate) struct SolveBudget {
     // caused by retiring legacy junction charge or replacing a clamp.
     pub(crate) reconciled_at: Option<f64>,
     pub(super) update_at: Option<f64>,
+    // Right-hand operating point already reconciled for a motor drive input.
+    pub(crate) motor_input_at: Option<f64>,
+    pub(crate) motor_start_at: Option<f64>,
     pub(super) path: SolvePath,
 }
 

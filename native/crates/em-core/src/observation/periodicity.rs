@@ -50,6 +50,7 @@ impl Periodicity {
             seen_crossing: v[6] == 1.0,
         })
     }
+    #[inline]
     pub(crate) fn integrate(&mut self, before: f64, after: f64, h: f64) -> Result<(), Diagnostic> {
         self.maximum = self.maximum.max(before).max(after);
         self.minimum = self.minimum.min(before).min(after);
@@ -85,10 +86,56 @@ impl Periodicity {
             self.max_step = h;
         } else {
             self.age += h;
+            // Without a crossing only age and extrema can change. A
+            // previously validated period and cycle count remain valid.
+            if self.age.is_finite()
+                && self.age >= 0.
+                && self.maximum.is_finite()
+                && self.minimum.is_finite()
+                && self.max_step.is_finite()
+            {
+                return Ok(());
+            }
         }
         Self::from_fields(self.fields())?;
         Ok(())
     }
+    /// Consecutive samples on the same harmonic grid share an endpoint.
+    /// Between rising crossings only the age and extrema can change.
+    pub(crate) fn uniform_samples(
+        &mut self,
+        mut before: f64,
+        samples: impl Iterator<Item = f64>,
+        h: f64,
+    ) -> Result<(), Diagnostic> {
+        if !before.is_finite() || !h.is_finite() || h <= 0. {
+            return Err(rejected("Invalid harmonic sample interval"));
+        }
+        self.maximum = self.maximum.max(before);
+        self.minimum = self.minimum.min(before);
+        self.max_step = self.max_step.max(h);
+        for after in samples {
+            if !after.is_finite() {
+                return Err(rejected("Non-finite harmonic voltage"));
+            }
+            if before <= 0. && after > 0. {
+                if !self.age.is_finite() {
+                    return Err(rejected("Non-finite periodic observation age"));
+                }
+                self.integrate(before, after, h)?;
+            } else {
+                self.maximum = self.maximum.max(after);
+                self.minimum = self.minimum.min(after);
+                self.age += h;
+            }
+            before = after;
+        }
+        if !self.age.is_finite() {
+            return Err(rejected("Non-finite periodic observation age"));
+        }
+        Ok(())
+    }
+
     pub fn reading(self, window_duration: f64) -> Option<(f64, f64)> {
         if self.stable_cycles < 3
             || self.period <= 0.0

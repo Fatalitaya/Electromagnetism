@@ -2,6 +2,9 @@ package com.electromagnetism.registry;
 
 import com.electromagnetism.ElectromagnetismMod;
 import com.electromagnetism.client.model.AcMotorRenderer;
+import com.electromagnetism.client.model.ReversingSwitchRenderer;
+import com.electromagnetism.content.electrical.switching.ReversingSwitchBlockEntity;
+import com.simibubi.create.AllPartialModels;
 import com.george_vi.electroenergetics.CEEPartialModels;
 import com.electromagnetism.content.electromechanics.AcMotorBlockEntity;
 import com.simibubi.create.content.kinetics.base.OrientedRotatingVisual;
@@ -18,6 +21,13 @@ import com.tterrag.registrate.util.entry.BlockEntityEntry;
 import static com.electromagnetism.ElectromagnetismMod.REGISTRATE;
 
 public class ModBlockEntityTypes {
+    public static final BlockEntityEntry<ReversingSwitchBlockEntity> REVERSING_SWITCH =
+            REGISTRATE.blockEntity("reversing_switch", ReversingSwitchBlockEntity::new)
+                    .visual(() -> OrientedRotatingVisual.of(AllPartialModels.SHAFT_HALF), false)
+                    .validBlock(ModBlocks.REVERSING_SWITCH)
+                    .renderer(() -> ReversingSwitchRenderer::new)
+                    .register();
+
     public static final BlockEntityEntry<AcMotorBlockEntity> AC_MOTOR =
             REGISTRATE.blockEntity("ac_motor", AcMotorBlockEntity::new)
                     .visual(() -> OrientedRotatingVisual.of(CEEPartialModels.ELECTRIC_MOTOR_SHAFT), false)

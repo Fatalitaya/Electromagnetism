@@ -13,24 +13,58 @@ use std::{
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub(crate) struct Key(Vec<u64>);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Coefficients {
+    Full,
+    Matrix,
+    PortResponse,
+}
+
+// Use a fixed 1:1 basis only for a drive sharing a device and return
+// with its shaft. The motor controller varies gain from idle to full drive.
+// Other transformers keep their original stamp and fully keyed ratio.
+pub(crate) fn motor_drive(branch: &DcBranch, branches: &[DcBranch]) -> bool {
+    let Element::IdealTransformer { gain } = branch.element else {
+        return false;
+    };
+    (0.0..=1.0).contains(&gain)
+        && branch.additional_ports.get(1) == Some(&branch.negative)
+        && branch.ports().all(|p| p.device == branch.positive.device)
+        && branches.iter().any(|shaft| {
+            shaft.positive.device == branch.positive.device
+                && shaft.negative == branch.negative
+                && matches!(shaft.element, Element::ShaftBoundary { .. })
+        })
+}
+
 impl Key {
     pub(crate) fn new(branches: &[DcBranch], layout: &Layout) -> Self {
-        Self::build(branches, layout, false)
+        Self::build(branches, layout, Coefficients::Full)
     }
 
     pub(crate) fn matrix(branches: &[DcBranch], layout: &Layout) -> Self {
-        Self::build(branches, layout, true)
+        Self::build(branches, layout, Coefficients::Matrix)
     }
 
-    fn build(branches: &[DcBranch], layout: &Layout, rhs_independent: bool) -> Self {
+    pub(super) fn port_response(
+        branches: &[DcBranch],
+        layout: &Layout,
+        open_insulation: bool,
+    ) -> Self {
+        let mut key = Self::build(branches, layout, Coefficients::PortResponse);
+        key.0.push(u64::from(open_insulation));
+        key
+    }
+
+    fn build(branches: &[DcBranch], layout: &Layout, coefficients: Coefficients) -> Self {
         // Identical devices can use full coordinates in a small independent
         // island and compact coordinates in a coupled solve.
-        let mut key = Self::topology(
+        let mut key = Self::components(
             branches,
             &layout.mappings,
             layout.node_count,
             layout.size,
-            rhs_independent,
+            coefficients,
         );
         if let Some(series) = &layout.series {
             key.0.push(1);
@@ -65,8 +99,18 @@ impl Key {
         mappings: &[Vec<Option<usize>>],
         nodes: usize,
         size: usize,
-        rhs_independent: bool,
     ) -> Self {
+        Self::components(branches, mappings, nodes, size, Coefficients::Full)
+    }
+
+    fn components(
+        branches: &[DcBranch],
+        mappings: &[Vec<Option<usize>>],
+        nodes: usize,
+        size: usize,
+        coefficients: Coefficients,
+    ) -> Self {
+        let rhs_independent = coefficients != Coefficients::Full;
         let mut words = Vec::with_capacity(3 + 20 * branches.len());
         words.extend([nodes as u64, size as u64, branches.len() as u64]);
         let mut ports = HashMap::with_capacity(branches.len() * 2);
@@ -77,6 +121,18 @@ impl Key {
                 Element::SineVoltageSource { .. } if rhs_independent => (6, vec![]),
                 Element::AcShaft { .. } if rhs_independent => (18, vec![]),
                 Element::ShaftBoundary { .. } if rhs_independent => (15, vec![]),
+                // Port condensation moves the entire field-to-armature
+                // coefficient into the live feedback law. The full Newton
+                // matrix still depends on shaft speed and electrical phase.
+                Element::FieldAcShaft { .. } if coefficients == Coefficients::PortResponse => {
+                    (28, vec![])
+                }
+                Element::IdealTransformer { .. }
+                    if coefficients == Coefficients::PortResponse
+                        && motor_drive(branch, branches) =>
+                {
+                    (36, vec![])
+                }
                 Element::Windings(model) => (11, model.parameters()),
                 Element::Broadcast(station) => {
                     // Spatial propagation is compiled separately by Routes.

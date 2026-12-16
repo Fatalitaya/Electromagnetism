@@ -106,7 +106,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         clearReadings(latest,faulted);
         panels.invalidate(faulted);
         invalidateDevices(clearInstrumentHistory,revokeMechanical,faulted);
-        trains.invalidate(infrastructure,faulted,revokeMechanical);
+        trains.invalidate(faulted);
     }
     private void clearReadings(SimulationCoordinator.Frame latest,Set<DeviceId> faulted) {
         if(latest!=null)latest.recipients().branches().forEach((branch,owner)->{if(faulted.contains(owner))readings.remove(branch);});
@@ -132,7 +132,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
         // Preserve accepted observations across later input changes, including speed changes after
         // Create consumes motor output.
         if(changedBindings || !frame.blockers().equals(latest.blockers())
-                || !frame.recipients().equals(latest.recipients())) {
+                || !frame.recipients().sameElectricalRecipients(latest.recipients())) {
             var changed=FaultDomainManager.changedBindings(latest,frame);
             if(latest!=null)clearReadings(latest,changed);
             invalidateMembers(frame,changed,changedBindings,false);
@@ -199,6 +199,7 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
             throw new IllegalStateException("Cannot resolve protection targets: "+live.blockers());
         for(var event:observations.events())if(!confirmedEvents.containsKey(new EventKey(observations.accepted().revision().session(),event.id()))) {
             if(!currentBranches.contains(event.branch()))continue; // The recipient bound at capture has been explicitly retired.
+            if (trains.owns(event.branch())) continue;
             var owner=devicesByBranch.get(event.branch());
             if(owner==null && historical.recipients().branches().containsKey(event.branch()))continue; // The original instance was removed. Never deliver its effect to a replacement at the same position.
             if(event.action()!=EventAction.DAMAGE && !(owner instanceof com.george_vi.electroenergetics.content.relay.RelayDevice))
@@ -333,8 +334,8 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
                 } else {
                     var shaft = exchange.get();
                     CircuitMetrics.of(infrastructure.level).shaft(shaft);
-                    var k = ModConfigs.server().nativeMotorTorqueConstant.getF();
-                    var ohms = ModConfigs.server().nativeMotorWindingOhms.getF();
+                    var k = ModConfigs.server().dcMotorTorqueConstant.getF();
+                    var ohms = ModConfigs.server().dcMotorWindingOhms.getF();
                     double available = NativeLinearBridge.dcTorqueCapacity(drive.meanVoltage(), shaft.radiansPerSecond(), k, ohms);
                     motor.electromagnetism$motor(shaft.torqueNewtonMetres(), available, drive.meanVoltage(), input.activePower(), true);
                 }
@@ -386,6 +387,8 @@ final class NativeWorldDelivery implements SimulationCoordinator.DeliverySink {
     private EffectOutcome deliverEffect(UUID session, ProtectionEvent event, SimulationCoordinator.Frame historical,
                                         Set<UUID> currentBranches, Map<UUID,InWorldNodeConnection> wiresByBranch,
                                         Map<UUID,SimulatedDevice> devicesByBranch) {
+        if (currentBranches.contains(event.branch()) && trains.owns(event.branch()))
+            return trains.deliver(event) ? EffectOutcome.DELIVERED : EffectOutcome.RETIRED;
         var staged=deferredEffects.settle(infrastructure,session,event,historical.recipients(),inputs);
         if (staged!=null) return staged;
         if(!currentBranches.contains(event.branch())){return EffectOutcome.RETIRED;}

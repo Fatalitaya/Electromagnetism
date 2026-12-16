@@ -34,15 +34,15 @@ function Test-TrainAcceleration([string]$Mode, [guid]$TrainId) {
     while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         $s = Invoke-Scene train -TrainId $TrainId
         if ($s.electricMotor -ne ($Mode -eq 'power-loss')) { throw "Unexpected motor on train $TrainId for $Mode" }
-        if ($Mode -eq 'power-loss' -and $s.fresh -and $null -ne $s.torque -and
-                $s.torque -gt 1 -and $s.amps -gt 0.001) { $powered = $true; $cutObserved = $false }
-        if ($powered -and $s.fresh -and $null -ne $s.torque -and
-                [Math]::Abs($s.torque) -lt 0.01 -and $s.amps -lt 0.001) { $cutObserved = $true }
-        # Once the cut is observed at rest, a turning motor can produce braking current.
-        $fallback = if ($Mode -eq 'conventional') { !$s.fresh } else {
-            $cutObserved -and $s.fresh -and $null -ne $s.torque -and $s.torque -le 0.01
+        # The open-circuit rotor can coast. Sample the winding and leave propulsion to Create.
+        if ($Mode -eq 'power-loss' -and $s.fresh -and $s.amps -gt 0.001 -and $s.rpm -gt 0.01) {
+            $powered = $true
+            $cutObserved = $false
         }
-        # A fuel count above ten excludes both CEE's short electric boost and our native boost.
+        if ($powered -and $s.fresh -and $s.amps -lt 0.001) { $cutObserved = $true }
+        $fallback = if ($Mode -eq 'conventional') { !$s.fresh } else {
+            $cutObserved -and $s.fresh -and $s.amps -lt 0.001
+        }
         $fuelMatches = $Fuel -eq 'either' -or ($Fuel -eq 'fuel' -and $s.fuelTicks -gt 10) -or
             ($Fuel -eq 'unpowered' -and $s.fuelTicks -eq 0)
         if ($fallback -and $fuelMatches -and [Math]::Abs($s.targetSpeed) -gt [Math]::Abs($s.speed) -and

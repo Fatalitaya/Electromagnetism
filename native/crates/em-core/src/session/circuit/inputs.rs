@@ -32,19 +32,22 @@ impl CircuitSession {
             .interval
             .as_ref()
             .is_some_and(|old| input.start < old.end);
-        let mut seen = std::collections::HashSet::new();
-        let mut updates = std::collections::HashMap::with_capacity(input.inputs.len());
+        // Layout compilation bounds every branch index and rejects duplicate IDs.
+        let mut seen = [0u64; em_protocol::contract::MAX_BRANCHES.div_ceil(64)];
+        let mut updates = std::collections::HashMap::new();
         let mut ac_shaft_interval = false;
         for b in &input.inputs {
-            if !seen.insert(b.branch) {
-                return Err(rejected("Duplicate interval target"));
-            }
             let i = *self
                 .kernel
                 .layout
                 .branch_indices
                 .get(&b.branch)
                 .ok_or_else(|| rejected("Unknown interval target"))?;
+            let mask = 1u64 << (i % 64);
+            if seen[i / 64] & mask != 0 {
+                return Err(rejected("Duplicate interval target"));
+            }
+            seen[i / 64] |= mask;
             let branch = &self.kernel.branches[i];
             if branch.positive.device != b.owner {
                 return Err(rejected("Interval target instance mismatch"));
@@ -95,17 +98,15 @@ impl CircuitSession {
             }
         }
         // All windings sharing a rotor clock must receive the same speed in one batch.
-        let mut clocks = std::collections::HashMap::new();
-        for (i, b) in self.kernel.branches.iter().enumerate() {
-            let e = updates.get(&i).unwrap_or(&b.element);
-            if matches!(e, Element::AcShaft { .. } | Element::FieldAcShaft { .. }) {
-                let frequency = e.source_clock().unwrap().0;
-                if clocks
-                    .insert(b.clock_id(), frequency)
-                    .is_some_and(|old| old != frequency)
-                {
-                    return Err(rejected("Conflicting prescribed rotor speeds"));
-                }
+        // The layout fixes only the pairing. Read both frequencies from
+        // this transaction, including windings without an explicit update.
+        let frequency = |i: usize| {
+            let element = updates.get(&i).unwrap_or(&self.kernel.branches[i].element);
+            element.source_clock().expect("rotor clock").0
+        };
+        for &(a, b) in &self.kernel.layout.shared_rotors {
+            if frequency(a) != frequency(b) {
+                return Err(rejected("Conflicting prescribed rotor speeds"));
             }
         }
         let shaft_jump = updates.values().any(|e| {
@@ -122,11 +123,53 @@ impl CircuitSession {
         if shaft_jump {
             // Reconcile algebraic voltages on the right of a speed or drive-gain discontinuity.
             // The boundary solve preserves charge, flux, thermal state and filter poles.
+            // A running motor can reuse the normal grid after reconciliation.
+            // Starts, stops, reversals and large drive changes can produce a
+            // short current pulse and must retain the cold boundary grid.
+            let branches = &self.kernel.branches;
+            let motor = |b: &crate::solver::dc::DcBranch| {
+                crate::solver::coefficients::motor_drive(b, branches)
+            };
+            let mut motor_start = false;
+            let mut motor_input = !replacing_unaccepted;
+            for (&i, updated) in &updates {
+                let branch = &branches[i];
+                motor_input &= match (&branch.element, updated) {
+                    (
+                        Element::IdealTransformer { gain: old },
+                        Element::IdealTransformer { gain },
+                    ) => (gain - old).abs() <= 0.005 && (0.0..=1.).contains(gain) && motor(branch),
+                    (
+                        Element::ShaftBoundary {
+                            radians_per_second: old,
+                            ..
+                        },
+                        Element::ShaftBoundary {
+                            radians_per_second: speed,
+                            ..
+                        },
+                    ) => {
+                        let driven = branches.iter().any(|drive| {
+                            drive.positive.device == branch.positive.device
+                                && drive.negative == branch.negative
+                                && motor(drive)
+                        });
+                        motor_start |= driven && *old == 0. && *speed != 0.;
+                        driven && *old != 0. && (speed - old).abs() <= 0.5 * old.abs()
+                    }
+                    _ => false,
+                };
+            }
             let mut branches = self.kernel.branches.as_ref().clone();
             for (i, element) in updates {
                 branches[i].element = element;
             }
             self.kernel = self.kernel.rebuild_boundary(branches, true, false)?;
+            if motor_start {
+                self.kernel.solve_budget.motor_start_at = Some(input.start);
+            } else if motor_input {
+                self.kernel.solve_budget.motor_input_at = Some(input.start);
+            }
         } else if !updates.is_empty() {
             // Shaft speed and audio samples only change sources or rows already marked
             // variable in the Newton plan. Materialized islands hold their own branch data.

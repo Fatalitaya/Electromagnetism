@@ -62,6 +62,7 @@ public final class FaultDomainManager implements AutoCloseable {
         final List<Domain> participants;
         final List<SimulationCoordinator.Frame> inputs;
         final Set<DeviceId> frozen;
+        final Set<Domain> complete = new HashSet<>();
         final Set<Domain> deferred=new LinkedHashSet<>(), carried=new HashSet<>();
         double boundary;
         boolean classified, confirmed;
@@ -313,20 +314,27 @@ public final class FaultDomainManager implements AutoCloseable {
             List<Set<DeviceId>> currentGroups = List.of();
             try {
                 if(!round.classified) {
+                    var validation = round.captured == live ? inputs
+                            : slicesFor(live, participants.stream().map(Domain::members).toList());
                     boolean shortened;
                     do {
                         round.boundary=end;
                         for(var domain:participants)round.boundary=Math.min(round.boundary,domain.coordinator().firstEventTime());
                         shortened=false;
-                        for(int i=0;i<participants.size();i++)
-                            shortened|=participants.get(i).coordinator().shortenCandidate(inputs.get(i),round.boundary);
+                        round.complete.clear();
+                        for (int i = 0; i < participants.size(); i++) {
+                            var domain = participants.get(i);
+                            // Leave an independent event-free window staged until the world is recaptured.
+                            if (round.boundary < end && domain.coordinator().canCarryComplete(validation.get(i), end))
+                                round.complete.add(domain);
+                            else shortened |= domain.coordinator().shortenCandidate(inputs.get(i), round.boundary);
+                        }
                     } while(shortened);
-                    var validation = round.captured == live ? inputs
-                            : slicesFor(live, participants.stream().map(Domain::members).toList());
                     for(int i=0;i<participants.size();i++) {
                         var domain=participants.get(i);
                         var coordinator=domain.coordinator();
-                        if(coordinator.hasReusableCandidate() && coordinator.retainedMatches(validation.get(i)))round.deferred.add(domain);
+                        if (round.complete.contains(domain) || (coordinator.hasReusableCandidate()
+                                && coordinator.retainedMatches(validation.get(i)))) round.deferred.add(domain);
                         else coordinator.validateCandidate(validation.get(i));
                     }
                     round.classified=true;
@@ -356,17 +364,26 @@ public final class FaultDomainManager implements AutoCloseable {
                     var domain=deferred.get(round.deferredIndex);
                     var coordinator=domain.coordinator();
                     var current=slice(live,domain.members());
-                    if(round.restoring==domain || (round.discarding!=domain && currentGroups.contains(domain.members()) && coordinator.retainedMatches(current))) {
-                        round.restoring=domain;
-                        coordinator.restoreRetained();
+                    boolean complete = round.complete.contains(domain);
+                    if (round.restoring == domain || (round.discarding != domain && currentGroups.contains(domain.members())
+                            && (complete ? coordinator.canCarryComplete(current, end) : coordinator.retainedMatches(current)))) {
+                        if (!complete) {
+                            round.restoring = domain;
+                            coordinator.restoreRetained();
+                            round.restoring = null;
+                        }
                         round.carried.add(domain);
-                        round.restoring=null;
                     } else {
                         // This prefix precedes the topology change. Resolve against the captured
                         // inputs, then deliver only to the recipients that still own the effects.
                         round.discarding=domain;
+                        var input = inputs.get(participants.indexOf(domain));
+                        if (complete) {
+                            coordinator.prepareDeferredPrefix(input, round.boundary);
+                            round.complete.remove(domain);
+                        }
                         coordinator.releaseRetained();
-                        coordinator.validateCandidate(inputs.get(participants.indexOf(domain)));
+                        coordinator.validateCandidate(input);
                         coordinator.confirmDecision();
                         var changed=coordinator.finishLiveTick(current,sink,false);
                         round.discarding=null;
@@ -471,7 +488,7 @@ public final class FaultDomainManager implements AutoCloseable {
             var before = oldFrames.get(i);
             var after = newFrames.get(i);
             if(!SimulationCoordinator.sameBindings(after,before) || !after.waveforms().equals(before.waveforms())
-                    || !after.blockers().equals(before.blockers()) || !before.recipients().equals(after.recipients()))
+                    || !after.blockers().equals(before.blockers()) || !before.recipients().sameElectricalRecipients(after.recipients()))
                 affected.addAll(members);
         }
         return affected;

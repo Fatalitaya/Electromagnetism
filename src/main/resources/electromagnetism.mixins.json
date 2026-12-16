@@ -7,7 +7,8 @@
     "NativeSimulationTickerMixin",
     "ServerTickTimingMixin",
     "NativePanelPartMixin",
-    "NativeTrainBoundaryMixin",
+    "MovingCircuitMixin",
+    "SablePanelControlMixin",
     "TrackTerminalMixin",
     "BogeyTerminalMixin",
     "NativeConverterBoundaryMixin",
@@ -67,6 +68,10 @@
     "SynchroscopeBlockEntityAccessor"
   ],
   "client": [
+    "CeeCreativeScreenMixin",
+    "ElectricStatSetAccessor",
+    "MovingWireRendererMixin",
+    "SablePanelHoldMixin",
     "NativeTrainGaugeMixin",
     "EnergyMeterScreenMixin",
     "NativeClampMeterClientMixin",

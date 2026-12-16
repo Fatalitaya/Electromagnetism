@@ -451,25 +451,32 @@
         var UUID = Java.loadClass('java.util.UUID'), train = Java.loadClass('com.simibubi.create.Create').RAILWAYS.trains.get(UUID.fromString(ceeTrainId));
         if (!train || train.invalid || train.derailed) throw new Error('Expected a valid assembled train on track');
         var level = Java.loadClass('net.neoforged.neoforge.server.ServerLifecycleHooks').getCurrentServer().overworld();
-        var fitted = false, present = false;
+        var Circuit = Java.loadClass('com.electromagnetism.integration.cee.moving.MovingCircuit');
+        var present = false, motors = 0, fresh = true, amps = 0, torque = 0, rpm = 0;
+        var tick = Number(level.getGameTime());
         train.carriages.forEach(function (car) {
-            fitted = fitted || car.electroEnergetics$hasElectricMotor();
-            present = present || car.getDimensionalIfPresent(level.dimension()) !== null;
+            var dimension = car.getDimensionalIfPresent(level.dimension());
+            if (dimension == null) return;
+            present = true;
+            var entity = dimension.entity == null ? null : dimension.entity.get();
+            if (!entity || !entity.getContraption()) { fresh = false; return; }
+            Circuit.of(entity.getContraption()).motors().forEach(function (motor) {
+                motors++;
+                fresh = fresh && Math.abs(motor.endSeconds() - tick * 0.05) <= 0.051
+                    && isFinite(motor.rmsAmps()) && isFinite(motor.torqueNewtonMetres());
+                amps = Math.max(amps, motor.rmsAmps());
+                torque += motor.torqueNewtonMetres();
+                rpm = Math.max(rpm, Math.abs(motor.rpm()));
+            });
         });
         if (!present) throw new Error('Train must be in the overworld');
-        var ticker = Java.loadClass('com.george_vi.electroenergetics.simulation.infrastructure.InfrastructureSavedData').load(level).ticker;
-        var key = String(train.id) + '/native-train/main';
-        var branch = UUID.nameUUIDFromBytes(key.split('').map(function (c) { return c.charCodeAt(0); }));
-        var opt = ticker.electromagnetism$reading(branch), r = opt.isPresent() ? opt.get() : null;
-        var tick = Number(level.getGameTime());
-        var fresh = !!(r && r.windowEnd() > r.windowStart() && Math.abs(r.windowEnd() - tick * 0.05) <= 0.051);
+        fresh = fresh && motors > 0;
         var config = Java.loadClass('com.simibubi.create.infrastructure.config.AllConfigs').server().trains;
         var fuel = Number(train.fuelTicks);
-        return JSON.stringify({train:String(train.id), tick:tick, electricMotor:fitted, fuelTicks:fuel,
+        return JSON.stringify({train:String(train.id), tick:tick, electricMotor:motors > 0, fuelTicks:fuel,
             speed:Number(train.speed), targetSpeed:Number(train.targetSpeed), acceleration:train.acceleration(),
             createAcceleration:(fuel > 0 ? config.poweredTrainAcceleration : config.trainAcceleration).getF() / 400,
-            fresh:fresh, amps:r ? r.rmsCurrent() : null,
-            torque:r && r.torqueNewtonMetres().isPresent() ? r.torqueNewtonMetres().getAsDouble() : null});
+            fresh:fresh, amps:fresh ? amps : null, torque:fresh ? torque : null, rpm:fresh ? rpm : null});
     }
 
     switch (ceeScene) {

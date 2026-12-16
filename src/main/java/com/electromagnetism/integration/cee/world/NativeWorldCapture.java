@@ -30,7 +30,6 @@ import static com.electromagnetism.integration.cee.BranchIds.branchId;
 final class NativeWorldCapture {
     private final SimulationFaultLog faults=new SimulationFaultLog();
     private final Map<DeviceId,SimulationFaultLog> deviceFaults=new HashMap<>();
-    private final Map<UUID,SimulatedDevice> devicesByBranch=new HashMap<>();
     private final Map<UUID,InWorldNodeConnection> wiresByBranch=new HashMap<>();
     private final Map<SimulatedDevice,List<SimulatedDevice>> damageAssemblies=new IdentityHashMap<>();
     private final Set<UUID> protectiveFuses=new HashSet<>();
@@ -168,23 +167,26 @@ final class NativeWorldCapture {
         boolean profile=event.isEnabled();
         long phase=profile?System.nanoTime():0L;
         if(!infrastructure.deviceSD.devicesToAddSable.isEmpty())return new SimulationCoordinator.Frame(List.of(),List.of(),List.of("Pending Sable ownership handoff: "+((NativeSableTransfers)infrastructure.deviceSD).electromagnetism$transferProblem()),RemovalDisposition.REJECT_ENERGIZED);
-        var descriptors=new ArrayList<DeviceInput>();var branches=new ArrayList<Branch>();var blockers=new ArrayList<String>();
+        var blockers=new ArrayList<String>();
         var ownedBlockers=new HashMap<DeviceId,List<String>>();
         var registeredDevices=worldDevices.registered();
         panels.begin();
-        var loadedDevices=worldDevices.loaded();
-        alternators.begin(infrastructure,loadedDevices);
-        var waveforms=new ArrayList<WaveformChannel>();
-        var ports=new HashMap<InWorldNode,PortId>();var identities=new HashSet<DeviceId>();
-        devicesByBranch.clear();wiresByBranch.clear();damageAssemblies.clear();protectiveFuses.clear();
-        var watchedChunks = new HashSet<Long>();
-        for (var device : registeredDevices) watchedChunks.add(net.minecraft.world.level.ChunkPos.asLong(device.pos));
-        var context=new NativeCaptureContext(infrastructure,panels,alternators,devicesByBranch,damageAssemblies,protectiveFuses,captureTime,descriptors,branches,waveforms,ports,identities);
+        alternators.begin(infrastructure,worldDevices.brushes());
+        wiresByBranch.clear();damageAssemblies.clear();protectiveFuses.clear();
+        var watchedChunks = new HashSet<>(worldDevices.chunks());
+        var sample = deviceIndex.begin(worldDevices, infrastructure, panels, alternators,
+                damageAssemblies, protectiveFuses, captureTime);
+        var context = sample.context();
+        var devicesByBranch = context.devicesByBranch();
+        var descriptors = context.descriptors();
+        var branches = context.branches();
+        var waveforms = context.waveforms();
+        var ports = context.ports();
+        var identities = context.identities();
         var deviceCapture=new NativeDeviceCapture(context);
         // var antennas = new ArrayList<AntennaDevice>();
         var physicalOwners=worldDevices.owners();
-        var sampledDevices=deviceIndex.appendFixed(worldDevices,context) ? worldDevices.sampled() : registeredDevices;
-        for(SimulatedDevice device:sampledDevices) {
+        for(SimulatedDevice device:sample.remaining()) {
             if(!(device instanceof CeeDeviceIdentity identity)) {
                 // Use the temporary identity only to locate this blocked capture. Persistent state
                 // and effect delivery require an actual device identity.
@@ -251,14 +253,13 @@ final class NativeWorldCapture {
             }
         }
         if(profile){long now=System.nanoTime();event.devices=now-phase;phase=now;}
-        alternators.finishFields(loadedDevices,branches);
+        alternators.finishFields(infrastructure,worldDevices.fields(),branches);
         if(profile){long now=System.nanoTime();event.alternators=now-phase;phase=now;}
         // radioLinks.capture(infrastructure,branches,antennas);
         // if(profile){long now=System.nanoTime();event.radio=now-phase;phase=now;}
         environment.prepareContacts(infrastructure);
         var stableTaps=environment.stableContactIds();
         stableTaps.putAll(trains.prepare(infrastructure));
-        trains.collectMissingInputs(ownedBlockers);
         for(var device:worldDevices.collectors()) {
             if(device instanceof CeeDeviceIdentity owner && infrastructure.level.getBlockEntity(device.pos) instanceof com.electromagnetism.integration.cee.mixin.NativeContactAccess contact && contact.electromagnetism$attachedNode()!=null)
                 stableTaps.put(contact.electromagnetism$attachedNode(),owner.electromagnetism$nativeIdentity().instance());
@@ -266,7 +267,7 @@ final class NativeWorldCapture {
         restoreUnloadedEndpoints(ports,identities,descriptors);
         var conductors=conductorIndex.capture(infrastructure,ports,identities,descriptors,branches,wiresByBranch,stableTaps,ownedBlockers);
         if(profile)event.wires=System.nanoTime()-phase;
-        trains.capture(infrastructure,conductors,ports,descriptors,branches,identities,worldDevices.railDevices());
+        trains.capture(infrastructure,conductors,ports,descriptors,branches,identities,worldDevices.railDevices(),waveforms);
         catenaryBranches=conductors.catenary();
         for(var contact:worldDevices.collectors()) {
             if(!(contact instanceof CeeDeviceIdentity identity))continue;
@@ -288,13 +289,15 @@ final class NativeWorldCapture {
         }
         for (var node : ports.keySet()) watchedChunks.add(net.minecraft.world.level.ChunkPos.asLong(node.sourcePos()));
         CircuitChanges.watchChunks(infrastructure.level,watchedChunks);
-        nodePorts=Map.copyOf(ports);
+        // The terminal table belongs to this capture alone. From here on
+        // readers only need a stable view, including weather and meter probes.
+        nodePorts = Collections.unmodifiableMap(ports);
         int beforeEnvironment = branches.size(), beforeEnvironmentalDevices = descriptors.size();
-        environment.capture(infrastructure,ports,identities,descriptors,branches,captureTime);
+        environment.capture(infrastructure,nodePorts,identities,descriptors,branches,captureTime);
         environment.captureWireBodies(infrastructure,conductors,descriptors,branches);
         environmentalDevices = descriptors.subList(beforeEnvironmentalDevices,descriptors.size()).stream().sorted(DEVICE_ORDER).toList();
         environmentalBranches = branches.subList(beforeEnvironment,branches.size()).stream().sorted(BRANCH_ORDER).toList();
-        for(var branch:branches)if(branch.model().equals("thermal_fuse") && !panels.owns(branch.id()) && !wiresByBranch.containsKey(branch.id())) {
+        for(var branch:branches)if(branch.model().equals("thermal_fuse") && !trains.owns(branch.id()) && !panels.owns(branch.id()) && !wiresByBranch.containsKey(branch.id())) {
             var owner=devicesByBranch.get(branch.id());
             if(owner==null)owner=physicalOwners.get(branch.positive().device());
             if(owner==null)ownedBlockers.put(branch.positive().device(),List.of("Missing protection consumer: "+branch.id()));
@@ -306,7 +309,7 @@ final class NativeWorldCapture {
             if(wiresByBranch.containsKey(branch.id()))
                 return NativeProtection.destructive(branch,com.george_vi.electroenergetics.config.CEEConfigs.server().wiresBreak.get());
             var owner=devicesByBranch.get(branch.id());
-            if (owner instanceof com.electromagnetism.content.electronics.PowerChokeDevice
+            if (owner instanceof com.electromagnetism.content.electronics.RatedPassiveDevice
                     || (owner != null && owner.type == com.electromagnetism.registry.ModDeviceTypes.AC_MOTOR_TERMINALS.get()))
                 return NativeProtection.destructive(branch, com.electromagnetism.config.ModConfigs.server().componentDamage.get());
             if(owner!=null && !protectiveFuses.contains(branch.id()) && owner.type.id().getNamespace().equals("electroenergetics")

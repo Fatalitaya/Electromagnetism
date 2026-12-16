@@ -75,7 +75,7 @@ impl JunctionCurve {
 }
 
 impl Signal {
-    fn value(&self, x: &[f64], q: &[f64]) -> f64 {
+    pub(super) fn value(&self, x: &[f64], q: &[f64]) -> f64 {
         let mut mask = self.support;
         let mut sum = 0.;
         if (mask.count_ones() as usize) * 3 < q.len() {
@@ -83,6 +83,18 @@ impl Signal {
                 let j = mask.trailing_zeros() as usize;
                 sum += self.sensitivity[j] * q[j];
                 mask &= mask - 1;
+            }
+        } else if q.len() >= 32 {
+            // Independent accumulators for long dense signal responses.
+            let mut lanes = [0.; 4];
+            for (a, b) in self.sensitivity.chunks_exact(4).zip(q.chunks_exact(4)) {
+                for i in 0..4 {
+                    lanes[i] += a[i] * b[i];
+                }
+            }
+            sum = lanes.into_iter().sum();
+            for i in (q.len() & !3)..q.len() {
+                sum += self.sensitivity[i] * q[i];
             }
         } else {
             sum = self
@@ -119,20 +131,23 @@ impl Control {
 }
 
 impl Response {
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
     pub(super) fn solve<const DIM: usize>(
-        &self,
+        plan: &Response,
         c: &TransientCircuit,
         x: &mut [f64],
         q: &mut [f64],
         phases: &[f64],
         rise: &[f64],
         old: &[f64],
-        dt: f64,
+
         gauss: bool,
+        extrapolate: bool,
         times: [f64; 2],
         controls: &mut [Control],
         factors: &mut Option<crate::solver::linear::SegmentFactors>,
         delta: &mut Vec<f64>,
+        mut timing: Option<&mut PortTiming>,
     ) -> Result<()> {
         let n = q.len();
         let mut work = [[0.; DIM]; DIM];
@@ -142,19 +157,9 @@ impl Response {
         let mut derivatives = [(0usize, 0., 0., 0.); DIM];
         let mut predicted = [None; DIM];
         let mut gains = [0.; DIM];
-        let mut heat_response = [0.; DIM];
-        for p in &self.feedback {
+
+        for p in &plan.feedback {
             match c.branches[p.branch].element {
-                Element::ThermalResistor(m) => {
-                    let weight = if gauss {
-                        0.5
-                    } else if p.stage == 0 {
-                        0.75
-                    } else {
-                        0.25
-                    };
-                    heat_response[p.index] = m.response_kelvin_per_watt(dt * weight);
-                }
                 Element::FieldAcShaft {
                     k,
                     omega,
@@ -176,6 +181,16 @@ impl Response {
                 _ => {}
             }
         }
+        if gauss {
+            let mut seed = [0.; DIM];
+            seed[..n].copy_from_slice(q);
+            if plan.seed_link(c, x, &mut seed[..n], &gains).is_some()
+                && seed[..n].iter().all(|v| v.is_finite())
+            {
+                q.copy_from_slice(&seed[..n]);
+                predicted.fill(None);
+            }
+        }
         for iteration in 0..24 {
             let mut active = [0usize; DIM];
             let mut fixed = [0usize; DIM];
@@ -183,11 +198,15 @@ impl Response {
             let mut known = 0;
             let mut converged = true;
             let mut first_rise = [0.; DIM];
-            for (port, p) in self.feedback.iter().enumerate() {
+            for (port, p) in plan.feedback.iter().enumerate() {
                 let i = p.branch;
                 let k = p.index;
                 let [a, b, s] = &p.inputs;
-                let v = a.value(x, q);
+                let v = if a.nodes == [None, None] {
+                    0.
+                } else {
+                    a.value(x, q)
+                };
                 let mut equation = |r: usize, target: f64, da: f64, db: f64, ds: f64| {
                     let residual = target - q[r];
                     rhs[r] = residual;
@@ -218,8 +237,11 @@ impl Response {
                         equation(k + 1, -out * gain, 0., -gain, -out * derivative);
                         equation(k + 2, v * v, 2. * v, 0., 0.);
                     }
-                    Element::Mixer { .. } | Element::ControlledGain { .. } => {
+                    Element::IdealTransformer { .. }
+                    | Element::Mixer { .. }
+                    | Element::ControlledGain { .. } => {
                         let (gain, derivative) = match *e {
+                            Element::IdealTransformer { gain } => (gain - 1., 0.),
                             Element::Mixer { .. } => (gains[k], 0.),
                             Element::ControlledGain {
                                 full_scale,
@@ -247,7 +269,7 @@ impl Response {
                     Element::ThermalResistor(m) => {
                         let amps = b.value(x, q);
                         let dr = m.ambient_ohms * m.coefficient_per_kelvin;
-                        let rate = heat_response[k];
+                        let rate = plan.heat[i][p.stage];
                         let den = 1. - rate * dr * amps * amps;
                         if den <= 0. {
                             return decline("Unstable feedback in copper loss");
@@ -274,8 +296,8 @@ impl Response {
                         let u = b.value(x, q);
                         // Linear extension at a moving junction limit keeps tentative
                         // Newton voltages out of the exponential overflow region.
-                        let (a, b) = if iteration == 0 {
-                            // At the first iteration use the last physical bias.
+                        let (a, b) = if iteration == 0 && !extrapolate {
+                            // With no extrapolated seed, use the last physical bias.
                             // The open-port predictor can be several hundred volts
                             // from a conducting base even for a tiny current error.
                             let nodes = &c.layout.mappings[i];
@@ -343,7 +365,7 @@ impl Response {
                         }
                     }
                     _ => {
-                        let u = if iteration == 0 && n > 20 {
+                        let u = if iteration == 0 && !extrapolate && n > 20 {
                             let map = &c.layout.mappings[i];
                             map[0].map_or(0., |r| old[r]) - map[1].map_or(0., |r| old[r])
                         } else {
@@ -364,7 +386,7 @@ impl Response {
                 if gauss {
                     // Recheck both conjugate port equations before accepting.
                     // Use the same gain on both ports to keep net power zero.
-                    for p in &self.feedback {
+                    for p in &plan.feedback {
                         let k = p.index;
                         if let Element::ControlledGain {
                             full_scale,
@@ -390,7 +412,7 @@ impl Response {
                     if !converged {
                         continue;
                     }
-                    for p in &self.feedback {
+                    for p in &plan.feedback {
                         if predicted[p.index].is_none()
                             && matches!(
                                 c.branches[p.branch].element,
@@ -401,25 +423,33 @@ impl Response {
                         }
                     }
                 }
-                let y = if self.correction.is_some() {
+                let recovery = timing.as_ref().map(|_| std::time::Instant::now());
+                let y = if plan.correction.is_some() || !plan.expansion.is_empty() {
                     delta.resize(x.len(), 0.);
                     delta.fill(0.);
                     delta.as_mut_slice()
                 } else {
                     &mut *x
                 };
-                for (column, &drive) in self.columns.iter().zip(q.iter()) {
+                for (column, &drive) in plan.columns.iter().zip(q.iter()) {
                     if drive != 0. {
-                        for &(j, v) in column {
-                            y[j] += drive * v;
-                        }
+                        column.add(y, drive);
                     }
                 }
-                if self.correction.is_some() {
-                    self.correct(delta)?;
+                if plan.correction.is_some() {
+                    plan.recover_feedback(q, delta)?;
+                }
+                if !plan.expansion.is_empty() {
+                    for (v, &(i, s)) in x.iter_mut().zip(plan.expansion.iter()) {
+                        *v += s * delta[i];
+                    }
+                } else if plan.correction.is_some() {
                     for (a, &b) in x.iter_mut().zip(delta.iter()) {
                         *a += b;
                     }
+                }
+                if let Some(t) = timing {
+                    PortTiming::add(recovery, &mut t.recovery);
                 }
                 return Ok(());
             }
@@ -427,12 +457,12 @@ impl Response {
             // The common scalar laws only depend on one terminal difference.
             for &r in &active[..count] {
                 let (port, da, db, ds) = derivatives[r];
-                let [a, b, s] = &self.feedback[port].inputs;
+                let [a, b, s] = &plan.feedback[port].inputs;
                 let row = &mut jac[r * n..(r + 1) * n];
                 if ds == 0. && (da == 0. || db == 0.) {
                     let (slope, signal) = if da == 0. { (db, b) } else { (da, a) };
                     support[r] = signal.support;
-                    for (v, &sensitivity) in row.iter_mut().zip(&signal.sensitivity) {
+                    for (v, &sensitivity) in row.iter_mut().zip(signal.sensitivity.iter()) {
                         *v = -slope * sensitivity;
                     }
                     row[r] += 1.;
@@ -478,10 +508,14 @@ impl Response {
             if count > 0 {
                 let matrix = &mut jac[..count * count];
                 let values = &mut rhs[..count];
+                let linear = timing.as_ref().map(|_| std::time::Instant::now());
                 if let Some(cache) = factors {
                     cache.correct::<DIM>(matrix, values, iteration >= 21, &support[..count])?;
                 } else {
                     crate::solver::linear::carrier_step::<DIM>(matrix, values, iteration >= 21)?;
+                }
+                if let Some(t) = timing.as_deref_mut() {
+                    PortTiming::add(linear, &mut t.linear);
                 }
                 for (i, &j) in active[..count].iter().enumerate() {
                     q[j] += rhs[i];

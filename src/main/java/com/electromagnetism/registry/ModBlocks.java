@@ -1,6 +1,7 @@
 package com.electromagnetism.registry;
 
-import com.electromagnetism.content.electronics.PowerChokeBlock;
+import com.electromagnetism.content.electronics.ComponentRatings;
+import com.electromagnetism.content.electronics.RatedPassiveBlock;
 import com.electromagnetism.content.electronics.RatedDiodeBlock;
 import com.electromagnetism.content.electronics.ThreePhaseRectifierBlock;
 
@@ -58,10 +59,19 @@ public class ModBlocks {
             .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
             .transform(pickaxeOnly()).simpleItem().register();
 
-    public static final BlockEntry<PowerChokeBlock> POWER_CHOKE = REGISTRATE
-            .block("power_choke", PowerChokeBlock::new)
-            .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
-            .transform(pickaxeOnly()).simpleItem().register();
+    public static final BlockEntry<RatedPassiveBlock> POWER_CHOKE = passive(ComponentRatings.POWER_CHOKE);
+    public static final BlockEntry<RatedPassiveBlock> POWER_RESISTOR = passive(ComponentRatings.POWER_RESISTOR);
+    public static final BlockEntry<RatedPassiveBlock> DC_LINK_CAPACITOR = passive(ComponentRatings.DC_LINK_CAPACITOR);
+    public static final BlockEntry<RatedPassiveBlock> SIGNAL_RESISTOR = passive(ComponentRatings.SIGNAL_RESISTOR);
+    public static final BlockEntry<RatedPassiveBlock> SIGNAL_CAPACITOR = passive(ComponentRatings.SIGNAL_CAPACITOR);
+    public static final BlockEntry<RatedPassiveBlock> SIGNAL_INDUCTOR = passive(ComponentRatings.SIGNAL_INDUCTOR);
+
+    private static BlockEntry<RatedPassiveBlock> passive(ComponentRatings.Passive rating) {
+        var type = ModDeviceTypes.passive(rating);
+        return REGISTRATE.block(rating.id(), p -> new RatedPassiveBlock(p, rating, type))
+                .initialProperties(SharedProperties::stone).properties(p -> p.noOcclusion())
+                .transform(pickaxeOnly()).simpleItem().register();
+    }
 
     public static final BlockEntry<LightFixtureBlock> LIGHT_FIXTURE = REGISTRATE.block("light_fixture", LightFixtureBlock::new)
             .tag(CEETags.LIGHT, ModTags.SABLE_LIGHT)
@@ -146,17 +156,22 @@ public class ModBlocks {
 
     public static final BlockEntry<ReversingSwitchBlock> REVERSING_SWITCH = REGISTRATE.block("reversing_switch", ReversingSwitchBlock::new)
             .tag(CEETags.LIGHT)
-            .initialProperties(SharedProperties::stone)
-            .properties(p -> p.mapColor(MapColor.TERRACOTTA_WHITE).noOcclusion())
-            .blockstate((c, p) -> DirectionalRolledDeviceBlock.generateBlockState(c, p,
-                    bs -> ResourceLocation.fromNamespaceAndPath("electroenergetics",
-                            bs.getValue(com.george_vi.electroenergetics.content.cut_off_switch.CutOffSwitchBlock.CLOSED)
-                                    ? "block/double_switch/block_closed"
-                                    : "block/double_switch/block")))
+            .initialProperties(SharedProperties::softMetal)
+            .properties(p -> p.mapColor(MapColor.METAL).noOcclusion())
+            .blockstate((c, p) -> p.getVariantBuilder(c.getEntry()).forAllStates(state -> {
+                Direction facing = state.getValue(ReversingSwitchBlock.FACING);
+                boolean across = state.getValue(ReversingSwitchBlock.ROLL)
+                        ^ state.getValue(com.george_vi.electroenergetics.content.cut_off_switch.CutOffSwitchBlock.CLOSED);
+                String model = "block/reversing_switch/" + (across ? "across" : "straight");
+                return ConfiguredModel.builder()
+                        .modelFile(p.models().getExistingFile(p.modLoc(model)))
+                        .rotationX(facing == Direction.UP ? 0 : facing == Direction.DOWN ? 180 : 270)
+                        .rotationY(facing.getAxis().isVertical() ? 0 : (int) facing.toYRot())
+                        .build();
+            }))
             .transform(pickaxeOnly())
             .item()
-            .model((c, p) -> p.withExistingParent(c.getName(),
-                    ResourceLocation.fromNamespaceAndPath("electroenergetics", "block/double_switch/block")))
+            .model((c, p) -> p.withExistingParent(c.getName(), p.modLoc("block/reversing_switch/item")))
             .build()
             .register();
 

@@ -1,0 +1,14 @@
+{
+  "parent": "electromagnetism:block/reversing_switch/drum",
+  "loader": "neoforge:composite",
+  "children": {
+    "housing": {"parent": "electromagnetism:block/reversing_switch/drum"},
+    "contacts": {
+      "textures": {"particle":"minecraft:block/copper_block","copper":"minecraft:block/copper_block"},
+      "elements": [
+        {"name":"Active side","from":[6.75,12.625,2.375],"to":[9.25,14.375,4.875],"faces":{"north":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"east":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"south":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"west":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"up":{"uv":[6.75,6.75,9.25,9.25],"texture":"#copper"},"down":{"uv":[6.75,6.75,9.25,9.25],"texture":"#copper"}}},
+        {"name":"Active side","from":[6.75,12.625,11.125],"to":[9.25,14.375,13.625],"faces":{"north":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"east":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"south":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"west":{"uv":[6.75,7.125,9.25,8.875],"texture":"#copper"},"up":{"uv":[6.75,6.75,9.25,9.25],"texture":"#copper"},"down":{"uv":[6.75,6.75,9.25,9.25],"texture":"#copper"}}}
+      ]
+    }
+  }
+}

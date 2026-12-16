@@ -89,7 +89,7 @@ dependencies {
     implementation "curse.maven:sable-1312371:9043865"
     runtimeOnly "curse.maven:create-aeronautics-676721:9711672"
 
-    implementation "curse.maven:create-simurail-1583981:9854929"
+    implementation "curse.maven:create-simurail-1583981:10318099"
     implementation "curse.maven:createloconautics-1793084:9821427"
 
     // Tools for manual checks in the development instance.

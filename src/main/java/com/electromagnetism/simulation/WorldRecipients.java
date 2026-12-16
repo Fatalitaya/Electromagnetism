@@ -24,6 +24,14 @@ public record WorldRecipients(Map<DeviceId,Long> positions,Map<UUID,DeviceId> br
         damageGroups=Map.copyOf(groups);mechanicalNetworks=Map.copyOf(mechanicalNetworks);effects=Map.copyOf(effects);
         var failures=new HashMap<DeviceId,List<String>>();blockers.forEach((id,reasons)->failures.put(id,List.copyOf(reasons)));blockers=Map.copyOf(failures);wires=Map.copyOf(wires);
     }
+    // Create can rebuild a kinetic network after applying torque. That revokes
+    // shaft output but leaves the completed electrical measurement window valid.
+    public boolean sameElectricalRecipients(WorldRecipients other) {
+        return this == other || positions.equals(other.positions) && branches.equals(other.branches)
+                && assemblies.equals(other.assemblies) && damageGroups.equals(other.damageGroups)
+                && effects.equals(other.effects) && blockers.equals(other.blockers) && wires.equals(other.wires);
+    }
+
     void encode(NativeWireCodec.Writer w) {
         w.integer(positions.size());positions.forEach((id,pos)->{device(w,id);w.longInteger(pos);});
         w.integer(branches.size());branches.forEach((branch,id)->{w.uuid(branch);device(w,id);});

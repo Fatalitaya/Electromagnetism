@@ -1,7 +1,7 @@
 package com.electromagnetism.integration.cee.device;
 
 import com.electromagnetism.content.acoustics.bell.ElectricBellDevice;
-import com.electromagnetism.content.electronics.PowerChokeDevice;
+import com.electromagnetism.content.electronics.RatedPassiveDevice;
 import com.electromagnetism.content.electronics.bjt.TransistorDevice;
 import com.electromagnetism.content.electronics.mosfet.MosfetDevice;
 import com.electromagnetism.content.thermal.heater.HeatingCoilDevice;
@@ -91,7 +91,7 @@ public final class NativeDeviceCapture {
                 || device instanceof TransistorDevice
                 || device instanceof MosfetDevice
                 || device instanceof com.electromagnetism.content.electronics.ThreePhaseRectifierDevice
-                || device instanceof PowerChokeDevice;
+                || device instanceof RatedPassiveDevice;
     }
 
     // CEE also writes these public settings directly from UI callbacks.
