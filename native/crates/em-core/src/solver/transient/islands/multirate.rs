@@ -17,13 +17,6 @@ impl TransientCircuit {
         })
     }
 
-    pub(in crate::solver::transient) async fn prepare_game_units(&self) -> Result<(), SolveError> {
-        if self.plans.get().is_none() {
-            let _ = self.plans.set(Plans::compile(self).await?);
-        }
-        Ok(())
-    }
-
     async fn advance_unit(
         mut self,
         end: f64,

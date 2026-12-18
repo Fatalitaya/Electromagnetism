@@ -8,7 +8,12 @@ import static com.electromagnetism.simulation.SimulationProtocol.*;
  * cooperative cancellation before releasing handles.
  */
 public interface SimulationBackend {
+    record PreparationReport(int islands, int newtonPlans, int linearPlans, int reused, long elapsedMicros) {}
+    record PlanStatistics(long hits, long misses, long evictions, long chargedBytes, long planBuilds) {}
+
     Diagnostic availability();
+    PreparationReport prepare(Revision revision);
+    PlanStatistics planStatistics();
     UUID create();
     void repartition(Repartition request);
     boolean exchangeEnergy(Revision revision, UUID branch, double joules, double maximumJoules, boolean commit);

@@ -1268,16 +1268,7 @@ impl DeviceModel for Element {
         }
         if let Self::Meter { ohms } = *self {
             let current = values[2];
-            let mut jac = super::zero_jacobian(25);
-            jac[2] = 1.0;
-            jac[7] = -1.0;
-            jac[9] = -1.0;
-            jac[10] = 1.0;
-            jac[12] = -ohms;
-            jac[13] = -1.0;
-            jac[19] = 1.0;
-            jac[22] = 1.0;
-            jac[24] = 1.0;
+            let jac = super::catalog::meter_jacobian(ohms);
             return Ok(Evaluation {
                 residual: meter_residual(ohms, values).to_vec(),
                 charge: vec![0.0; 5],
@@ -1423,17 +1414,7 @@ impl DeviceModel for Element {
             charge,
             residual,
             charge_jacobian,
-            residual_jacobian: super::jacobian_values(&[
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                -1.0,
-                derivatives[0],
-                derivatives[1],
-                derivatives[2],
-            ]),
+            residual_jacobian: super::catalog::two_terminal_jacobian(derivatives),
             stored_joules,
             dissipated_watts,
         })

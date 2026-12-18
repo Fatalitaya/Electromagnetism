@@ -41,6 +41,8 @@ public class ElectromagnetismMod {
                 com.electromagnetism.integration.cee.world.NativeDiagnosticsCommands::register);
         modEventBus.addListener((net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent event) ->
                 event.enqueueWork(com.electromagnetism.integration.cee.moving.MovingInteraction::register));
+        modEventBus.addListener((net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent event) ->
+                event.enqueueWork(com.electromagnetism.integration.cee.world.NativeWorldLifecycle::initializeCatalog));
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(
                 com.electromagnetism.integration.cee.train.NativeTrains::join);
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(

@@ -5,6 +5,8 @@ import com.electromagnetism.simulation.FaultDomainMigration.Domain;
 import static com.electromagnetism.simulation.FaultDomainGraph.*;
 import com.electromagnetism.simulation.SimulationCoordinator.DeliverySink;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import static com.electromagnetism.simulation.SimulationProtocol.*;
@@ -113,6 +115,41 @@ public final class FaultDomainManager implements AutoCloseable {
         domains.add(domain);
         // Reconcile restored world effects before external energy or deferred world changes.
         if (coordinator.readyForDelivery()) needsFreshCapture = true;
+    }
+
+    /** Capture revisions on the owner thread. Workers only touch their own native session. */
+    public void prepareRestoredDomains() {
+        if (domains.isEmpty()) return;
+        var revisions = domains.stream().map(domain -> domain.coordinator().revision()).toList();
+        var tasks = new ArrayList<CompletableFuture<SimulationBackend.PreparationReport>>();
+        var log = com.mojang.logging.LogUtils.getLogger();
+        long start = System.nanoTime();
+        for (Revision revision : revisions) {
+            try {
+                tasks.add(CompletableFuture.supplyAsync(() -> backend.prepare(revision), WORKERS)
+                        .exceptionally(error -> {
+                            log.warn("Using on-demand plans for electrical session {}", revision.session(), error);
+                            return null;
+                        }));
+            } catch (RejectedExecutionException rejected) {
+                log.warn("No worker available to prepare electrical session {}", revision.session());
+            }
+        }
+        int prepared = 0, islands = 0, newton = 0, linear = 0, reused = 0;
+        long workerMicros = 0;
+        for (var task : tasks) {
+            var report = task.join();
+            if (report == null) continue;
+            prepared++;
+            islands += report.islands();
+            newton += report.newtonPlans();
+            linear += report.linearPlans();
+            reused += report.reused();
+            workerMicros += report.elapsedMicros();
+        }
+        log.info("Electrical preparation domains={} fallback={} islands={} newton={} linear={} localReuse={} workerUs={} wallUs={}",
+                prepared, revisions.size() - prepared, islands, newton, linear, reused,
+                workerMicros, (System.nanoTime() - start) / 1000);
     }
 
     public void quarantine(Set<DeviceId> members,String reason) {

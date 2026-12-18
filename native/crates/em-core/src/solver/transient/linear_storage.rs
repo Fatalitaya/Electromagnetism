@@ -100,6 +100,15 @@ impl TransientCircuit {
         if let Some(plan) = self.linear_plan.get() {
             return Ok(plan.as_ref());
         }
+        let plan = self.prepared_linear_storage().await?;
+        self.linear_plan.activate();
+        Ok(plan)
+    }
+
+    pub(super) async fn prepared_linear_storage(&self) -> Result<Option<&Arc<Plan>>, SolveError> {
+        if let Some(plan) = self.linear_plan.prepared() {
+            return Ok(plan.as_ref());
+        }
         let ports = self
             .layout
             .series
@@ -164,6 +173,7 @@ impl TransientCircuit {
             Some(if let Some(plan) = CACHE.get(&key) {
                 plan
             } else {
+                super::record_plan_build();
                 let mut source_rows = Vec::new();
                 let mut segment_currents = vec![None; self.branches.len()];
                 let mut inverse_farads = Vec::new();
@@ -306,8 +316,7 @@ impl TransientCircuit {
         } else {
             None
         };
-        let _ = self.linear_plan.set(plan);
-        Ok(self.linear_plan.get().and_then(Option::as_ref))
+        Ok(self.linear_plan.publish(plan).as_ref())
     }
 }
 

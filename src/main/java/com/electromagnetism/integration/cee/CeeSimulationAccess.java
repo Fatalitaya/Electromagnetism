@@ -10,6 +10,7 @@ public interface CeeSimulationAccess {
     java.util.Optional<com.electromagnetism.simulation.FaultDomainManager.TickReport> electromagnetism$nativeProgress();
     net.minecraft.nbt.Tag electromagnetism$saveNative();
     void electromagnetism$restoreNative(net.minecraft.nbt.Tag state);
+    void electromagnetism$prepareNative();
     void electromagnetism$closeNative();
     java.util.OptionalDouble electromagnetism$displayCurrent(java.util.UUID branch);
     java.util.Optional<com.electromagnetism.simulation.SimulationProtocol.Reading> electromagnetism$reading(java.util.UUID branch);

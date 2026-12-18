@@ -117,7 +117,9 @@ pub(super) fn dispatch_session(
             .get(&handle)
             .cloned()
             .ok_or("Unknown or expired handle")?;
-        registry.forget_repartition(&entry);
+        if !matches!(command, Command::Prepare(_)) {
+            registry.forget_repartition(&entry);
+        }
         entry
     };
     if entry.closed.load(Ordering::Acquire) {
@@ -145,7 +147,8 @@ pub(super) fn dispatch_session(
                 .entries
                 .remove(&handle);
         }
-        Command::SetInterval(_)
+        Command::Prepare(_)
+        | Command::SetInterval(_)
         | Command::Read
         | Command::ExchangeEnergy { .. }
         | Command::ReadObservations(_)
@@ -203,11 +206,31 @@ pub(super) fn dispatch_session(
                 {
                     return Err("Mutation requires a resolved tick".into());
                 }
-                entry
+                let mut continuation = entry
                     .continuation
                     .lock()
-                    .map_err(|_| "Tick continuation quarantined")?
-                    .take();
+                    .map_err(|_| "Tick continuation quarantined")?;
+                if let Command::Prepare(revision) = command {
+                    if continuation.is_some() || entry.cancelled.load(Ordering::Acquire) {
+                        return Err("Preparation requires an idle session".into());
+                    }
+                    // Keep the session guard outside the unwind boundary. Preparation
+                    // only publishes complete, immutable plans and can be retried lazily.
+                    drop(continuation);
+                    let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        session.prepare(revision)
+                    }))
+                    .map_err(|_| "Native preparation failed")?
+                    .map_err(|d| d.reason)?;
+                    let mut w = Writer::default();
+                    w.u32(report.islands as u32);
+                    w.u32(report.newton_plans as u32);
+                    w.u32(report.linear_plans as u32);
+                    w.u32(report.reused as u32);
+                    w.u64(report.elapsed_us);
+                    return Ok(w.0);
+                }
+                continuation.take();
             }
             return session_command(command, &entry.cancelled, &mut session);
         }

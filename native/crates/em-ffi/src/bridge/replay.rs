@@ -11,6 +11,14 @@ pub fn replay_tick_refined(
     level: u32,
 ) -> Result<TickContinuation, String> {
     let session = CircuitSession::replay_snapshot(snapshot, level).map_err(|d| d.reason)?;
+    replay_tick_from_session(&session, request)
+}
+
+/// Run the recorded edits on the same restored session that owns the prepared plans.
+pub fn replay_tick_from_session(
+    session: &CircuitSession,
+    request: &[u8],
+) -> Result<TickContinuation, String> {
     let Command::Tick {
         base,
         revision,
@@ -27,7 +35,7 @@ pub fn replay_tick_refined(
         return Err("Replay base mismatch".into());
     }
     prepare_tick(
-        &session,
+        session,
         revision,
         world_tick as f64 * 0.05 + offset,
         offset,

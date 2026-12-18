@@ -36,6 +36,8 @@ pub enum Command {
         commit: bool,
     },
     Info,
+    Prepare(Revision),
+    PlanStatistics,
     InspectSnapshot(Vec<u8>),
     Create {
         revision: Revision,
@@ -205,7 +207,7 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
     }
     let operation = r.u32()?;
     let handle = r.u64()?;
-    if (operation <= 1 || operation == 8 || operation == 21 || operation == 25) != (handle == 0) {
+    if matches!(operation, 0 | 1 | 8 | 21 | 25 | 30) != (handle == 0) {
         return Err("Invalid handle for operation".into());
     }
     if let Some(expected) = tick_handle
@@ -247,6 +249,8 @@ fn decode_request(bytes: &[u8], tick_handle: Option<u64>) -> Result<Request, Str
         }
         20 => Command::SetInterval(read_interval_fields(&mut r, tick_handle.is_some())?),
         0 => Command::Info,
+        29 => Command::Prepare(r.revision()?),
+        30 => Command::PlanStatistics,
         op @ (26 | 27) => Command::RetainTick {
             base: r.revision()?,
             candidate: r.revision()?,

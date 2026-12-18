@@ -33,7 +33,7 @@ use commands::session_command;
 use encode::{write_accepted, write_observations, write_state, write_work};
 use registry::{Entry, MAX_LIVE_SESSIONS, RepartitionReceipt, registry};
 use repartition::repartition;
-pub use replay::{replay_tick, replay_tick_refined};
+pub use replay::{replay_tick, replay_tick_from_session, replay_tick_refined};
 use session::{create_session, dispatch_session};
 use transaction::{prepare_tick, resolve_tick, retain_tick, run_tick};
 
@@ -92,6 +92,14 @@ fn execute(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<Vec<u8>
             }
         }
         Command::Info => {}
+        Command::PlanStatistics => {
+            let stats = em_core::solver::cache_stats();
+            w.u64(stats.hits);
+            w.u64(stats.misses);
+            w.u64(stats.evictions);
+            w.u64(stats.charged_bytes as u64);
+            w.u64(em_core::solver::transient::plan_builds());
+        }
         Command::Create {
             revision,
             max_step,

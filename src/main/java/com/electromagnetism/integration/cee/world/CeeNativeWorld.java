@@ -30,6 +30,9 @@ public final class CeeNativeWorld implements AutoCloseable {
     private final NativeWorldCapture inputs;
     private final NativeWorldDelivery delivery;
     private boolean closed;
+    // Restored sessions can own prepared equations before world interactions are valid.
+    private boolean worldActive;
+    private boolean firstRestoredTick;
     private final NativeWorldCommands commands=new NativeWorldCommands();
     private final NativePanels panels=new NativePanels();
     private final NativeAlternators alternators=new NativeAlternators();
@@ -42,13 +45,19 @@ public final class CeeNativeWorld implements AutoCloseable {
         delivery=new NativeWorldDelivery(infrastructure,panels,alternators,environment,trains,inputs,deferredEffects,this::capture);
     }
     public boolean exchangeEnergy(UUID branch,double joules,double maximumJoules,boolean commit){
-        if (coordinator == null || closed || failure != null || coordinator.deliveryBlocked()) return false;
+        if (!worldActive || closed || failure != null || coordinator.deliveryBlocked()) return false;
         boolean result=coordinator.exchangeEnergy(capture(),branch,joules,maximumJoules,commit);
         if(result && commit){delivery.invalidateElectrical(latest,coordinator.membersForBranch(branch));infrastructure.setDirty();}
         return result;
     }
+
+    public void prepareRestored() {
+        if (retained != null) initialize();
+    }
+
     private void initialize() {
         if(coordinator!=null || failure!=null || closed)return;
+        long start = System.nanoTime();
         backend=JniSimulationBackend.adaptivePackaged();
         if(backend.availability().status()!=Status.READY) {
             failure=backend.availability();
@@ -71,8 +80,39 @@ public final class CeeNativeWorld implements AutoCloseable {
             try {backend.close();}catch(RuntimeException cleanup){invalid.addSuppressed(cleanup);}
             backend=null;failure=new Diagnostic(Status.UNAVAILABLE,"Native world restore failed: "+invalid.getMessage());
             faults.report("Restoring electrical world "+infrastructure.level.dimension().location(),failure,invalid);
+            return;
+        }
+        if (retained != null) {
+            var log = com.mojang.logging.LogUtils.getLogger();
+            log.info("Electrical restore dimension={} durationUs={} quarantined={}",
+                    infrastructure.level.dimension().location(), (System.nanoTime() - start) / 1000, quarantinedDomains.size());
+            var before = planStatistics();
+            coordinator.prepareRestoredDomains();
+            logPlanChanges("load", before);
+            firstRestoredTick = true;
         }
     }
+
+    private SimulationBackend.PlanStatistics planStatistics() {
+        try {
+            return backend.planStatistics();
+        } catch (RuntimeException unavailable) {
+            com.mojang.logging.LogUtils.getLogger().warn("Electrical plan statistics unavailable", unavailable);
+            return null;
+        }
+    }
+
+    private void logPlanChanges(String phase, SimulationBackend.PlanStatistics before) {
+        if (before == null) return;
+        var after = planStatistics();
+        if (after == null) return;
+        com.mojang.logging.LogUtils.getLogger().info(
+                "Electrical plans dimension={} phase={} builds={} cacheHits={} cacheMisses={} cacheEvictions={} cacheBytes={}",
+                infrastructure.level.dimension().location(), phase, after.planBuilds() - before.planBuilds(),
+                after.hits() - before.hits(), after.misses() - before.misses(), after.evictions() - before.evictions(),
+                after.chargedBytes());
+    }
+
     public void restore(Tag raw) {
         if(coordinator!=null || retained!=null || invalidRoot!=null)throw new IllegalStateException("Native world already has an owner");
         if (!(raw instanceof CompoundTag tag)) {
@@ -141,6 +181,7 @@ public final class CeeNativeWorld implements AutoCloseable {
         commands.tick(infrastructure.level,infrastructure.deviceSD,devices.commands());
         com.electromagnetism.content.instruments.AudioNetworking.tick(infrastructure.level,devices.microphones());
         initialize();if(coordinator==null || failure!=null || closed)return;
+        worldActive = true;
         if (!coordinator.deliveryBlocked()) deferredEffects.deliverLoaded(infrastructure, coordinator, quarantinedSessions, inputs);
         captureNanos=0;
         captureStartedNanos=System.nanoTime();
@@ -163,7 +204,16 @@ public final class CeeNativeWorld implements AutoCloseable {
         boolean changed=!frame.equals(latest);
         if(changed)delivery.invalidateForFrame(latest,frame);
         latest=frame;
+        var before = firstRestoredTick ? planStatistics() : null;
+        long solveStart = firstRestoredTick ? System.nanoTime() : 0;
         coordinator.tick(frame,delivery);
+        if (firstRestoredTick) {
+            firstRestoredTick = false;
+            long elapsedMicros = (System.nanoTime() - solveStart) / 1000;
+            com.mojang.logging.LogUtils.getLogger().info("First restored electrical tick dimension={} coordinatorUs={}",
+                    infrastructure.level.dimension().location(), elapsedMicros);
+            logPlanChanges("firstTick", before);
+        }
         var faulted = coordinator.faultedRecipients();
         if (!faulted.isEmpty()) delivery.invalidateFaultedRecipients(frame,faulted);
         if (!coordinator.deliveryBlocked()) deferredEffects.deliverLoaded(infrastructure, coordinator, quarantinedSessions, inputs);
@@ -171,7 +221,7 @@ public final class CeeNativeWorld implements AutoCloseable {
         infrastructure.setDirty();
     }
     public void endTick() {
-        if(coordinator==null || failure!=null || closed)return;
+        if(!worldActive || failure!=null || closed)return;
         var alreadyFaulted = coordinator.faultedRecipients();
         long mutations=delivery.worldMutations();
         var live=capture();
@@ -205,7 +255,7 @@ public final class CeeNativeWorld implements AutoCloseable {
     }
     public Tag save() {
         if (invalidRoot != null) return invalidRoot.copy();
-        if(closed)return retained==null?null:retained.copy();
+        if(closed || !worldActive)return retained==null?null:retained.copy();
         if(failure!=null || coordinator==null || backend.availability().status()!=Status.READY)return retained==null?null:retained.copy();
         var saved=coordinator.checkpoint();
         if(saved.domains().isEmpty())return retained==null?null:retained.copy();

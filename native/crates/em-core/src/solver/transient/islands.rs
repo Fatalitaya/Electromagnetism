@@ -33,7 +33,7 @@ struct Island {
     layout: Arc<Layout>,
     rc: Option<rc::Response>,
     two_state: Option<Arc<two_state::Response>>,
-    linear_plan: Arc<std::sync::OnceLock<Option<Arc<super::linear_storage::Plan>>>>,
+    linear_plan: Arc<super::PlanSlot<Option<Arc<super::linear_storage::Plan>>>>,
     newton_plan: Arc<std::sync::OnceLock<Arc<crate::solver::newton::StepPlan>>>,
     same_equations_as_previous: bool,
     ports: Vec<PortId>,
@@ -132,7 +132,11 @@ impl Plans {
         );
     }
 
-    async fn compile(circuit: &TransientCircuit) -> Result<Self, SolveError> {
+    pub(super) fn count(&self) -> usize {
+        self.components
+    }
+
+    pub(super) async fn compile(circuit: &TransientCircuit) -> Result<Self, SolveError> {
         // Electrical connectivity determines voltage references. Constitutive equations such as
         // transformer coupling can span multiple references.
         fn root(parents: &mut [usize], mut n: usize) -> usize {
@@ -213,7 +217,7 @@ impl Plans {
         let prior: HashMap<_, _> = circuit
             .prior_units
             .as_ref()
-            .and_then(|slot| slot.get())
+            .and_then(|slot| slot.prepared())
             .filter(|plans| !single && plans.islands.len() > 1)
             .into_iter()
             .flat_map(|plans| &plans.islands)
@@ -372,7 +376,7 @@ impl Plans {
 
 impl TransientCircuit {
     pub(crate) fn update_island_inputs(&mut self, updates: &HashMap<usize, Element>) {
-        let Some(plans) = self.plans.get() else {
+        let Some(plans) = self.plans.prepared() else {
             // A trial using the previous inputs may still initialize its own plan slot.
             self.plans = Default::default();
             return;
@@ -381,7 +385,7 @@ impl TransientCircuit {
             return;
         }
         let plans = Arc::make_mut(&mut self.plans)
-            .get_mut()
+            .prepared_mut()
             .expect("initialized island plans");
         for island in &mut plans.islands {
             if !island
@@ -401,6 +405,20 @@ impl TransientCircuit {
                 }
             }
         }
+    }
+
+    pub(super) async fn prepare_island_coefficients(
+        &self,
+        plans: &Plans,
+        report: &mut super::PreparationReport,
+    ) -> Result<(), SolveError> {
+        for island in &plans.islands {
+            if island.rc.is_none() && island.two_state.is_none() {
+                let local = Self::island_seed(island, &self.accepted);
+                local.prepare_coefficients(report).await?;
+            }
+        }
+        Ok(())
     }
 
     fn island_seed(island: &Island, before: &AcceptedState) -> Self {
@@ -510,7 +528,7 @@ impl TransientCircuit {
                 )
             })
         {
-            let _ = self.plans.set(Plans::compile(self).await?);
+            self.prepare_game_units().await?;
         }
         Ok(())
     }
@@ -527,10 +545,7 @@ impl TransientCircuit {
         accuracy: Accuracy,
         world_tick: bool,
     ) -> Result<Trial, SolveError> {
-        if self.plans.get().is_none() {
-            let plans = Plans::compile(&self).await?;
-            let _ = self.plans.set(plans);
-        }
+        self.prepare_game_units().await?;
         let plans = self.plans.get().expect("compiled island layouts");
         let islands = &plans.islands;
         if islands.is_empty() || plans.joint_trajectory {

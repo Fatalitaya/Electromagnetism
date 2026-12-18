@@ -768,11 +768,38 @@ fn plant_window(options: impl Iterator<Item = std::ffi::OsString>) {
     }
 }
 
+fn prepare_replay(session: &CircuitSession, restore: Instant, results_only: bool) -> u64 {
+    let restore_us = restore.elapsed().as_micros();
+    let before = em_core::solver::cache_stats();
+    let report = session.prepare(session.revision());
+    if !results_only {
+        let after = em_core::solver::cache_stats();
+        eprintln!(
+            "restore_us={restore_us} preparation={report:?} hits={} misses={} evictions={} cache_bytes={}",
+            after.hits - before.hits,
+            after.misses - before.misses,
+            after.evictions - before.evictions,
+            after.charged_bytes,
+        );
+    }
+    em_core::solver::transient::plan_builds()
+}
+
+fn report_runtime_plans(before: u64) {
+    eprintln!(
+        "first_window_runtime_plans={} cache={:?}",
+        em_core::solver::transient::plan_builds() - before,
+        em_core::solver::cache_stats(),
+    );
+}
+
 fn replay_snapshots(paths: impl Iterator<Item = std::ffi::OsString>) {
     for path in paths {
         let bytes = std::fs::read(&path).expect("read native snapshot");
+        let restore = Instant::now();
         let mut session =
             CircuitSession::replay_snapshot(&bytes, 0).expect("restore accepted boundary");
+        let before = prepare_replay(&session, restore, false);
         let start = session.accepted().time_seconds;
         let end = start + 0.05;
         if let Some(previous) = session.interval_inputs().filter(|input| input.end < end) {
@@ -809,6 +836,7 @@ fn replay_snapshots(paths: impl Iterator<Item = std::ffi::OsString>) {
             )
             .expect("advance restored boundary");
         let elapsed_ms = clock.elapsed().as_secs_f64() * 1000.0;
+        report_runtime_plans(before);
         let outcome = interval_outcome(&result, session.pending_events().len());
         let moments = &session.accepted().measurements.branches;
         let measurement_seconds = result.end - session.accepted().measurements.window_start;
@@ -1113,13 +1141,14 @@ fn replay_tick_windows(path: &std::path::Path, results_only: bool, followups: us
         .split_at_checked(u64::from_le_bytes(length.try_into().unwrap()) as usize)
         .expect("complete accepted snapshot");
     let level = if results_only { refinement_level() } else { 0 };
-    let initial_energy = CircuitSession::replay_snapshot(snapshot, 0)
-        .expect("accepted snapshot")
-        .accepted()
-        .energy;
+    let restore = Instant::now();
+    let session = CircuitSession::replay_snapshot(snapshot, level).expect("accepted snapshot");
+    let initial_energy = session.accepted().energy;
+    let before = prepare_replay(&session, restore, results_only);
     let clock = Instant::now();
-    let mut tick = electromagnetism_native::bridge::replay_tick_refined(snapshot, request, level)
+    let mut tick = electromagnetism_native::bridge::replay_tick_from_session(&session, request)
         .expect("apply recorded edits");
+    drop(session);
     let cancelled = AtomicBool::new(false);
     for slice in 1.. {
         let result = em_core::solver::profile_advance(|| tick.poll(&cancelled))
@@ -1149,6 +1178,7 @@ fn replay_tick_windows(path: &std::path::Path, results_only: bool, followups: us
                 accuracy_result(&session, &result, initial_energy);
                 return;
             }
+            report_runtime_plans(before);
             let outcome = interval_outcome(&result, session.pending_events().len());
             if std::env::var_os("EM_REPLAY_ELEMENTS").is_some() {
                 for b in session.branches() {
@@ -1350,7 +1380,9 @@ fn replay_snapshot_ticks(
 ) {
     let level = refinement_level();
     let bytes = std::fs::read(path).expect("accepted snapshot");
+    let restore = Instant::now();
     let mut session = CircuitSession::replay_snapshot(&bytes, level).unwrap();
+    prepare_replay(&session, restore, results_only);
     if let Ok(value) = std::env::var("EM_REPLAY_MAX_STEP_SECONDS") {
         let seconds: f64 = value.parse().expect("maximum reference step in seconds");
         assert!(

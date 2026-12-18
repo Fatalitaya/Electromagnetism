@@ -365,6 +365,27 @@ public final class JniSimulationBackend implements SimulationBackend, AutoClosea
         return w;
     }
 
+    @Override public PreparationReport prepare(Revision revision) {
+        Session s = session(revision.session());
+        synchronized (s) {
+            requireOpen(s);
+            if (!revision.equals(s.revision) || s.inFlightTick != null || s.protectionResponsePending)
+                throw rejected("Preparation requires the current idle session");
+            Reader r = exchange(request(29, s.handle).revision(revision));
+            var report = new PreparationReport(r.integer(), r.integer(), r.integer(), r.integer(), r.longInteger());
+            r.finish();
+            return report;
+        }
+    }
+
+    @Override public PlanStatistics planStatistics() {
+        requireAvailable();
+        Reader r = exchange(request(30, 0));
+        var stats = new PlanStatistics(r.longInteger(), r.longInteger(), r.longInteger(), r.longInteger(), r.longInteger());
+        r.finish();
+        return stats;
+    }
+
     @Override public Snapshot snapshot(Revision revision) {
         Session s=session(revision.session());
         synchronized (s) {

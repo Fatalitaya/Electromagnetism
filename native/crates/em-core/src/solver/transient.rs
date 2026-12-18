@@ -16,7 +16,11 @@ pub(crate) use collocation::Collocation;
 mod broadcast;
 pub(super) mod envelope;
 mod islands;
+mod preparation;
 pub(crate) use envelope::EnvelopeHistory;
+use preparation::PlanSlot;
+pub(super) use preparation::record_plan_build;
+pub use preparation::{PreparationReport, plan_builds};
 mod game;
 pub(crate) use game::GameStepPolicy;
 mod cycle;
@@ -248,16 +252,15 @@ pub struct TransientCircuit {
     pub(crate) opening_pulses: Vec<inductor_cutsets::OpeningPulse>,
     pub(crate) game_interval: bool,
     pub(crate) solve_budget: game::SolveBudget,
-    pub(crate) linear_plan:
-        std::sync::Arc<std::sync::OnceLock<Option<std::sync::Arc<linear_storage::Plan>>>>,
+    pub(crate) linear_plan: std::sync::Arc<PlanSlot<Option<std::sync::Arc<linear_storage::Plan>>>>,
     pub(crate) newton_plan:
         std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::newton::StepPlan>>>,
     pub(crate) qualification: harmonic::Qualification,
     pub(crate) harmonic: std::sync::Arc<std::sync::OnceLock<Result<harmonic::Plan, &'static str>>>,
-    pub(crate) plans: std::sync::Arc<std::sync::OnceLock<islands::Plans>>,
+    pub(crate) plans: std::sync::Arc<PlanSlot<islands::Plans>>,
     // At most one prior set of immutable equations. Never retain a session,
     // an accepted state or a chain of past circuit revisions here.
-    pub(crate) prior_units: Option<std::sync::Arc<std::sync::OnceLock<islands::Plans>>>,
+    pub(crate) prior_units: Option<std::sync::Arc<PlanSlot<islands::Plans>>>,
 }
 
 pub(crate) struct Trial {
@@ -814,7 +817,7 @@ impl TransientCircuit {
             Some(cuts.voltage_rows),
             Some(layout),
         )?;
-        if candidate.layout.references.len() > 1 && self.plans.get().is_some() {
+        if candidate.layout.references.len() > 1 && self.plans.prepared().is_some() {
             candidate.prior_units = Some(self.plans.clone());
         }
         if let Some(routes) = self
@@ -1729,121 +1732,110 @@ impl TransientCircuit {
             }
             return Ok(point);
         }
-        let point =
-            if constant_electrical {
-                super::progress::fast_trial();
-                let mut point = old.as_ref().clone();
-                for (branch, value) in self.branches.iter().zip(&mut point.branches) {
-                    super::cooperative::checkpoint().await;
-                    if let Some((model, thermal_row)) = branch.element.thermal_node() {
-                        // With zero temperature coefficient, solve electrical equilibrium first, then
-                        // solve the same backward Euler heat equation locally.
-                        let c = model.heat_capacity_joules_per_kelvin;
-                        // Sum heating over segments because current can vary along a tapped conductor.
-                        let heat = fixed_heating_watts(&branch.element, value);
-                        value.local_values[thermal_row] = (c * value.local_values[thermal_row]
-                            + h * heat)
-                            / (c + h * model.conductance_watts_per_kelvin);
-                        let evaluation = branch.element.evaluate(&value.local_values, end)?;
-                        value.stored_joules = evaluation.stored_joules;
-                        value.dissipated_watts = evaluation.dissipated_watts;
-                    }
+        let point = if constant_electrical {
+            super::progress::fast_trial();
+            let mut point = old.as_ref().clone();
+            for (branch, value) in self.branches.iter().zip(&mut point.branches) {
+                super::cooperative::checkpoint().await;
+                if let Some((model, thermal_row)) = branch.element.thermal_node() {
+                    // With zero temperature coefficient, solve electrical equilibrium first, then
+                    // solve the same backward Euler heat equation locally.
+                    let c = model.heat_capacity_joules_per_kelvin;
+                    // Sum heating over segments because current can vary along a tapped conductor.
+                    let heat = fixed_heating_watts(&branch.element, value);
+                    value.local_values[thermal_row] = (c * value.local_values[thermal_row]
+                        + h * heat)
+                        / (c + h * model.conductance_watts_per_kelvin);
+                    let evaluation = branch.element.evaluate(&value.local_values, end)?;
+                    value.stored_joules = evaluation.stored_joules;
+                    value.dissipated_watts = evaluation.dissipated_watts;
                 }
-                point
-            } else if self.branches.iter().any(|b| {
-                b.element.is_nonlinear() && b.element.fixed_resistance_thermal_row().is_none()
-            }) {
-                super::progress::newton_trial();
-                if self.newton_plan.get().is_none() {
-                    let compiled =
-                        super::newton::StepPlan::compile(&self.branches, &self.layout).await?;
-                    let _ = self.newton_plan.set(compiled);
-                }
-                let plan = self
-                    .newton_plan
-                    .get()
-                    .expect("compiled backward Euler plan");
-                super::newton::solve_compiled_async(
-                    &self.branches,
-                    end,
-                    Some(old),
-                    &self.layout,
-                    &[],
-                    Some((plan, h)),
-                    evaluate,
+            }
+            point
+        } else if self.requires_newton() {
+            super::progress::newton_trial();
+            let plan = self.ensure_newton().await?;
+            super::newton::solve_compiled_async(
+                &self.branches,
+                end,
+                Some(old),
+                &self.layout,
+                &[],
+                Some((plan, h)),
+                evaluate,
+            )
+            .await?
+        } else {
+            // Mixer gains and field-excited AC shaft coupling vary with phase.
+            let invariant = self.branches.iter().all(|b| {
+                !matches!(
+                    b.element,
+                    Element::Mixer { .. }
+                        | Element::RadioTransmitter { .. }
+                        | Element::FieldAcShaft { .. }
                 )
-                .await?
+            });
+            let step_key = if self.branches.iter().any(|b| b.element.is_dynamic()) {
+                h.to_bits()
             } else {
-                // Mixer gains and field-excited AC shaft coupling vary with phase.
-                let invariant = self.branches.iter().all(|b| {
-                    !matches!(
-                        b.element,
-                        Element::Mixer { .. }
-                            | Element::RadioTransmitter { .. }
-                            | Element::FieldAcShaft { .. }
-                    )
-                });
-                let step_key = if self.branches.iter().any(|b| b.element.is_dynamic()) {
-                    h.to_bits()
-                } else {
-                    0
-                };
-                let key = invariant.then_some((&self.branches, step_key));
-                let stamp_rhs = |i: usize, branch: &DcBranch, rhs: &mut [f64]| {
-                    let mapping = &self.layout.mappings[i];
-                    if let Some(row) = branch.element.fixed_resistance_thermal_row() {
-                        rhs[mapping[row].expect("thermal equation")] +=
-                            step_divisor.divide(history_charge[i][row]);
-                        return Ok(true);
-                    }
-                    let value = match branch.element {
-                        Element::Resistor { .. } | Element::Meter { .. } => return Ok(true),
-                        Element::Broadcast(_) => radio.as_ref().map_or(0.0, |v| v[i]),
-                        Element::DcVoltageSource { volts } => volts,
-                        Element::SineVoltageSource { .. } | Element::AcShaft { .. } => branch
-                            .element
-                            .source_voltage(source_phases[&branch.clock_id()])
-                            .expect("voltage source clock"),
-                        Element::ShaftBoundary {
-                            newton_metres_per_ampere,
-                            radians_per_second,
-                        } => newton_metres_per_ampere * radians_per_second,
-                        Element::Capacitor { .. } | Element::Inductor { .. } => {
-                            step_divisor.divide(history_charge[i][2])
-                        }
-                        Element::Windings(_) => {
-                            rhs[mapping[4].expect("secondary equation")] +=
-                                step_divisor.divide(history_charge[i][4]);
-                            step_divisor.divide(history_charge[i][2])
-                        }
-                        _ => return Ok(false),
-                    };
-                    rhs[mapping[2].expect("branch equation")] += value;
-                    Ok(true)
-                };
-                let mut values = dc::solve_compiled_values_async(
-                    &self.branches,
-                    &self.layout,
-                    key,
-                    stamp_rhs,
-                    |b| evaluate(b, &vec![0.0; b.element.unknown_count()]),
-                )
-                .await?;
-                // The zero-current linear assembly omits Joule heating. Rebuild the backward Euler
-                // heat equation from the electrical solution.
-                for (i, branch) in self.branches.iter().enumerate() {
-                    super::cooperative::checkpoint().await;
-                    if let Some(row) = branch.element.fixed_resistance_thermal_row() {
-                        let mut local = self.layout.local(i, &values);
-                        local[row] = 0.0;
-                        let e = evaluate(branch, &local)?;
-                        let column = self.layout.mappings[i][row].expect("thermal unknown");
-                        values[column] =
-                            -e.residual[row] / e.residual_jacobian[row * local.len() + row];
-                    }
-                }
-                dc::point(&self.branches, end, &self.layout, &values).await?
+                0
             };
+            let key = invariant.then_some((&self.branches, step_key));
+            let stamp_rhs = |i: usize, branch: &DcBranch, rhs: &mut [f64]| {
+                let mapping = &self.layout.mappings[i];
+                if let Some(row) = branch.element.fixed_resistance_thermal_row() {
+                    rhs[mapping[row].expect("thermal equation")] +=
+                        step_divisor.divide(history_charge[i][row]);
+                    return Ok(true);
+                }
+                let value = match branch.element {
+                    Element::Resistor { .. } | Element::Meter { .. } => return Ok(true),
+                    Element::Broadcast(_) => radio.as_ref().map_or(0.0, |v| v[i]),
+                    Element::DcVoltageSource { volts } => volts,
+                    Element::SineVoltageSource { .. } | Element::AcShaft { .. } => branch
+                        .element
+                        .source_voltage(source_phases[&branch.clock_id()])
+                        .expect("voltage source clock"),
+                    Element::ShaftBoundary {
+                        newton_metres_per_ampere,
+                        radians_per_second,
+                    } => newton_metres_per_ampere * radians_per_second,
+                    Element::Capacitor { .. } | Element::Inductor { .. } => {
+                        step_divisor.divide(history_charge[i][2])
+                    }
+                    Element::Windings(_) => {
+                        rhs[mapping[4].expect("secondary equation")] +=
+                            step_divisor.divide(history_charge[i][4]);
+                        step_divisor.divide(history_charge[i][2])
+                    }
+                    _ => return Ok(false),
+                };
+                rhs[mapping[2].expect("branch equation")] += value;
+                Ok(true)
+            };
+            let mut values = dc::solve_compiled_values_async(
+                &self.branches,
+                &self.layout,
+                key,
+                stamp_rhs,
+                |b| evaluate(b, &vec![0.0; b.element.unknown_count()]),
+            )
+            .await?;
+            // The zero-current linear assembly omits Joule heating. Rebuild the backward Euler
+            // heat equation from the electrical solution.
+            for (i, branch) in self.branches.iter().enumerate() {
+                super::cooperative::checkpoint().await;
+                if let Some(row) = branch.element.fixed_resistance_thermal_row() {
+                    let mut local = self.layout.local(i, &values);
+                    local[row] = 0.0;
+                    let e = evaluate(branch, &local)?;
+                    let column = self.layout.mappings[i][row].expect("thermal unknown");
+                    values[column] =
+                        -e.residual[row] / e.residual_jacobian[row * local.len() + row];
+                }
+            }
+            dc::point(&self.branches, end, &self.layout, &values).await?
+        };
         Ok(point)
     }
 

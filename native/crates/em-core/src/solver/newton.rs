@@ -204,6 +204,7 @@ impl StepPlan {
         if let Some(plan) = CACHE.get(&key) {
             return Ok(plan);
         }
+        super::transient::record_plan_build();
         let mut plan = Self::coefficients(branches, layout, None).await?;
         if let Some(ports) = &layout.series {
             plan.compact = Some(Box::new(

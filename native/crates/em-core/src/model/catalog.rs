@@ -6,6 +6,8 @@ const SCALE: f64 = 16.0;
 const LIMIT: i32 = 32 * 16;
 
 struct Catalog {
+    two_terminal: [f64; 9],
+    meter: [f64; 25],
     four_terminal: [f64; 49],
     filter_rate: f64,
     phase: Box<[(f64, f64)]>,
@@ -13,6 +15,18 @@ struct Catalog {
 }
 
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| Catalog {
+    // KCL rows are fixed. The constitutive row is bound during evaluation.
+    two_terminal: [0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0],
+    meter: {
+        let mut matrix = [0.0; 25];
+        for i in [2, 10, 19, 22, 24] {
+            matrix[i] = 1.0;
+        }
+        for i in [7, 9, 13] {
+            matrix[i] = -1.0;
+        }
+        matrix
+    },
     // Two port pairs with a common KCL return, in the model local-unknown order.
     four_terminal: {
         let mut matrix = [0.0; 49];
@@ -82,6 +96,18 @@ pub(crate) fn junction_exponent(x: f64) -> (f64, f64) {
         + d * (1.0
             + d * (0.5 + d * (1.0 / 6.0 + d * (1.0 / 24.0 + d * (1.0 / 120.0 + d / 720.0)))));
     (excess + slope * tail, slope * derivative)
+}
+
+pub(super) fn two_terminal_jacobian(derivatives: [f64; 3]) -> Vec<f64> {
+    let mut matrix = super::jacobian_values(&CATALOG.two_terminal);
+    matrix[6..].copy_from_slice(&derivatives);
+    matrix
+}
+
+pub(super) fn meter_jacobian(ohms: f64) -> Vec<f64> {
+    let mut matrix = super::jacobian_values(&CATALOG.meter);
+    matrix[12] = -ohms;
+    matrix
 }
 
 pub(crate) fn four_terminal_jacobian() -> Vec<f64> {

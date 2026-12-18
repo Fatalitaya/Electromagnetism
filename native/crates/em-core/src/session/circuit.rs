@@ -470,6 +470,17 @@ pub struct CircuitSession {
 }
 
 impl CircuitSession {
+    /// Populate immutable plans without advancing an accepted boundary.
+    pub fn prepare(
+        &self,
+        revision: Revision,
+    ) -> Result<crate::solver::transient::PreparationReport, Diagnostic> {
+        if self.revision != revision || self.trial.is_some() || self.localization.is_some() {
+            return Err(rejected("Preparation requires the current idle session"));
+        }
+        self.kernel.prepare()
+    }
+
     /// Adaptive sessions use the caller's work ceiling and retain snapshot accuracy and accepted
     /// state. Fixed-step sessions retain their settings.
     pub fn adaptive_step_limit(&self) -> Option<f64> {
